@@ -23,7 +23,7 @@ its `docs/state.md` says what really runs, its `docs/decisions.md` why. Until cu
   only, short-lived, signed by OpenBao's SSH CA as CI's are today; no passwords, no authorized keys. Reachable
   only from the deploy runner and the admin networks; still not over Tailscale.
 - **Cutover may rebuild from scratch** (owner): destroy the guests, deploy the desired state, restore only the
-  data from backups. Limits are under "Phases", step 6.
+  data from backups. Limits are under "Phases", step 3.3.
 
 ## What goes away, and why
 
@@ -105,24 +105,23 @@ Tailscale SSH.
 
 ## Phases
 
-Local (now):
+Three, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone can run.
 
-0. **Toolchain:** Bun, Effect, Alchemy, lint and type checks, a local smoke stack. Done 2026-12-03.
-1. **Local environment:** dev and check stages; providers Proxmox, Docker and Host with both implementations;
-   tests.
-2. **Components:** port each service from infra-as-script's `services/` into a component, tested in dev and check.
-
-Live (later, each started by the owner and verified live):
-
-3. **Read-only spike:** plan against the live guests with a read-only token and adoption; compare with OpenTofu's
-   plan. Answers open question 1.
-4. **Research Cruise:** its own stack in its repository; remove Arcane.
-5. **Network:** the router from OpenTofu to Alchemy, by adoption (the router is never destroyed).
-6. **Cutover by rebuild:** destroy the guests, deploy, restore data from restic. Never destroyed: the `tank` pool's
-   disks (the backups live there, and there is no off-site copy) and the router. Needs the owner's yes per target
-   (rule 7) and a restore already proven in the check stage. Bootstrap runs from the laptop: the state, OpenBao,
-   Forgejo and the runners are among what is rebuilt.
-7. **Retire infra-as-script:** move its still-true docs (state, decisions, recovery) here, then archive it.
+1. **Foundations** (local): the dev and check stages; the Proxmox, Host and Docker-over-SSH providers, each with a
+   live and a local implementation. Done when the suite creates and destroys guests through the Proxmox provider in
+   both stages, sets up a guest over SSH and deploys a container into it. Toolchain done 2026-12-03.
+2. **The whole lab, locally**: every platform service from infra-as-script as a component; the UniFi provider
+   (live, and a fake for local stages); OpenBao as the certificate authority and secret store; Research Cruise's
+   own stack in its repository. Done when one command builds the whole lab from nothing in the check stage,
+   restores real restic snapshots into it, and the services answer.
+3. **Switch over** (live, every step started by the owner and verified live), in order:
+   1. read-only plans against the live machines with adoption, compared with OpenTofu's;
+   2. the router by adoption (never destroyed);
+   3. rebuild the guests and restore their data. Never destroyed: the `tank` pool's disks (the backups live there,
+      and there is no off-site copy) and the router. Needs the owner's yes per target (rule 7). Bootstrap runs
+      from the laptop: the state, OpenBao, Forgejo and the runners are among what is rebuilt;
+   4. Research Cruise deploys from its own repository; Arcane removed;
+   5. retire infra-as-script: move its still-true docs (state, decisions, recovery) here, then archive it.
 
 ## Phase 1 design
 
