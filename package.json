@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing",
+    "prepare": "bun --bun effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing",
     "vendor": "scripts/vendor.sh",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
@@ -25,7 +25,6 @@
     "@types/bun": "1.4.5",
     "oxfmt": "0.81.0",
     "oxlint": "1.95.0",
-    "tsrs": "7.1.0-beta.tsrs5",
-    "typescript": "7.1.0-beta"
+    "tsrs": "7.1.0-beta.tsrs5"
   }
 }

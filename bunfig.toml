@@ -1,3 +1,7 @@
 [test]
 # Only our tests: vendor/ holds reference repos whose tests deploy to real clouds.
 root = "test"
+
+[run]
+# Run every package CLI (alchemy, tsrs, oxlint, oxfmt) on Bun even though their shebangs say node.
+bun = true

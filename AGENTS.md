@@ -31,11 +31,15 @@ for working inside them (`.agents/`, PR and release rules) are for those repos.
 
 ## Tooling
 
-mise pins Bun and Node; Bun installs and runs everything. `bun run check` before every commit: format, lint,
-typecheck, tests.
+mise pins Bun, the only runtime: no Node. The package CLIs (alchemy, tsrs, oxlint, oxfmt) say `node` in their
+shebangs; `bunfig.toml` (`[run] bun = true`) and `bun --bun` in install scripts run them on Bun. `bun run check`
+before every commit: format, lint, typecheck, tests.
 
-- Type checks run on tsrs (the Rust port of TypeScript 7), patched by `@effect/tsgo` with Effect's diagnostics;
-  oxlint uses Alchemy's rule set, including `effecttsgo/*`. Installing re-patches (`prepare`).
+- Type checks run on tsrs (the Rust port of TypeScript 7), patched by `@effect/tsgo` with Effect's diagnostics.
+  Installing re-patches (`prepare`).
+- Lint is strict: every rule of every Effect preset as an error, oxlint's correctness, suspicious and perf
+  categories, and the type-aware TypeScript rules. Turning a rule off needs a reason in a comment next to it
+  (`oxlint.config.ts`).
 - `@effect/tsgo` supports only certain oxlint and tsrs versions: upgrade the three together; the patch output
   lists the supported versions.
 - `bun test` runs only `test/` (`bunfig.toml`): `vendor/` holds tests that deploy to real clouds.
