@@ -26,7 +26,8 @@ point ACME at an address that answers nothing.
 - **Distilled**: `vendor/distilled/packages/<name>`, the generated API clients (proxmox, unifi, docker, forgejo,
   technitium, tailscale, discord).
 
-`vendor/` is gitignored; `bun run vendor` clones the three repos at the installed versions. Their instructions
+`vendor/` is gitignored and exists only in the main checkout: from another worktree, read
+`~/Projects/infra-as-effect/vendor/`. `bun run vendor` clones the three repos at the installed versions. Their instructions
 for working inside them (`.agents/`, PR and release rules) are for those repos.
 
 ## Tooling
