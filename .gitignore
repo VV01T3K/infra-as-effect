@@ -1,0 +1,6 @@
+node_modules/
+.alchemy/
+*.tsbuildinfo
+.env*
+# Reference clones of Effect, Alchemy and Distilled (scripts/vendor.sh)
+/vendor/

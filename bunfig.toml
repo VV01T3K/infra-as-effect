@@ -1,0 +1,3 @@
+[test]
+# Only our tests: vendor/ holds reference repos whose tests deploy to real clouds.
+root = "test"
