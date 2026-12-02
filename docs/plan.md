@@ -23,7 +23,7 @@ its `docs/state.md` says what really runs, its `docs/decisions.md` why. Until cu
   only, short-lived, signed by OpenBao's SSH CA as CI's are today; no passwords, no authorized keys. Reachable
   only from the deploy runner and the admin networks; still not over Tailscale.
 - **Cutover may rebuild from scratch** (owner): destroy the guests, deploy the desired state, restore only the
-  data from backups. Limits are under "Phases", step 3.3.
+  data from backups. Limits are under "Phases", step 4.3.
 
 ## What goes away, and why
 
@@ -105,16 +105,21 @@ Tailscale SSH.
 
 ## Phases
 
-Three, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone can run.
+Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone can run.
 
 1. **Foundations** (local): the dev and check stages; the Proxmox, Host and Docker-over-SSH providers, each with a
    live and a local implementation. Done when the suite creates and destroys guests through the Proxmox provider in
    both stages, sets up a guest over SSH and deploys a container into it. Toolchain done 2026-12-03.
-2. **The whole lab, locally**: every platform service from infra-as-script as a component; the UniFi provider
+2. **Rethink** (design, runs alongside phase 1): question the legacy architecture instead of porting it. Every
+   service, guest, tool and decision in infra-as-script (and the "Decided" list above) has to earn its place for a
+   one-person homelab: keep it, simplify it, replace it with something better suited, or drop it. Earlier
+   decisions are inputs, not constraints. Done when this plan describes the target architecture, each change from
+   the legacy one with its reason, and the owner has decided every open choice.
+3. **The whole lab, locally**: every platform service of the target architecture as a component; the UniFi provider
    (live, and a fake for local stages); OpenBao as the certificate authority and secret store; Research Cruise's
    own stack in its repository. Done when one command builds the whole lab from nothing in the check stage,
    restores real restic snapshots into it, and the services answer.
-3. **Switch over** (live, every step started by the owner and verified live), in order:
+4. **Switch over** (live, every step started by the owner and verified live), in order:
    1. read-only plans against the live machines with adoption, compared with OpenTofu's;
    2. the router by adoption (never destroyed);
    3. rebuild the guests and restore their data. Never destroyed: the `tank` pool's disks (the backups live there,
