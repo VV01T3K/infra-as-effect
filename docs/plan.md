@@ -90,10 +90,11 @@ Tailscale SSH.
 
 ### Stages
 
-- **dev** (seconds): Incus for guests, local Docker for services, a fake router. Test containers get
+- **dev** (seconds): guests are privileged Docker containers on this computer (Incus is not installed and system
+  installs are off, owner 2026-12-03), local Docker for services, a fake router. Test containers get
   `dns_search: ["."]` and ACME points at an address that answers nothing (lessons in infra-as-script's `AGENTS.md`).
-- **check** (before every deploy, also in CI): Proxmox VE in a local QEMU VM resumed from a memory snapshot, on a
-  throwaway overlay; includes a restore drill from real restic snapshots.
+- **check** (before every deploy, also in CI): Proxmox VE in a QEMU VM with KVM, run inside a Docker container
+  (no system QEMU), resumed from a memory snapshot on a throwaway overlay; includes a restore drill from real restic snapshots.
 - **live**: the router, torus and kestrel.
 
 ## Open questions
@@ -122,3 +123,42 @@ Live (later, each started by the owner and verified live):
    (rule 7) and a restore already proven in the check stage. Bootstrap runs from the laptop: the state, OpenBao,
    Forgejo and the runners are among what is rebuilt.
 7. **Retire infra-as-script:** move its still-true docs (state, decisions, recovery) here, then archive it.
+
+## Phase 1 design
+
+Shared by every phase 1 pull request. Alchemy's conventions apply: `vendor/alchemy/AGENTS.md` ("Reconciler
+doctrine", "Typed Error Doctrine", "Provider Modes & Local Providers") and its Docker provider as the worked example.
+
+**Layout**
+
+| Path | What |
+|---|---|
+| `images/dev-guest/` | Dockerfile of a dev guest: Alpine, OpenRC as PID 1, sshd, dockerd |
+| `images/check-pve/` | Dockerfile running QEMU with KVM, and the unattended Proxmox VE install |
+| `src/Stages/Dev.ts`, `src/Stages/Check.ts` | Bring a stage up and down; tests use them as fixtures |
+| `src/Ssh/` | `CertificateAuthority` service and the SSH transport (OpenSSH client) |
+| `src/Proxmox/` | `Lxc` resource; live on `@distilled.cloud/proxmox`, local on a dev guest container |
+| `src/Host/` | `File`, `Package`, `Service`, `Command` resources over the SSH transport |
+| `test/<Area>/*.test.ts` | Tests that create real guests and destroy them in `afterAll` |
+
+**Dev guest:** a privileged container on its own Docker network, `dns_search: ["."]`, no published ports. sshd
+accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), presents a host certificate
+(`HostCertificate`), no passwords, no `authorized_keys`. dockerd runs inside, for the Docker-over-SSH tests.
+
+**Check stage:** Proxmox VE 9.3 (the ISO and SHA-256 infra-as-script's `inventory/hosts.yml` pins), installed
+unattended once into a cached volume; a memory snapshot after boot; each run resumes it on a throwaway overlay and
+publishes the API on a random localhost port. Nothing in it reaches the lab: no lab DNS, no ACME.
+
+**`CertificateAuthority`:** signs user keys (logins) and host keys. Local implementation: `ssh-keygen` with a CA
+key made per run in a temporary directory. The OpenBao implementation comes with the live phases.
+
+**SSH transport:** the OpenSSH client (certificates, agents and YubiKeys work as for a person), one
+`ControlMaster` connection per host, `known_hosts` with one `@cert-authority` line, never accept-on-first-use.
+
+**`Proxmox.Lxc`:** props follow infra-as-script's guest entries (node, vmid, hostname, template, cores, memory,
+disk, address, gateway, bridge, unprivileged, features). A change that needs replacement fails the plan with a
+typed error; existing guests are taken over only with `--adopt`; resources are kept on stack removal unless the
+removal policy says destroy.
+
+**Docker over SSH:** Alchemy's `Docker.Context` with `host=ssh://root@<guest>`, using the SSH transport's
+certificate and `known_hosts`.
