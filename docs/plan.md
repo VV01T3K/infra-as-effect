@@ -22,8 +22,12 @@ its `docs/state.md` says what really runs, its `docs/decisions.md` why. Until cu
 - **Every guest runs an SSH server** (owner; replaces "Guests run no SSH server" in infra-as-script's `decisions.md`): certificates
   only, short-lived, signed by OpenBao's SSH CA as CI's are today; no passwords, no authorized keys. Reachable
   only from the deploy runner and the admin networks; still not over Tailscale.
-- **Cutover may rebuild from scratch** (owner): destroy the guests, deploy the desired state, restore only the
-  data from backups. Limits are under "Phases", step 4.3.
+- **Cutover rebuilds side by side** (owner, 2026-12-03; replaces "destroy the guests first"): new guests get new
+  IDs and take over the addresses; the old ones are backed up (vzdump) and stopped, not destroyed, so rolling back is
+  stopping the new and starting the old. Old guests are destroyed one by one after the owner's yes (rule 7).
+- **CI and agents deploy** (owner, 2026-12-03): no step needs the owner's laptop or YubiKey. Agents get short-lived
+  OpenBao credentials; the guardrails (plan policy, approval for destructive or unusual changes) are what make that
+  safe.
 
 ## What goes away, and why
 
@@ -31,7 +35,7 @@ These exist only because of the current tools:
 
 | Today | Replaced by |
 |---|---|
-| `services/tofu-state` (PostgreSQL on zoltan), the states' passphrase | Alchemy's state, in a RustFS bucket (to verify, open question 1) |
+| `services/tofu-state` (PostgreSQL on zoltan), the states' passphrase | Alchemy's state in Cloudflare R2 ("Target architecture") |
 | `require-main.sh`, "commit the encrypted files after the run" | Nothing in Git changes during a run |
 | `inventory/hosts.yml` + Jinja | Typed `inventory.ts` |
 | Python in guests, Ansible's `pct exec` connection | Host provider over SSH |
@@ -40,8 +44,32 @@ These exist only because of the current tools:
 | Arcane | Research Cruise's own stack |
 
 Kept, because they are real needs: Traefik with CrowdSec, OpenBao, Forgejo and its runners, Technitium on two
-guests, RustFS, Samba, restic backups, smartd and disk alerts, PDM, Renovate, Trivy, Discord alerts, the YubiKeys.
+guests, Samba, restic backups, smartd and disk alerts, PDM, Renovate, Trivy, Discord alerts, the YubiKeys.
 sops stays only for the bootstrap secrets (OpenBao's seal key and root token, the router's login).
+
+## Target architecture
+
+Phase 2's result (2026-12-03). Sources: two independent critiques and an audit of infra-as-script's quirks, each
+classified as a real tool limit, self-inflicted, or gone with Alchemy; the owner decided every choice below.
+
+| Area | Target | Why it changes |
+|---|---|---|
+| State | Alchemy's S3 bucket store on Cloudflare R2: a lease stops two deploys at once; secrets encrypted with a passphrase kept in OpenBao and the owner's password manager. A private bucket, a token for that bucket only, a test that a fake secret never lands unencrypted. Nightly copy in restic; in an outage, deploy from it and `alchemy state migrate` back | RustFS goes; state must survive losing the lab and lock against CI and agents. To verify first: R2's conditional writes and the custom endpoint |
+| DNS | Technitium cluster on zoltan and engi, role-agnostic: the code finds the current primary and applies there, promotes the secondary when the primary is lost, rebuilt nodes join as secondaries. DHCP hands out the two guests' own addresses | Keeps the single dashboard. The old "wipe engi's volume" came from always making zoltan primary. `.54/.55` and the `dns-address` script go |
+| Proxy | Traefik on zoltan, the only entry point. apps-proxy on mantis stays; zoltan lists each public app name (`*.wsiwiec.com` public, `*.lab.wsiwiec.com` private, so no wildcard). Routes rendered and validated in the program, written atomically | One broken file in Traefik's folder stops all of them loading |
+| CrowdSec | Stays, on every route; fails open on LAN routes, closed on public ones | Today an outage of CrowdSec locks the owner out of Forgejo and OpenBao |
+| Backups | restic into a plain repository on `tank`; kestrel writes over SFTP with a pinned host key. Off-site deferred (later maybe Google Drive through rclone: restic encrypts before upload) | RustFS existed only for backups; backups no longer depend on Traefik, DNS or S3 keys |
+| Recovery order | No cycles: OpenBao comes up alone (its CI login is a separate resource after Forgejo, with a direct `jwks_url`); the router and restic are reached directly, not through zoltan's Traefik | Most of the old 13-step "Losing zoltan" came from these dependencies |
+| Guests | The Proxmox provider applies changes Proxmox can do live and shows a needed restart as its own plan step; forbidden and not-found are different errors | The old provider rebooted guests on in-place changes, and once read "forbidden" as "gone" and destroyed every LXC |
+| Tailscale | interloper rebuildable: a tagged node, routes approved by `autoApprovers`, auth key in OpenBao. Own zone, /32 routes, grants | Today it must never be rebuilt |
+| Cloudflare, Forgejo setup | Tunnel routes, DNS records, WAF, Access, push mirrors, collaborators and tokens in code | Set by hand today |
+| Kept as is | OpenBao, Forgejo (main copy, GitHub mirror), PDM, Samba, ZFS + sanoid, disk alerts, two CI runners | Each earned its place |
+| Dropped | RustFS, Arcane, the OpenTofu state database and CI plan/apply logins, test fixtures (`ci-smoke`, `kv/staging/hello`), old names (`caddy`, `komodo`) | Only there for the old tools |
+
+Real limits carried over (from the audit): only root@pam makes bind mounts or features beyond nesting; a deeper
+Proxmox permission replaces the inherited one; Technitium's cluster domain never changes; Alpine asks every DNS
+server at once (guests ask only the two lab servers); Docker in an Alpine LXC needs the cgroup delegation script;
+OpenBao role writes keep omitted fields, an empty `allowed_critical_options` allows any; the USB bridge quirk.
 
 ## Design
 
@@ -63,10 +91,10 @@ kept by hand.
 
 | Provider | Resources | Live | Local (dev stage) |
 |---|---|---|---|
-| Proxmox | Lxc, Vm, template download | PVE API. Start from `joelhooks/alchemy-proxmox` (adopt existing guests, never replace) | Incus |
+| Proxmox | Lxc, Vm, template download | PVE API (`@distilled.cloud/proxmox`); adopts existing guests, never replaces without a flag | Dev-stage guest containers |
 | Docker | Container, Network, Volume, Image | Each guest's Docker socket, over its SSH connection | Local Docker daemon |
 | Host | File, Package, Service, Command | SSH (below) | SSH to dev guests: one implementation |
-| UniFi | Networks, DHCP, firewall | Router API through the proxy | In-memory fake |
+| UniFi | Networks, DHCP, firewall | Router API directly, its certificate pinned (no proxy in the path) | In-memory fake |
 | OpenBao | Mounts, policies, auth roles | OpenBao API | `bao server -dev` container |
 | Forgejo | Repos, runners, secrets | Forgejo API | Forgejo container |
 
@@ -99,9 +127,14 @@ Tailscale SSH.
 
 ## Open questions
 
-1. Where Alchemy can keep state: confirmed only local files and Cloudflare. If it can't use S3 (RustFS), write a
-   state backend.
-2. How CI's read-only plans on pull requests work: the program needs read-only logins for every provider.
+1. How CI's read-only plans on pull requests work: the program needs read-only logins for every provider. Check
+   then whether reading a VM's disks really needs `VM.Config.Disk` (infra-as-script's claim, unverified).
+2. Owner decisions not needed before phase 3 (2026-12-03):
+   - Router changes from CI with confirm-or-revert, or owner-only.
+   - No standing OpenBao root token (scoped logins; generate-root with the recovery key when needed).
+   - OpenBao's seal key on zoltan next to its data (as today), or unseal by hand.
+   - The cosmetic Proxmox and PDM patches: keep, keep only the subscription pop-up hide, or drop.
+   - A printed sheet of the root secrets for losing both YubiKeys (today there is no paper recovery key).
 
 ## Phases
 
@@ -122,9 +155,9 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
 4. **Switch over** (live, every step started by the owner and verified live), in order:
    1. read-only plans against the live machines with adoption, compared with OpenTofu's;
    2. the router by adoption (never destroyed);
-   3. rebuild the guests and restore their data. Never destroyed: the `tank` pool's disks (the backups live there,
-      and there is no off-site copy) and the router. Needs the owner's yes per target (rule 7). Bootstrap runs
-      from the laptop: the state, OpenBao, Forgejo and the runners are among what is rebuilt;
+   3. rebuild the guests side by side and restore their data; old guests stopped, not destroyed, until the owner's
+      yes per guest (rule 7). Never destroyed: the `tank` pool's disks (the backups live there, and there is no
+      off-site copy) and the router. Before trusting the NAS, torus's bad memory stick is replaced;
    4. Research Cruise deploys from its own repository; Arcane removed;
    5. retire infra-as-script: move its still-true docs (state, decisions, recovery) here, then archive it.
 
