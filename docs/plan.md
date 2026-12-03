@@ -65,7 +65,7 @@ kept by hand.
 |---|---|---|---|
 | Proxmox | Lxc, Vm, template download | PVE API. Start from `joelhooks/alchemy-proxmox` (adopt existing guests, never replace) | Incus |
 | Docker | Container, Network, Volume, Image | Each guest's Docker socket, over its SSH connection | Local Docker daemon |
-| Host | File, Package, Service, Command | SSH (below) | `incus exec` |
+| Host | File, Package, Service, Command | SSH (below) | SSH to dev guests: one implementation |
 | UniFi | Networks, DHCP, firewall | Router API through the proxy | In-memory fake |
 | OpenBao | Mounts, policies, auth roles | OpenBao API | `bao server -dev` container |
 | Forgejo | Repos, runners, secrets | Forgejo API | Forgejo container |

@@ -15,6 +15,13 @@ RUN apk add --no-cache openrc openrc-init openssh-server docker \
  && sed -i 's/^root:\*:/root::/' /etc/shadow \
  && rm -f /etc/ssh/sshd_config.d/*
 
+# The packages test/Host installs, kept in apk's cache with the index: the stage network is internal, so apk has no
+# mirror to reach and installs from the cache.
+RUN mkdir -p /var/cache/apk \
+ && ln -s /var/cache/apk /etc/apk/cache \
+ && apk update \
+ && apk cache download lighttpd lighttpd-openrc
+
 COPY sshd_config /etc/ssh/sshd_config
 
 # On SIGTERM (docker stop), openrc-init stops the services and exits.
