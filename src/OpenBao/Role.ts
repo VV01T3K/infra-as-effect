@@ -1,0 +1,151 @@
+// What every role-like resource shares (AppRole and JWT roles, SSH roles, the JWT configuration): OpenBao keeps the
+// fields a write leaves out (infra-as-script's decisions.md; quirk 25), so a field removed from the props would keep
+// its old value. Each write therefore sends every field, a prop left out as OpenBao's default, and each plan
+// compares every field it sends with what OpenBao reads back.
+import * as Arr from "effect/Array";
+import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Predicate from "effect/Predicate";
+import * as Record from "effect/Record";
+import * as Schema from "effect/Schema";
+import { type Json, OpenBaoClient } from "./Client.ts";
+import { InvalidOpenBaoProps } from "./Errors.ts";
+
+/** The token settings every auth role has, in seconds where they are times. */
+export interface TokenProps {
+  /** Policies the login's token carries. @default [] */
+  tokenPolicies?: ReadonlyArray<string>;
+  /** Whether the token also carries the `default` policy. @default false */
+  tokenNoDefaultPolicy?: boolean;
+  /** Lifetime of the token, in seconds; 0 is the mount's default. @default 0 */
+  tokenTtl?: number;
+  /** Longest lifetime with renewals, in seconds; 0 is the mount's default. @default 0 */
+  tokenMaxTtl?: number;
+  /** Hard limit on the lifetime, in seconds; 0 for none. @default 0 */
+  tokenExplicitMaxTtl?: number;
+  /** Renewal period of a periodic token, in seconds; 0 for none. @default 0 */
+  tokenPeriod?: number;
+  /** How many times the token may be used; 0 for no limit. @default 0 */
+  tokenNumUses?: number;
+  /** `batch` tokens cannot be renewed or make child tokens; `default` is the mount's choice. @default "default" */
+  tokenType?: "default" | "service" | "batch";
+  /** Addresses (CIDR) the token may be used from; empty for any. @default [] */
+  tokenBoundCidrs?: ReadonlyArray<string>;
+}
+
+/** Every token field, a prop left out as OpenBao's default. */
+export const tokenFields = (props: TokenProps): Json => ({
+  token_policies: props.tokenPolicies ?? [],
+  token_no_default_policy: props.tokenNoDefaultPolicy ?? false,
+  token_ttl: props.tokenTtl ?? 0,
+  token_max_ttl: props.tokenMaxTtl ?? 0,
+  token_explicit_max_ttl: props.tokenExplicitMaxTtl ?? 0,
+  token_period: props.tokenPeriod ?? 0,
+  token_num_uses: props.tokenNumUses ?? 0,
+  token_type: props.tokenType ?? "default",
+  token_bound_cidrs: props.tokenBoundCidrs ?? [],
+  token_strictly_bind_ip: false,
+});
+
+/** Checks that `value` is a whole number of seconds, 0 or more. */
+export const checkSeconds = ({
+  resourceType,
+  prop,
+  value,
+}: {
+  readonly resourceType: string;
+  readonly prop: string;
+  readonly value: number | undefined;
+}) =>
+  value === undefined || (Number.isInteger(value) && value >= 0)
+    ? Effect.void
+    : Effect.fail(
+        InvalidOpenBaoProps.make({
+          resourceType,
+          prop,
+          message: `${value} is not a whole number of seconds, 0 or more`,
+        }),
+      );
+
+/** Checks the token props of an auth role. */
+export const checkTokenProps = Effect.fnUntraced(function* (
+  resourceType: string,
+  props: TokenProps,
+) {
+  for (const prop of [
+    "tokenTtl",
+    "tokenMaxTtl",
+    "tokenExplicitMaxTtl",
+    "tokenPeriod",
+    "tokenNumUses",
+  ] as const) {
+    yield* checkSeconds({ resourceType, prop, value: props[prop] });
+  }
+});
+
+/** A role's name or a mount path: what may stand in an API path. */
+const validSegment = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const validMount = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
+
+export const checkName = ({
+  resourceType,
+  prop,
+  value,
+  mount = false,
+}: {
+  readonly resourceType: string;
+  readonly prop: string;
+  readonly value: string;
+  readonly mount?: boolean;
+}) =>
+  (mount ? validMount : validSegment).test(value)
+    ? Effect.succeed(value)
+    : Effect.fail(
+        InvalidOpenBaoProps.make({
+          resourceType,
+          prop,
+          message: `"${value}" is not a ${mount ? "mount path" : "name"} (letters, digits, . _ -${mount ? " and /, no slash around it" : ""})`,
+        }),
+      );
+
+/**
+ * A value as compared: OpenBao reads an empty list or map back as `null` or as empty. Strings compare exactly (a
+ * claim's value is matched verbatim); maps by content, whatever their key order (`Equal.equals`).
+ */
+const canonical = (value: unknown): unknown => {
+  if (value === null || value === undefined) return null;
+  if (Arr.isArray(value)) return value.length === 0 ? null : Arr.map(value, canonical);
+  if (Predicate.isObject(value)) {
+    const map: Json = value;
+    return Record.isEmptyRecord(map) ? null : Record.map(map, canonical);
+  }
+  return value;
+};
+
+/** The fields of `want` whose value OpenBao holds differently in `have`. */
+export const changedFields = ({
+  want,
+  have,
+}: {
+  readonly want: Json;
+  readonly have: Json;
+}): ReadonlyArray<string> =>
+  Arr.filter(Record.keys(want), (key) => !Equal.equals(canonical(want[key]), canonical(have[key])));
+
+const Fields = Schema.Record(Schema.String, Schema.Unknown);
+
+/** Reads, writes and deletes role-like objects: every field at once. */
+export const makeFields = Effect.gen(function* () {
+  const bao = yield* OpenBaoClient;
+  return {
+    /** Every field at `path`, or `undefined` if nothing is there. */
+    observe: (path: string, noun: string) =>
+      bao
+        .read(path, `reading ${noun}`, Fields)
+        .pipe(Effect.map((found): Json | undefined => found)),
+    /** Writes every field of `body` to `path`. */
+    write: (path: string, noun: string, body: Json) =>
+      bao.write(path, `writing ${noun}`, body).pipe(Effect.asVoid),
+    remove: (path: string, noun: string) => bao.remove(path, `deleting ${noun}`),
+  };
+});

@@ -1,6 +1,7 @@
 // The SSH certificate authority: signs user keys (logins) and host keys (docs/plan.md, "Host provider").
-// Two CAs, as OpenBao's two SSH mounts will be: one whose key sshd trusts for logins (TrustedUserCAKeys), one
-// whose key clients trust for hosts (@cert-authority).
+// Two CAs, as OpenBao's two SSH mounts are: one whose key sshd trusts for logins (TrustedUserCAKeys), one whose key
+// clients trust for hosts (@cert-authority). Two implementations behind one interface: a local one for tests, and
+// OpenBao's SSH engines, so the SSH transport, Host and Docker work the same against either.
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -12,6 +13,7 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Str from "effect/String";
+import { OpenBaoClient } from "../OpenBao/Client.ts";
 import * as Owner from "../Owner.ts";
 import * as Process from "../Process.ts";
 
@@ -124,4 +126,88 @@ export class CertificateAuthority extends Context.Service<
   );
 
   static readonly layerLocal = Layer.effect(CertificateAuthority, CertificateAuthority.makeLocal);
+
+  /**
+   * OpenBao's SSH engines: `user` signs logins and `host` host keys, each with its signing role (`OpenBao.SshCa`
+   * and `OpenBao.SshRole`). The roles decide which principals and lifetimes a certificate may have; the
+   * `OpenBaoClient`'s token needs `update` on both `<mount>/sign/<role>` paths and `read` on `<mount>/config/ca`.
+   * The private keys never leave OpenBao.
+   */
+  static readonly makeOpenBao = Effect.fn("CertificateAuthority.makeOpenBao")(
+    function* (options: { readonly user: OpenBaoSigner; readonly host: OpenBaoSigner }) {
+      const bao = yield* OpenBaoClient;
+      const publicKey = (signer: OpenBaoSigner) =>
+        bao
+          .read(`${signer.mount}/config/ca`, `reading the CA of ${signer.mount}`, CaPublicKey)
+          .pipe(
+            Effect.flatMap((found) =>
+              found === undefined
+                ? Effect.fail(
+                    CertificateAuthorityError.make({
+                      message: `${signer.mount} in OpenBao has no CA`,
+                    }),
+                  )
+                : Effect.succeed(Str.trim(found.public_key)),
+            ),
+          );
+      const userCaPublicKey = yield* publicKey(options.user);
+      const hostCaPublicKey = yield* publicKey(options.host);
+
+      const sign = (signer: OpenBaoSigner, kind: "user" | "host") =>
+        Effect.fnUntraced(
+          function* (request: SignRequest) {
+            const validity = Duration.fromInputUnsafe(request.validity);
+            const signed = yield* bao.write(
+              `${signer.mount}/sign/${signer.role}`,
+              `signing a ${kind} key with ${signer.mount}/${signer.role}`,
+              {
+                public_key: Str.trim(request.publicKey),
+                valid_principals: Arr.join(request.principals, ","),
+                ttl: `${Math.ceil(Duration.toSeconds(validity))}s`,
+                cert_type: kind,
+              },
+            );
+            const decoded = yield* Schema.decodeUnknownEffect(Signed)(signed);
+            return Str.trim(decoded.signed_key);
+          },
+          Effect.mapError((cause) =>
+            CertificateAuthorityError.make({
+              message: `could not sign the ${kind} key: ${cause.message}`,
+              cause,
+            }),
+          ),
+        );
+
+      return CertificateAuthority.of({
+        userCaPublicKey,
+        hostCaPublicKey,
+        signUserKey: sign(options.user, "user"),
+        signHostKey: sign(options.host, "host"),
+      });
+    },
+    Effect.mapError((cause) =>
+      Schema.is(CertificateAuthorityError)(cause)
+        ? cause
+        : CertificateAuthorityError.make({
+            message: `could not use OpenBao's SSH CAs: ${cause.message}`,
+            cause,
+          }),
+    ),
+  );
+
+  static readonly layerOpenBao = (options: {
+    readonly user: OpenBaoSigner;
+    readonly host: OpenBaoSigner;
+  }) => Layer.effect(CertificateAuthority, CertificateAuthority.makeOpenBao(options));
 }
+
+/** An OpenBao SSH engine and the role it signs with. */
+export interface OpenBaoSigner {
+  /** The SSH engine's path, e.g. `ssh-user`. */
+  readonly mount: string;
+  /** The signing role, e.g. `owner`. */
+  readonly role: string;
+}
+
+const CaPublicKey = Schema.Struct({ public_key: Schema.String });
+const Signed = Schema.Struct({ signed_key: Schema.String });

@@ -201,7 +201,8 @@ container, network and temporary directory names the process that made it, and t
 whose process is gone (`src/Owner.ts`).
 
 **`CertificateAuthority`:** signs user keys (logins) and host keys. Local implementation: `ssh-keygen` with a CA
-key made per run in a temporary directory. The OpenBao implementation comes with the live phases.
+key made per run in a temporary directory. OpenBao implementation (`makeOpenBao`): each signing goes to an SSH
+engine's `sign/<role>`; the CA keys never leave OpenBao.
 
 **SSH transport:** the OpenSSH client (certificates, agents and YubiKeys work as for a person), one
 `ControlMaster` connection per host, `known_hosts` with one `@cert-authority` line, never accept-on-first-use.
