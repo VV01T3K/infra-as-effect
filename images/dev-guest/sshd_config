@@ -11,3 +11,6 @@ KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 PermitEmptyPasswords no
 Subsystem sftp internal-sftp
+# Tests refuse logins on purpose, all from this computer: sshd answers each one with its refusal instead of
+# turning the next attempts into connection resets.
+PerSourcePenalties no

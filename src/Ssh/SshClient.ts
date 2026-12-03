@@ -1,6 +1,8 @@
 // The SSH transport (docs/plan.md, "Host provider"): the OpenSSH client, certificates only. Hosts are trusted by
 // one `@cert-authority` known_hosts line, never on first use. One ControlMaster connection per host serves every
-// command of a run; closing the client's scope ends the connections and deletes their sockets.
+// command of a run, the client's and those of programs that run ssh with its config (the Docker CLI); closing the
+// client's scope ends the connections and deletes their sockets.
+import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -10,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Str from "effect/String";
@@ -82,12 +85,25 @@ const sessionsPerConnection = 10;
 /** ssh's exit code for its own failures; a remote command can exit with it too (ssh(1), "EXIT STATUS"). */
 const sshFailed = 255;
 
+/** An ssh_config file applying `options` to every host; each value quoted as one argument. */
+const configFile = (options: Record<string, string>): string =>
+  Arr.join(
+    Arr.map(Record.toEntries(options), ([key, value]) => `${key} "${value}"\n`),
+    "",
+  );
+
 /** Quotes `value` as one word for a POSIX shell. */
 export const quote = (value: string): string => `'${Str.replaceAll("'", `'\\''`)(value)}'`;
 
 export class SshClient extends Context.Service<
   SshClient,
   {
+    /**
+     * Path of an ssh_config file with the client's identity, known_hosts and connections. A program that runs
+     * `ssh -F <config>` reaches hosts as the client does, over the client's connection to each, and the client's
+     * scope ends the connections it opened.
+     */
+    readonly config: string;
     /**
      * Runs `script` with the host's login shell; returns its exit code and output, whatever the exit code. Fails
      * if the connection is lost while it runs.
@@ -122,53 +138,59 @@ export class SshClient extends Context.Service<
       });
       const knownHosts = path.join(directory, "known_hosts");
       yield* fs.writeFileString(knownHosts, `${Str.trim(options.knownHosts)}\n`);
-      // %C: a hash of the local host, remote host, port and user; one socket per host.
-      const controlPath = path.join(directory, "%C");
-
-      const common = [
-        "-F",
-        "none",
-        "-i",
-        options.identity.key,
-        "-o",
-        `CertificateFile=${options.identity.certificate}`,
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        `UserKnownHostsFile=${knownHosts}`,
-        "-o",
-        "GlobalKnownHostsFile=/dev/null",
-        "-o",
-        `ConnectTimeout=${Duration.toSeconds(Duration.fromInputUnsafe(connectTimeout))}`,
-        // A host that stops answering ends the connection after 45 seconds instead of hanging a command.
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-o",
-        `ControlPath=${controlPath}`,
-        "-l",
-        options.user,
-      ];
+      // One socket per master connection, nothing else: the finalizer ends every master it finds here.
+      const control = path.join(directory, "control");
+      yield* fs.makeDirectory(control);
+      const config = path.join(directory, "config");
+      yield* fs.writeFileString(
+        config,
+        configFile({
+          IdentityFile: options.identity.key,
+          CertificateFile: options.identity.certificate,
+          IdentitiesOnly: "yes",
+          BatchMode: "yes",
+          StrictHostKeyChecking: "yes",
+          UserKnownHostsFile: knownHosts,
+          GlobalKnownHostsFile: "/dev/null",
+          ConnectTimeout: `${Duration.toSeconds(Duration.fromInputUnsafe(connectTimeout))}`,
+          // A host that stops answering ends the connection after 45 seconds instead of hanging a command.
+          ServerAliveInterval: "15",
+          ServerAliveCountMax: "3",
+          // %C: a hash of the local host, remote host, port and user; one socket per host.
+          ControlPath: path.join(control, "%C"),
+          // The first ssh to reach a host, this client's or another program's, opens its master connection and
+          // leaves it running in the background; every later one goes over it.
+          ControlMaster: "auto",
+          ControlPersist: "yes",
+          User: options.user,
+        }),
+      );
+      const common = ["-F", config];
 
       // Hosts with an open master connection, each with its free session slots. Connecting holds the lock, so two
       // commands for a new host open one connection between them.
       const connected = yield* SynchronizedRef.make(HashMap.empty<string, Semaphore.Semaphore>());
 
-      // Ends every master connection before the directory holding their sockets is deleted.
+      // Ends every master connection, including those another program opened through the config, before the
+      // directory holding their sockets is deleted.
       yield* Effect.addFinalizer(() =>
-        SynchronizedRef.get(connected).pipe(
-          Effect.flatMap((hosts) =>
+        fs.readDirectory(control).pipe(
+          Effect.flatMap((sockets) =>
             Effect.forEach(
-              HashMap.keys(hosts),
-              (host) => Process.exec("ssh", [...common, "-O", "exit", host]).pipe(Effect.ignore),
+              sockets,
+              (socket) =>
+                Process.exec("ssh", [
+                  ...common,
+                  "-o",
+                  `ControlPath=${path.join(control, socket)}`,
+                  "-O",
+                  "exit",
+                  socket,
+                ]).pipe(Effect.ignore),
               { concurrency: "unbounded", discard: true },
             ),
           ),
+          Effect.ignore,
           Effect.provide(services),
         ),
       );
@@ -180,17 +202,10 @@ export class SshClient extends Context.Service<
             onSome: (sessions) => Effect.succeed([sessions, hosts] as const),
             onNone: () =>
               Effect.gen(function* () {
-                // -f returns once the login succeeded and leaves the master in the background until `-O exit`.
-                const output = yield* Process.exec("ssh", [
-                  ...common,
-                  "-o",
-                  "ControlMaster=yes",
-                  "-o",
-                  "ControlPersist=yes",
-                  "-N",
-                  "-f",
-                  host,
-                ]).pipe(
+                // Opens the master, which stays in the background until `-O exit`, or goes over the one another
+                // program opened. A program opening one at the same moment wins or loses the socket, and the
+                // loser's command runs over a connection of its own that ends with it.
+                const output = yield* Process.exec("ssh", [...common, host, "true"]).pipe(
                   Effect.provide(services),
                   Effect.mapError((cause) =>
                     SshConnectionError.make({
@@ -270,7 +285,7 @@ export class SshClient extends Context.Service<
         return output.stdout;
       });
 
-      return SshClient.of({ exec, run });
+      return SshClient.of({ config, exec, run });
     },
     Effect.mapError((cause) =>
       Schema.is(SshClientError)(cause)

@@ -176,6 +176,7 @@ doctrine", "Typed Error Doctrine", "Provider Modes & Local Providers") and its D
 | `src/Ssh/` | `CertificateAuthority` service and the SSH transport (OpenSSH client) |
 | `src/Proxmox/` | `Lxc` resource; live on `@distilled.cloud/proxmox`, local on a dev guest container |
 | `src/Host/` | `File`, `Package`, `Service`, `Command` resources over the SSH transport |
+| `src/Docker/` | Alchemy's Docker providers over the SSH transport, and `LoadedImage` |
 | `test/<Area>/*.test.ts` | Tests that create real guests and destroy them in `afterAll` |
 
 **Dev guest:** a privileged container on its own Docker network, `dns_search: ["."]`, no published ports. sshd
@@ -198,4 +199,7 @@ typed error; existing guests are taken over only with `--adopt`; resources are k
 removal policy says destroy.
 
 **Docker over SSH:** Alchemy's `Docker.Context` with `host=ssh://root@<guest>`, using the SSH transport's
-certificate and `known_hosts`.
+certificate and `known_hosts`. The Docker CLI runs `ssh` from `PATH`, so the providers put a wrapper first on it
+that runs ssh with the transport's config; Docker's commands then share the transport's connection to the guest.
+Guests have no registry: `LoadedImage` copies an image from this computer (`docker save`, `docker load` over the
+same connection) under a reference of its own, and removes it with the resource.
