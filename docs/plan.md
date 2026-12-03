@@ -153,6 +153,11 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
    (live, and a fake for local stages); OpenBao as the certificate authority and secret store; Research Cruise's
    own stack in its repository. Done when one command builds the whole lab from nothing in the check stage,
    restores real restic snapshots into it, and the services answer.
+   Last step, a review before switch-over (owner, 2026-12-03): with the whole lab built, check what each component
+   really costs (provider code, workarounds, test time, flakiness, Alchemy engine gaps such as S13/S4), whether the
+   components kept on purpose (CrowdSec, PDM, two CI runners, the DNS cluster, apps-proxy) still earn their place,
+   and whether the from-nothing build plus restore works without cycles and how long it takes. Not a new rethink:
+   decisions are reopened only on that evidence. The owner answers the open questions here.
 4. **Switch over** (live, every step started by the owner and verified live), in order:
    1. read-only plans against the live machines with adoption, compared with OpenTofu's;
    2. the router by adoption (never destroyed);
