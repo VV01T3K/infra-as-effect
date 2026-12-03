@@ -16,6 +16,7 @@
     "@alchemy.run/docker": "2.0.0-beta.88",
     "@distilled.cloud/proxmox": "1.0.0-rc.22",
     "@distilled.cloud/s3": "1.0.0-rc.22",
+    "@distilled.cloud/technitium": "1.0.0-rc.22",
     "@effect/platform-bun": "4.2.0",
     "alchemy": "2.0.0-beta.88",
     "effect": "4.2.0"

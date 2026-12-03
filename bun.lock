@@ -8,6 +8,7 @@
         "@alchemy.run/docker": "2.0.0-beta.88",
         "@distilled.cloud/proxmox": "1.0.0-rc.22",
         "@distilled.cloud/s3": "1.0.0-rc.22",
+        "@distilled.cloud/technitium": "1.0.0-rc.22",
         "@effect/platform-bun": "4.2.0",
         "alchemy": "2.0.0-beta.88",
         "effect": "4.2.0",
@@ -38,6 +39,8 @@
     "@distilled.cloud/proxmox": ["@distilled.cloud/proxmox@1.0.0-rc.22", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.22" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-7BRVANERhcsSd56/VQyZYwJRC3kXVA+Tr+/dF3rNeHvYWNz+H79mMZD2kAtxwtpte+jL7lxfPhP62TpSML3MUQ=="],
 
     "@distilled.cloud/s3": ["@distilled.cloud/s3@1.0.0-rc.22", "", { "dependencies": { "@distilled.cloud/aws4signer": "1.0.0-rc.22", "@distilled.cloud/core": "1.0.0-rc.22" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-a9e5D9907SKWJq0npzTa4wIK2YXcD1njidPXk+i04nTscJ6t2eWnaBtItqxiMIPfJ0uQLeT3NAb483L7HVsiqw=="],
+
+    "@distilled.cloud/technitium": ["@distilled.cloud/technitium@1.0.0-rc.22", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.22" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-uDlJFx34kGgk3A09oMOzTy3tRjXt2D4wJARsmqYFu0q3afMXp6WsunPtJsaB5yvJP23ERnK6ETzA9sfbikeQDA=="],
 
     "@effect/platform-bun": ["@effect/platform-bun@4.2.0", "", { "dependencies": { "@effect/platform-node-shared": "4.2.0" }, "peerDependencies": { "effect": "^4.2.0" } }, "sha512-cfkZD1TAMFbLqujyMjTrMKiawBS3I6Yaf8piaGXdZvGSyMXYjnGoQaqxi0RB8BG53MWnGnEgprWgQUm/8Rzd9w=="],
 
