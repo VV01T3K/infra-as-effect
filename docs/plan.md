@@ -142,7 +142,7 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
 
 1. **Foundations** (local): the dev and check stages; the Proxmox, Host and Docker-over-SSH providers, each with a
    live and a local implementation. Done when the suite creates and destroys guests through the Proxmox provider in
-   both stages, sets up a guest over SSH and deploys a container into it. Toolchain done 2026-12-03.
+   both stages, sets up a guest over SSH and deploys a container into it. Done 2026-12-03 (PRs #1-#6).
 2. **Rethink** (design, runs alongside phase 1): question the legacy architecture instead of porting it. Every
    service, guest, tool and decision in infra-as-script (and the "Decided" list above) has to earn its place for a
    one-person homelab: keep it, simplify it, replace it with something better suited, or drop it. Earlier
