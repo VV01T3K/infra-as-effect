@@ -7,7 +7,7 @@ phases.
 
 ## Local only
 
-Every stack here deploys to this computer: local Docker, Incus, fakes, `Alchemy.localState()`. The lab (router,
+Every stack here deploys to this computer: local Docker, a Proxmox VE in QEMU (the check stage), fakes, `Alchemy.localState()`. The lab (router,
 torus, kestrel, their guests) is reached only in the live phases, which the owner starts. infra-as-script's
 `AGENTS.md` rules and "Lessons already paid for" apply here too; "rule N" means its rule N. Two lessons bite
 local stacks directly: give test containers `dns_search: ["."]` (this computer's search domain is the lab's), and

@@ -118,9 +118,10 @@ Tailscale SSH.
 
 ### Stages
 
-- **dev** (seconds): guests are privileged Docker containers on this computer (Incus is not installed and system
-  installs are off, owner 2026-12-03), local Docker for services, a fake router. Test containers get
+- **dev** (seconds): guests are privileged Docker containers on this computer, local Docker for services, a fake router. Test containers get
   `dns_search: ["."]` and ACME points at an address that answers nothing (lessons in infra-as-script's `AGENTS.md`).
+  Incus is dropped (owner, 2026-12-03): LXC-specific behaviour is tested on real Proxmox in the check stage, and
+  nothing gets installed on the owner's laptop. Maybe later for CI only.
 - **check** (before every deploy, also in CI): Proxmox VE in a QEMU VM with KVM, run inside a Docker container
   (no system QEMU), resumed from a memory snapshot on a throwaway overlay; includes a restore drill from real restic snapshots.
 - **live**: the router, torus and kestrel.
