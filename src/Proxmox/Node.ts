@@ -62,11 +62,15 @@ export class ProxmoxNode extends Context.Service<
       template: string,
       config: Readonly<Record<string, string | number>>,
     ) => Effect.Effect<void, NodeError>;
-    /** Sets and deletes keys. A running guest applies what it can at once and keeps the rest pending. */
+    /**
+     * Sets and deletes keys, and drops the pending changes of the keys in `revert`. A running guest applies what it
+     * can at once and keeps the rest pending.
+     */
     readonly update: (
       guest: Guest,
       set: Readonly<Record<string, string>>,
       remove: ReadonlyArray<string>,
+      revert: ReadonlyArray<string>,
     ) => Effect.Effect<void, NodeError>;
     /** Grows a disk (`rootfs`, `mp0`, ...) to `size` (`4G`). */
     readonly resize: (guest: Guest, disk: string, size: string) => Effect.Effect<void, NodeError>;

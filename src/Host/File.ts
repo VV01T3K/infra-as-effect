@@ -84,6 +84,9 @@ const sha256 = (content: string) => new Bun.CryptoHasher("sha256").update(conten
 /** Four octal digits, as `stat -c %a` prints them once padded. */
 const normalizeMode = (mode: string) => Str.padStart(Str.replace(/^0+(?=\d)/, "")(mode), 4, "0");
 
+/** A user or group name as `stat -c %U` prints it: not a number, not empty. */
+const validName = /^(?!\d+$)[A-Za-z0-9_][A-Za-z0-9._-]*\$?$/;
+
 /** The attributes `props` describe, or the prop that cannot be applied. */
 const desired = (props: FileProps) =>
   Effect.gen(function* () {
@@ -93,6 +96,24 @@ const desired = (props: FileProps) =>
         prop: "path",
         message: `${props.path} is not an absolute path`,
       });
+    }
+    if (Str.endsWith("/")(props.path)) {
+      return yield* InvalidHostProps.make({
+        resourceType,
+        prop: "path",
+        message: `${props.path} names a directory, not a file`,
+      });
+    }
+    // The host reports names: a number, or nothing, would never compare equal and every plan would change it.
+    for (const prop of ["owner", "group"] as const) {
+      const name = props[prop];
+      if (name !== undefined && !validName.test(name)) {
+        return yield* InvalidHostProps.make({
+          resourceType,
+          prop,
+          message: `"${name}" is not a user or group name`,
+        });
+      }
     }
     const mode = props.mode ?? "0644";
     if (!/^[0-7]{3,4}$/.test(mode)) {
@@ -134,7 +155,8 @@ export const FileProvider = Provider.effect(
         [
           `p=${quote(path)}`,
           `if [ -L "$p" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then exit ${exit.notRegular}; fi`,
-          `[ -e "$p" ] || exit 0`,
+          // `-e` is false too for a path that cannot be looked up: only "No such file or directory" is absent.
+          `if [ ! -e "$p" ]; then e=$(LC_ALL=C stat -- "$p" 2>&1 >/dev/null) || case $e in *"No such file or directory") exit 0 ;; *) echo "$e" >&2; exit 1 ;; esac; fi`,
           `stat -c '%a %U %G' "$p" && sha256sum < "$p"`,
         ],
         "\n",

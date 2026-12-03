@@ -18,6 +18,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
+import * as Owner from "../Owner.ts";
 import * as Process from "../Process.ts";
 
 /** The ISO infra-as-script's `inventory/hosts.yml` pins (`proxmox_iso`); keep the two the same. */
@@ -117,6 +118,8 @@ const prepare = Effect.fn("Check.prepare")(
         name,
         "--label",
         label,
+        "--label",
+        `${Owner.label}=${yield* Owner.labelValue}`,
         "--device",
         "/dev/kvm",
         ...dnsFlags,
@@ -172,6 +175,12 @@ export const requestInit = (
  */
 export const stage = Effect.fn("Check.stage")(function* () {
   const runId = (yield* Random.nextIntBetween(0, 0xffff_ffff)).toString(16);
+  // What killed runs left: their finalizers never ran.
+  yield* Owner.sweep.pipe(
+    Effect.mapError((cause) =>
+      CheckStageError.make({ message: `could not remove what killed runs left: ${cause.message}` }),
+    ),
+  );
   const { image, cacheVolume } = yield* prepare(runId);
 
   const since = performance.now();
@@ -184,6 +193,8 @@ export const stage = Effect.fn("Check.stage")(function* () {
       name,
       "--label",
       label,
+      "--label",
+      `${Owner.label}=${yield* Owner.labelValue}`,
       "--device",
       "/dev/kvm",
       ...dnsFlags,
@@ -225,10 +236,20 @@ export const stage = Effect.fn("Check.stage")(function* () {
       Effect.catchTag("PlatformError", () => Effect.succeed(false)),
     );
   if (!resumed) {
-    const logs = yield* docker(["logs", "--tail", "20", name]).pipe(
+    // `check-pve resume` says why on stderr, which `docker logs` passes on as its own.
+    const logs = yield* Process.exec("docker", ["logs", "--tail", "20", name]).pipe(
+      Effect.map(({ stdout, stderr }) => Str.trim(`${stdout}\n${stderr}`) || "(no logs)"),
       Effect.orElseSucceed(() => "(no logs)"),
     );
-    return yield* CheckStageError.make({ message: `the VM did not resume: ${logs}` });
+    const state = yield* docker([
+      "inspect",
+      "--format",
+      "{{.State.Status}} {{.State.ExitCode}}",
+      name,
+    ]).pipe(Effect.orElseSucceed(() => "unknown"));
+    return yield* CheckStageError.make({
+      message: `the VM did not resume (container ${state}): ${logs}`,
+    });
   }
   yield* HttpClient.get(`${url}/api2/json/version`, {
     headers: { authorization: `PVEAPIToken=${info.tokenId}=${info.tokenSecret}` },

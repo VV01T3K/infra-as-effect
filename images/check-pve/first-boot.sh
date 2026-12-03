@@ -13,10 +13,12 @@ echo "refclock PHC /dev/ptp0 poll 2" >/etc/chrony/conf.d/ptp-kvm.conf
 sed -i 's/^makestep .*/makestep 1 -1/' /etc/chrony/chrony.conf
 systemctl restart chrony
 
-# An Alpine template in local storage, from Proxmox's template index.
-pveam update
-template=$(pveam available --section system | awk '$2 ~ /^alpine-.*_amd64\.tar/ {print $2}' | sort -V | tail -n 1)
-pveam download local "$template"
+# The Alpine template in local storage, from the disc `check-pve build` attached: the VM has no way out.
+mkdir -p /mnt/template
+mount -o ro /dev/disk/by-label/CHECK-PVE-TEMPLATE /mnt/template
+template=$(basename /mnt/template/*.tar.xz)
+cp "/mnt/template/$template" /var/lib/vz/template/cache/
+umount /mnt/template
 
 fingerprint=$(openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256 | cut -d= -f2)
 

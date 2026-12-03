@@ -2,9 +2,10 @@
 // provider uses it to plan and to apply; the local node uses it to behave as Proxmox VE does. Pure: no calls.
 //
 // What Proxmox VE 9 applies to a running container at once (PVE::LXC::Config's hotplug, checked against the check
-// stage): hostname, cores, memory, swap, onboot, tags, a network interface, a new mount point, a bigger disk. It
-// keeps everything else as a pending change until the container restarts: features, nameserver, the console
-// mode, changes to an existing mount point and removing one. Some things only a new container can change.
+// stage): hostname, cores, memory, swap, onboot, tags, a network interface, a new mount point, a mount point's
+// backup flag, a bigger disk. It keeps everything else as a pending change until the container restarts: features,
+// nameserver, the console mode, other changes to an existing mount point and removing one. Some things only a new
+// container can change.
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -16,7 +17,10 @@ import { InvalidLxcProps } from "./Errors.ts";
 
 /** A volume of its own, mounted into the guest. */
 export interface MountPoint {
-  /** Absolute path in the guest. */
+  /**
+   * Absolute path in the guest; it identifies the mount point. A new path is a new volume: the volume at the old
+   * path is detached at the next restart, and Proxmox VE keeps it as an unused disk.
+   */
   path: string;
   /** Storage that holds the volume, e.g. `local-lvm`. */
   storage: string;
@@ -290,15 +294,38 @@ export const createConfig = (props: LxcProps): Record<string, string | number> =
 const mountKey = /^mp(\d+)$/;
 
 /**
+ * Whether two values of a mount point key differ in nothing but the backup flag: a change Proxmox VE 9 applies to a
+ * running guest at once.
+ */
+export const onlyBackupDiffers = ({
+  from,
+  to,
+}: {
+  readonly from: string;
+  readonly to: string;
+}): boolean => {
+  const a = parseOptions(from);
+  const b = parseOptions(to);
+  const keys = Arr.dedupe([...Record.keys(a.options), ...Record.keys(b.options)]);
+  return (
+    a.volume === b.volume &&
+    Arr.every(keys, (key) => key === "backup" || a.options[key] === b.options[key])
+  );
+};
+
+/**
  * What differs between `props` and `observed`, and how each difference reaches a running guest. Keys the props do
- * not describe (description, tags, other features than nesting) are left alone.
+ * not describe (description, tags, other features than nesting) are left alone. `running`, the configuration
+ * without pending changes, finds a mount point whose volume a pending change moves or detaches.
  */
 export const changes = ({
   props,
   observed,
+  running,
 }: {
   readonly props: LxcProps;
   readonly observed: Observed;
+  readonly running?: Observed | undefined;
 }): ReadonlyArray<Change> => {
   const found: Array<Change> = [];
   const compare = (
@@ -386,53 +413,99 @@ export const changes = ({
     }
   }
 
+  // A mount point is its path: a key whose volume is mounted at the path keeps it, whatever its index. Matching by
+  // index would mount one volume where another was after a mount point before it is removed. The running guest's
+  // volumes come first: a pending change may move one away from its path, or another onto it.
+  const mountsOf = (config: Observed) =>
+    Arr.filterMap(Record.toEntries(config), ([key, raw]) => {
+      const have = text(raw);
+      return mountKey.test(key) && have !== undefined
+        ? Result.succeed({ key, have, parsed: parseOptions(have) })
+        : Result.failVoid;
+    });
+  const observedMounts = mountsOf(observed);
+  const runningMounts = running === undefined ? observedMounts : mountsOf(running);
   const mounts = props.mountPoints ?? [];
+  const atPath = (list: typeof observedMounts, path: string, free: (key: string) => boolean) =>
+    Arr.findFirst(list, (item) => item.parsed.options["mp"] === path && free(item.key));
+  const fromRunning = Arr.map(mounts, (mount) => atPath(runningMounts, mount.path, () => true));
+  /** Keys that keep the volume of a wanted path: never removed, never given to a new one. */
+  const kept = new Set(
+    Arr.flatMap(fromRunning, (match) => Option.toArray(Option.map(match, (m) => m.key))),
+  );
+  const taken = new Set([
+    ...kept,
+    ...Arr.map([...observedMounts, ...runningMounts], (mount) => mount.key),
+  ]);
+  let next = 0;
+  /** The lowest mount point key no volume uses, for a new mount point. */
+  const freeKey = () => {
+    while (taken.has(`mp${next}`)) next++;
+    const key = `mp${next}`;
+    taken.add(key);
+    return key;
+  };
   Arr.forEach(mounts, (mount, index) => {
-    const key = `mp${index}`;
-    const have = value(key);
-    if (have === undefined) {
+    const existing = Option.orElse(Arr.get(fromRunning, index).pipe(Option.flatten), () =>
+      atPath(observedMounts, mount.path, (key) => !kept.has(key)),
+    );
+    if (Option.isNone(existing)) {
       found.push({
-        key,
+        key: freeKey(),
         kind: "live",
         from: undefined,
         to: mountOptions(`${mount.storage}:${mount.size}`, mount, undefined),
       });
       return;
     }
-    const parsed = parseOptions(have);
+    const { key, have, parsed } = existing.value;
+    kept.add(key);
+    const pending = text(observed[key]);
     const volume = parsed.volume ?? "";
     const haveSize = gibibytes(parsed.options["size"]) ?? 0;
     if (Str.split(volume, ":")[0] !== mount.storage || haveSize > mount.size) {
       found.push({
         key,
         kind: "replace",
-        from: have,
+        from: pending,
         to: mountOptions(`${mount.storage}:${mount.size}`, mount, undefined),
       });
       return;
     }
-    if (
-      parsed.options["mp"] !== mount.path ||
-      (parsed.options["backup"] ?? "0") !== flag(mount.backup ?? false)
-    ) {
+    // Only the backup flag may change: options the props do not describe stay, a pending change's too when it keeps
+    // the volume at the path.
+    const waiting = pending === undefined ? undefined : parseOptions(pending);
+    const basis =
+      waiting !== undefined && waiting.volume === volume && waiting.options["mp"] === mount.path
+        ? waiting.options
+        : parsed.options;
+    const to = `${volume},${formatOptions(
+      Record.toEntries({ ...basis, backup: flag(mount.backup ?? false) }),
+    )}`;
+    if (to !== pending) {
       found.push({
         key,
-        kind: "restart",
-        from: have,
-        to: mountOptions(volume, mount, parsed.options["size"]),
+        // Proxmox VE 9 applies a mount point's backup flag to a running guest at once; anything else waits for the
+        // restart. The running value itself only takes back a pending change.
+        kind: to !== have && onlyBackupDiffers({ from: have, to }) ? "live" : "restart",
+        from: pending,
+        to,
       });
     }
     if (haveSize < mount.size)
-      found.push({ key, kind: "resize", from: have, to: `${mount.size}G` });
+      found.push({ key, kind: "resize", from: pending, to: `${mount.size}G` });
   });
-  const extra = Arr.filter(Record.keys(observed), (key) => {
-    const match = mountKey.exec(key);
-    return match !== null && Number(match[1]) >= mounts.length;
-  });
-  Arr.forEach(Arr.sort(extra, Order.String), (key) => {
-    // Removed from the props: detached at the next restart. Proxmox VE keeps the volume as an unused disk.
-    found.push({ key, kind: "restart", from: value(key), to: undefined });
-  });
+  const removed = Arr.filter(observedMounts, (mount) => !kept.has(mount.key));
+  Arr.forEach(
+    Arr.sort(
+      Arr.map(removed, (mount) => mount.key),
+      Order.String,
+    ),
+    (key) => {
+      // Removed from the props: detached at the next restart. Proxmox VE keeps the volume as an unused disk.
+      found.push({ key, kind: "restart", from: value(key), to: undefined });
+    },
+  );
   return found;
 };
 

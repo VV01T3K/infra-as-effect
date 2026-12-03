@@ -7,7 +7,9 @@ import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Record from "effect/Record";
+import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Host from "../../src/Host/index.ts";
 import * as Process from "../../src/Process.ts";
@@ -37,6 +39,27 @@ const { test, beforeAll } = Test.make({ providers: providersFor(signedLogin) });
 // The same providers, logging in with a key that has no certificate.
 const unsigned = Test.make({ providers: providersFor(unsignedLogin) });
 
+/** The guest's container, once the stage runs. */
+const guestName = Deferred.makeUnsafe<string>();
+/** An SshClient that runs scripts in the guest as `nobody`, who may not read everything root may. */
+const nobodyClient = Effect.gen(function* () {
+  const name = yield* Deferred.await(guestName);
+  const services = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
+  return SshClient.of({
+    config: "",
+    exec: (_host, script) =>
+      Process.exec("docker", ["exec", "--user", "65534:65534", name, "sh", "-c", script]).pipe(
+        Effect.provide(services),
+        Effect.orDie,
+      ),
+    run: () => Effect.die("these tests only observe"),
+  });
+});
+// The providers, observing as `nobody`.
+const asNobody = Test.make({
+  providers: Host.providers.pipe(Layer.provide(Layer.effect(SshClient, nobodyClient))),
+});
+
 const fixture = beforeAll(
   Effect.gen(function* () {
     const ca = yield* CertificateAuthority.makeLocal;
@@ -52,6 +75,7 @@ const fixture = beforeAll(
       knownHosts: stage.knownHosts,
       user: "root",
     });
+    yield* Deferred.succeed(guestName, guest.name);
     yield* Deferred.succeed(unsignedLogin, {
       identity: { key: identity.key, certificate: `${identity.key}-missing-cert.pub` },
       knownHosts: stage.knownHosts,
@@ -362,6 +386,101 @@ unsigned.test.provider(
       expect(String(error)).toContain("Permission denied (publickey)");
       const written = yield* succeedsInGuest(guest, "[ -e /srv/unreachable ]");
       expect(written).toBe(false);
+    }),
+  { timeout: 120_000 },
+);
+
+asNobody.test.provider(
+  "a file under a directory the login may not search is unreadable, not absent",
+  (stack) =>
+    Effect.gen(function* () {
+      const { guest } = yield* fixture;
+      yield* inGuest(guest, "mkdir -m 700 /srv/closed && echo theirs > /srv/closed/file");
+      const error: unknown = yield* Effect.flip(
+        stack.plan(
+          Host.File("closed", { host: guest.address, path: "/srv/closed/file", content: "ours\n" }),
+        ),
+      );
+      expect(error).toBeInstanceOf(Host.UnexpectedOutput);
+      expect(String(error)).toContain("Permission denied");
+      yield* inGuest(guest, "rm -r /srv/closed");
+    }),
+  { timeout: 120_000 },
+);
+
+asNobody.test.provider(
+  "an installed package whose world file the login may not read is unreadable, not absent",
+  (stack) =>
+    Effect.gen(function* () {
+      const { guest } = yield* fixture;
+      const ssh = Host.Package("ssh", { host: guest.address, name: "openssh-server" }).pipe(
+        adopt(true),
+      );
+      const readable = yield* stack.plan(ssh);
+      expect(actions(readable)).toEqual({ ssh: "adopted" });
+      yield* inGuest(guest, "chmod 600 /etc/apk/world");
+      const error: unknown = yield* Effect.flip(stack.plan(ssh));
+      yield* inGuest(guest, "chmod 644 /etc/apk/world");
+      expect(error).toBeInstanceOf(Host.UnexpectedOutput);
+      expect(String(error)).toContain("Permission denied");
+    }),
+  { timeout: 120_000 },
+);
+
+test.provider(
+  "a file's owner and group are names and its path names a file: anything else fails before it is written",
+  (stack) =>
+    Effect.gen(function* () {
+      const { guest } = yield* fixture;
+      yield* stack.destroy();
+      const file = (props: Partial<Host.FileProps>) =>
+        Host.File("invalid", { host: guest.address, path: "/srv/invalid", content: "", ...props });
+      const invalid = [
+        { owner: "0" },
+        { group: "0" },
+        { owner: "" },
+        { group: "" },
+        { path: "/srv/invalid/" },
+      ];
+      const errors = yield* Effect.forEach(
+        invalid,
+        (props) => Effect.flip(stack.deploy(file(props))),
+        {
+          concurrency: 1,
+        },
+      );
+      expect(Arr.map(errors, (error) => Schema.is(Host.InvalidHostProps)(error))).toEqual(
+        Arr.map(invalid, () => true),
+      );
+      const written = yield* succeedsInGuest(guest, "[ -e /srv/invalid ]");
+      expect(written).toBe(false);
+      yield* stack.destroy();
+      yield* inGuest(guest, "rm -rf /srv/invalid");
+    }),
+  { timeout: 120_000 },
+);
+
+test.provider(
+  "a file's owner may be a name that starts with a digit",
+  (stack) =>
+    Effect.gen(function* () {
+      const { guest } = yield* fixture;
+      yield* stack.destroy();
+      yield* inGuest(guest, "adduser -D 1svc");
+      const file = Host.File("digit", {
+        host: guest.address,
+        path: "/srv/digit",
+        content: "",
+        owner: "1svc",
+        group: "1svc",
+      });
+      yield* stack.deploy(file);
+      const owner = yield* stdoutInGuest(guest, "stat -c '%U:%G' /srv/digit");
+      expect(owner).toBe("1svc:1svc");
+      const again = yield* stack.plan(file);
+      expect(actions(again)).toEqual({ digit: "noop" });
+      yield* stack.destroy();
+      yield* inGuest(guest, "deluser --remove-home 1svc");
     }),
   { timeout: 120_000 },
 );

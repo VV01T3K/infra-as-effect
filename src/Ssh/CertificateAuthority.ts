@@ -12,6 +12,7 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Str from "effect/String";
+import * as Owner from "../Owner.ts";
 import * as Process from "../Process.ts";
 
 export class CertificateAuthorityError extends Schema.TaggedError<
@@ -60,7 +61,9 @@ export class CertificateAuthority extends Context.Service<
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const services = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "infra-as-effect-ca-" });
+    const directory = yield* fs.makeTempDirectoryScoped({
+      prefix: yield* Owner.prefix("infra-as-effect-ca"),
+    });
 
     const makeCa = Effect.fnUntraced(function* (name: string) {
       const key = path.join(directory, name);

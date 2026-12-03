@@ -10,6 +10,7 @@ import { Stack } from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Record from "effect/Record";
 import {
   addressOf,
@@ -40,19 +41,26 @@ export interface LxcAttributes {
   hostname: string;
   /** The guest's IPv4 address without its prefix length; `undefined` with DHCP. */
   address: string | undefined;
+  /**
+   * The tag this resource put on the guest (`iae-…`); `undefined` for a guest it has not taken over yet. A guest at
+   * the vmid without it is another guest, which only adoption takes over.
+   */
+  ownerTag: string | undefined;
 }
 
 /**
  * A container guest's configuration. Use {@link Lxc}, which declares it with its {@link LxcRestart}.
  *
  * Each deploy reads the guest from its node and changes what differs. A running guest takes hostname, cores,
- * memory, swap, network, a new mount point and a bigger disk at once, without a restart. Features, nameservers, the
- * console mode and changes to an existing mount point wait as pending changes, which the guest's `LxcRestart` applies
- * with a restart. A change that needs a new guest (vmid, node, root disk storage, a smaller disk, unprivileged) fails
+ * memory, swap, network, a new mount point, a mount point's backup flag and a bigger disk at once, without a
+ * restart. Features, nameservers, the console mode and removing a mount point wait as pending changes, which the
+ * guest's `LxcRestart` applies with a restart. A mount point is its path: a new path is a new volume. A change that needs a new guest (vmid, node, root disk storage, a smaller disk, unprivileged) fails
  * the plan unless `allowReplacement` is set. The template only seeds a new guest.
  *
  * A guest that exists before its first deploy is taken over only with `adopt(true)` or `--adopt`, unless it carries
- * this resource's tag (a state that was lost): then it is this resource's guest again, never a second one.
+ * this resource's tag (a state that was lost): then it is this resource's guest again, never a second one. The same
+ * holds for a guest that took the vmid after this resource's guest was deleted: the plan shows a replacement, which
+ * deletes nothing of that guest and takes it over only when adopted.
  *
  * Removing the resource keeps the guest (removal policy `retain`); `RemovalPolicy.destroy()` deletes it and its
  * disks.
@@ -84,8 +92,9 @@ export interface LxcRestartProps extends LxcProps {
 
 /**
  * Restarts a running guest whose configuration has changes that wait for a restart. Its props are the guest's: it
- * plans an update exactly when the running guest differs from them in a way only a restart applies. Creating or
- * removing it restarts nothing.
+ * plans an update exactly when the running guest differs from them in a way only a restart applies. Creating it
+ * restarts the guest only when it waits for such a change: an adopted guest, or one whose state was lost. Removing it
+ * restarts nothing.
  */
 export interface LxcRestart extends Resource<
   "Proxmox.LxcRestart",
@@ -192,12 +201,17 @@ const ownerTagOf = Effect.fnUntraced(function* (fqn: string) {
   return ownerTag({ stack: stack.name, stage, fqn });
 });
 
-const attributesOf = Effect.fnUntraced(function* (pve: ProxmoxNode["Service"], props: LxcProps) {
+const attributesOf = Effect.fnUntraced(function* (
+  pve: ProxmoxNode["Service"],
+  props: LxcProps,
+  tag: string,
+) {
   const attributes: LxcAttributes = {
     node: props.node,
     vmid: props.vmid,
     hostname: props.hostname,
     address: yield* pve.address(identity(props), addressOf(props.network)),
+    ownerTag: tag,
   };
   return attributes;
 });
@@ -210,6 +224,7 @@ const observedAttributes = Effect.fnUntraced(function* (
   pve: ProxmoxNode["Service"],
   guest: Guest,
   config: Observed,
+  tag: string | undefined,
 ) {
   const net = typeof config["net0"] === "string" ? config["net0"] : "";
   const ip = /(?:^|,)ip=([^,/]+)/.exec(net)?.[1];
@@ -217,6 +232,7 @@ const observedAttributes = Effect.fnUntraced(function* (
     ...guest,
     hostname: typeof config["hostname"] === "string" ? config["hostname"] : "",
     address: yield* pve.address(guest, ip === undefined || ip === "dhcp" ? undefined : ip),
+    ownerTag: tag,
   };
   return attributes;
 });
@@ -237,19 +253,18 @@ export const LxcGuestProvider = Provider.effect(
       list: () => Effect.succeed([]),
       stables: [...stables],
 
-      read: Effect.fn(function* ({ fqn, olds, output, previous }) {
+      read: Effect.fn(function* ({ fqn, olds, output }) {
         const guest = identity(output ?? olds);
         yield* checkPrivileges(guest.node, "read");
         // A refused read fails here: a guest the token may not see is never taken for a missing one.
         const config = yield* pve.config(guest, { current: false });
         if (config === undefined) return undefined;
-        const attributes = yield* observedAttributes(pve, guest, config);
+        // Only the tag says whose a guest is. Not its vmid: another guest can take the vmid of a deleted one, also
+        // the vmid of a replacement's previous generation.
         const tag = yield* ownerTagOf(fqn);
-        const ours =
-          output !== undefined ||
-          tags(config).includes(tag) ||
-          (previous?.node === guest.node && previous.vmid === guest.vmid);
-        return ours ? attributes : Unowned(attributes);
+        const tagged = tags(config).includes(tag);
+        const attributes = yield* observedAttributes(pve, guest, config, tagged ? tag : undefined);
+        return output !== undefined || tagged ? attributes : Unowned(attributes);
       }),
 
       diff: Effect.fn(function* ({ fqn, olds, news, output }) {
@@ -271,7 +286,15 @@ export const LxcGuestProvider = Provider.effect(
         const config = yield* pve.config(guest, { current: false });
         // Gone since the last deploy: the reconcile creates it again.
         if (config === undefined) return { action: "update", stables: [...stables] } as const;
-        const found = changes({ props, observed: config });
+        const tag = yield* ownerTagOf(fqn);
+        const owned = tags(config).includes(tag);
+        // The guest this resource tagged is gone and another took its vmid: a new guest for the resource, which the
+        // engine's adoption gate admits (read reports it unowned) before anything changes. Deleting the old one
+        // first deletes nothing: its delete keeps a guest without the tag.
+        if (!owned && output?.ownerTag === tag)
+          return { action: "replace", deleteFirst: true } as const;
+        const running = yield* pve.config(guest, { current: true });
+        const found = changes({ props, observed: config, running });
         const replace = ofKind(found, "replace");
         if (replace.length > 0) {
           if (props.allowReplacement !== true) {
@@ -281,8 +304,6 @@ export const LxcGuestProvider = Provider.effect(
           return { action: "replace", deleteFirst: true } as const;
         }
         const status = yield* pve.status(guest);
-        const tag = yield* ownerTagOf(fqn);
-        const owned = tags(config).includes(tag);
         // Docker may give a local guest another address when it restarts.
         const address = yield* pve.address(guest, addressOf(props.network));
         if (
@@ -314,10 +335,11 @@ export const LxcGuestProvider = Provider.effect(
         // Observe; create when missing.
         const observed = yield* pve.config(guest, { current: false });
         // An update of a guest this resource made or adopted, which always carries its tag: a guest without it took
-        // the vmid since. Only a create (adopt, or a state rebuilt) takes a guest over.
+        // the vmid after the plan. Only a create (after the engine's adoption gate) takes a guest over; the next plan
+        // offers it.
         if (olds !== undefined && observed !== undefined && !tags(observed).includes(tag)) {
           return yield* new OwnedBySomeoneElse({
-            message: `guest ${guest.vmid} on ${guest.node} does not carry this resource's tag: another guest took the vmid. Adopt it to take it over.`,
+            message: `guest ${guest.vmid} on ${guest.node} does not carry this resource's tag: another guest took the vmid after the plan. Plan again.`,
             resourceType: "Proxmox.Lxc",
             logicalId: fqn,
             physicalName: `${guest.node}/${guest.vmid}`,
@@ -337,7 +359,8 @@ export const LxcGuestProvider = Provider.effect(
         }
 
         // Sync what differs. A running guest keeps what it cannot take at once as pending, for LxcRestart.
-        const found = changes({ props, observed: config });
+        const running = yield* pve.config(guest, { current: true });
+        const found = changes({ props, observed: config, running });
         const replace = ofKind(found, "replace");
         if (replace.length > 0) {
           // Reached only when the old guest is still there: a replacement whose removal policy retains it.
@@ -348,8 +371,15 @@ export const LxcGuestProvider = Provider.effect(
         }
         const set: Record<string, string> = {};
         const remove: Array<string> = [];
-        for (const change of [...ofKind(found, "live"), ...ofKind(found, "restart")]) {
-          if (change.to === undefined) remove.push(change.key);
+        const revert: Array<string> = [];
+        const syncing = [...ofKind(found, "live"), ...ofKind(found, "restart")];
+        // A pending change back to the running value is dropped: Proxmox VE ignores deleting a key the running guest
+        // does not have, so a pending value of such a key would stay forever.
+        const waiting = syncing.length === 0 ? [] : yield* pve.pending(guest);
+        for (const change of syncing) {
+          const queued = Arr.findFirst(waiting, (item) => item.key === change.key);
+          if (Option.isSome(queued) && queued.value.value === change.to) revert.push(change.key);
+          else if (change.to === undefined) remove.push(change.key);
           else set[change.key] = change.to;
         }
         // This stack's tag, and no other stack's: an adopted guest is found again only by its new owner.
@@ -358,10 +388,10 @@ export const LxcGuestProvider = Provider.effect(
         if (!current.includes(tag) || kept.length + 1 !== current.length) {
           set["tags"] = Arr.join([...kept, tag], ";");
         }
-        const changed = [...Record.keys(set), ...remove];
+        const changed = [...Record.keys(set), ...remove, ...revert];
         if (changed.length > 0) {
           yield* session.note(`changing ${Arr.join(changed, ", ")} of guest ${guest.vmid}`);
-          yield* pve.update(guest, set, remove);
+          yield* pve.update(guest, set, remove, revert);
         }
         for (const change of ofKind(found, "resize")) {
           if (change.to !== undefined) yield* pve.resize(guest, change.key, change.to);
@@ -371,7 +401,7 @@ export const LxcGuestProvider = Provider.effect(
         const started = props.started ?? true;
         if (started && !status.running) yield* pve.start(guest);
         if (!started && status.running) yield* pve.stop(guest);
-        return yield* attributesOf(pve, props);
+        return yield* attributesOf(pve, props, tag);
       }),
 
       delete: Effect.fn(function* ({ fqn, output, session }) {
@@ -421,12 +451,12 @@ export const LxcRestartProvider = Provider.effect(
           : ({ action: "noop" } as const);
       }),
 
-      reconcile: Effect.fn(function* ({ news, olds, session }) {
+      reconcile: Effect.fn(function* ({ news, session }) {
         const props = yield* validate(news);
         const guest = identity(props);
         const attributes: LxcRestartAttributes = { node: guest.node, vmid: guest.vmid };
-        // Only a planned update restarts: creating the step (a new guest, or a state rebuilt) restarts nothing.
-        if (olds === undefined) return attributes;
+        // An update, or the step's create: a guest just adopted, or found again after its state was lost, may wait
+        // for a restart too. A guest this deploy created waits for none.
         const status = yield* pve.status(guest);
         if (!status.running) return attributes;
         // Only for this resource's config, as the plan showed: a change someone else left pending waits.

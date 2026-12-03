@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Str from "effect/String";
 import * as SynchronizedRef from "effect/SynchronizedRef";
+import * as Owner from "../Owner.ts";
 import * as Process from "../Process.ts";
 import { CertificateAuthority } from "./CertificateAuthority.ts";
 
@@ -134,7 +135,7 @@ export class SshClient extends Context.Service<
       // Under /tmp, not $TMPDIR: a control socket's path must fit in a Unix socket address (108 bytes).
       const directory = yield* fs.makeTempDirectoryScoped({
         directory: "/tmp",
-        prefix: "iae-ssh-",
+        prefix: yield* Owner.prefix("iae-ssh"),
       });
       const knownHosts = path.join(directory, "known_hosts");
       yield* fs.writeFileString(knownHosts, `${Str.trim(options.knownHosts)}\n`);
@@ -167,9 +168,24 @@ export class SshClient extends Context.Service<
       );
       const common = ["-F", config];
 
-      // Hosts with an open master connection, each with its free session slots. Connecting holds the lock, so two
-      // commands for a new host open one connection between them.
+      // Hosts this client has connected to, each with its free session slots. Connecting holds the lock, so two
+      // commands for a host without a master connection open one between them.
       const connected = yield* SynchronizedRef.make(HashMap.empty<string, Semaphore.Semaphore>());
+
+      /** Whether the host's master connection is up: a question to its local socket, not to the host. */
+      const masterUp = (host: string) =>
+        Process.exec("ssh", [...common, "-O", "check", host]).pipe(
+          Effect.provide(services),
+          Effect.mapBoth({
+            onSuccess: (output) => output.exitCode === 0,
+            onFailure: (cause) =>
+              SshConnectionError.make({
+                host,
+                message: `could not run ssh: ${cause.message}`,
+                cause,
+              }),
+          }),
+        );
 
       // Ends every master connection, including those another program opened through the config, before the
       // directory holding their sockets is deleted.
@@ -195,35 +211,40 @@ export class SshClient extends Context.Service<
         ),
       );
 
-      /** The host's session slots, once its master connection is open. */
+      /**
+       * The host's session slots, once its master connection is open. A master can end after it opened (the host
+       * restarted, its connection dropped): a command without one would open a connection of its own, so each
+       * command checks it first and opens it again.
+       */
       const connect = (host: string) =>
         SynchronizedRef.modifyEffect(connected, (hosts) =>
-          Option.match(HashMap.get(hosts, host), {
-            onSome: (sessions) => Effect.succeed([sessions, hosts] as const),
-            onNone: () =>
-              Effect.gen(function* () {
-                // Opens the master, which stays in the background until `-O exit`, or goes over the one another
-                // program opened. A program opening one at the same moment wins or loses the socket, and the
-                // loser's command runs over a connection of its own that ends with it.
-                const output = yield* Process.exec("ssh", [...common, host, "true"]).pipe(
-                  Effect.provide(services),
-                  Effect.mapError((cause) =>
-                    SshConnectionError.make({
-                      host,
-                      message: `could not run ssh: ${cause.message}`,
-                      cause,
-                    }),
-                  ),
-                );
-                if (output.exitCode !== 0) {
-                  return yield* SshConnectionError.make({
-                    host,
-                    message: `could not connect to ${host}: ${Str.trim(output.stderr)}`,
-                  });
-                }
-                const sessions = yield* Semaphore.make(sessionsPerConnection);
-                return [sessions, HashMap.set(hosts, host, sessions)] as const;
-              }),
+          Effect.gen(function* () {
+            const known = HashMap.get(hosts, host);
+            if (Option.isSome(known) && (yield* masterUp(host))) {
+              return [known.value, hosts] as const;
+            }
+            // Opens the master, which stays in the background until `-O exit`, or goes over the one another program
+            // opened. A program opening one at the same moment wins or loses the socket, and the loser's command
+            // runs over a connection of its own that ends with it.
+            const output = yield* Process.exec("ssh", [...common, host, "true"]).pipe(
+              Effect.provide(services),
+              Effect.mapError((cause) =>
+                SshConnectionError.make({
+                  host,
+                  message: `could not run ssh: ${cause.message}`,
+                  cause,
+                }),
+              ),
+            );
+            if (output.exitCode !== 0) {
+              return yield* SshConnectionError.make({
+                host,
+                message: `could not connect to ${host}: ${Str.trim(output.stderr)}`,
+              });
+            }
+            if (Option.isSome(known)) return [known.value, hosts] as const;
+            const sessions = yield* Semaphore.make(sessionsPerConnection);
+            return [sessions, HashMap.set(hosts, host, sessions)] as const;
           }),
         );
 
@@ -251,17 +272,7 @@ export class SshClient extends Context.Service<
         if (output.exitCode !== sshFailed) return output;
         // 255 is the command's own exit code if the connection that ran it is still up. An inference: a connection
         // lost between the command's exit and this check reads as lost.
-        const master = yield* Process.exec("ssh", [...common, "-O", "check", host]).pipe(
-          Effect.provide(services),
-          Effect.mapError((cause) =>
-            SshConnectionError.make({
-              host,
-              message: `could not run ssh: ${cause.message}`,
-              cause,
-            }),
-          ),
-        );
-        if (master.exitCode === 0) return output;
+        if (yield* masterUp(host)) return output;
         return yield* SshConnectionError.make({
           host,
           message: `lost the connection to ${host}: ${Str.trim(output.stderr)}`,
@@ -312,7 +323,9 @@ export const makeIdentity = Effect.fn("SshClient.makeIdentity")(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const ca = yield* CertificateAuthority;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-ssh-identity-" });
+    const directory = yield* fs.makeTempDirectoryScoped({
+      prefix: yield* Owner.prefix("iae-ssh-identity"),
+    });
     const key = path.join(directory, "id_ed25519");
     yield* Process.run("ssh-keygen", [
       "-q",

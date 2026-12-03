@@ -173,6 +173,7 @@ doctrine", "Typed Error Doctrine", "Provider Modes & Local Providers") and its D
 | `images/dev-guest/` | Dockerfile of a dev guest: Alpine, OpenRC as PID 1, sshd, dockerd |
 | `images/check-pve/` | Dockerfile running QEMU with KVM, and the unattended Proxmox VE install |
 | `src/Stages/Dev.ts`, `src/Stages/Check.ts` | Bring a stage up and down; tests use them as fixtures |
+| `src/Owner.ts` | Names the process behind each stage container, network and temporary directory; removes a killed run's |
 | `src/Ssh/` | `CertificateAuthority` service and the SSH transport (OpenSSH client) |
 | `src/Proxmox/` | `Lxc` resource; live on `@distilled.cloud/proxmox`, local on a dev guest container |
 | `src/Host/` | `File`, `Package`, `Service`, `Command` resources over the SSH transport |
@@ -185,7 +186,13 @@ accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), pre
 
 **Check stage:** Proxmox VE 9.3 (the ISO and SHA-256 infra-as-script's `inventory/hosts.yml` pins), installed
 unattended once into a cached volume; a memory snapshot after boot; each run resumes it on a throwaway overlay and
-publishes the API on a random localhost port. Nothing in it reaches the lab: no lab DNS, no ACME.
+publishes the API on a random localhost port. Nothing in it reaches the lab, or anything else: the VM and its guests
+have no way out, while building too (QEMU's user network with `restrict=on` only forwards the API's port in), no lab
+DNS, no ACME. The container downloads what the VM needs (the ISO, a pinned Alpine template) and hands it in.
+
+**Killed runs:** a stage's finalizers remove what it made, but Ctrl-C ends `bun test` without them. Every stage
+container, network and temporary directory names the process that made it, and the next stage to start removes those
+whose process is gone (`src/Owner.ts`).
 
 **`CertificateAuthority`:** signs user keys (logins) and host keys. Local implementation: `ssh-keygen` with a CA
 key made per run in a temporary directory. The OpenBao implementation comes with the live phases.

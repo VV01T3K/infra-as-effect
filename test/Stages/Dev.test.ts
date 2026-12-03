@@ -1,10 +1,15 @@
 import { expect } from "bun:test";
+import * as os from "node:os";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
 import * as Process from "../../src/Process.ts";
 import { CertificateAuthority } from "../../src/Ssh/CertificateAuthority.ts";
@@ -42,7 +47,7 @@ const fixture = beforeAll(
     yield* fs.writeFileString(certificate, signedCertificate);
     const unsigned = yield* makeKey("unsigned");
 
-    return { stage, knownHosts, signed: signed.key, certificate, unsigned: unsigned.key };
+    return { ca, stage, knownHosts, signed: signed.key, certificate, unsigned: unsigned.key };
   }),
   { timeout: 300_000 },
 );
@@ -160,4 +165,108 @@ test(
     expect(output.stderr).toContain("Host key verification failed.");
   }),
   { timeout: 60_000 },
+);
+
+/** This computer's temporary directories that infra-as-effect made. */
+const temporaryDirectories = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const parents = Arr.dedupe(["/tmp", os.tmpdir()]);
+  const entries = yield* Effect.forEach(
+    parents,
+    (parent) =>
+      fs.readDirectory(parent).pipe(Effect.map(Arr.map((entry) => path.join(parent, entry)))),
+    { concurrency: 1 },
+  );
+  return Arr.filter(Arr.flatten(entries), (entry) =>
+    /^(?:iae|infra-as-effect)-/.test(path.basename(entry)),
+  );
+});
+
+test(
+  "a run killed while its stage is up leaves nothing behind once the next stage starts",
+  Effect.gen(function* () {
+    const { ca } = yield* fixture;
+    const before = yield* temporaryDirectories;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const child = yield* spawner.spawn(
+      ChildProcess.make("bun", [`${import.meta.dir}/fixtures/hold-dev-stage.ts`]),
+    );
+    const ready = yield* child.stdout.pipe(
+      Stream.decodeText(),
+      Stream.splitLines,
+      Stream.filter((line) => Str.startsWith("READY ")(line)),
+      Stream.runHead,
+    );
+    const network = Option.getOrElse(Option.map(ready, Str.slice(6)), () => "");
+    expect(network).toStartWith("iae-dev-");
+    const after = yield* temporaryDirectories;
+    const made = Arr.difference(after, before);
+    expect(made.length).toBeGreaterThan(0);
+    // No finalizer runs.
+    yield* child.kill({ killSignal: "SIGKILL" });
+
+    // The next stage starts and is torn down: what the killed run made is gone.
+    yield* Effect.scoped(
+      Dev.make({ guests: 1 }).pipe(Effect.provideService(CertificateAuthority, ca)),
+    );
+    const containers = yield* Process.run("docker", [
+      "ps",
+      "--all",
+      "--quiet",
+      "--filter",
+      `name=^${network}-`,
+    ]);
+    const networks = yield* Process.run("docker", [
+      "network",
+      "ls",
+      "--quiet",
+      "--filter",
+      `name=^${network}$`,
+    ]);
+    const now = yield* temporaryDirectories;
+    // The SSH master connection the run left in the background, which names its socket's directory.
+    const processes = yield* Process.exec("pgrep", ["-f", Arr.join(made, "|")]);
+    expect({
+      containers: Str.trim(containers),
+      networks: Str.trim(networks),
+      left: Arr.intersection(now, made),
+      processes: Str.trim(processes.stdout),
+    }).toEqual({ containers: "", networks: "", left: [], processes: "" });
+  }),
+  { timeout: 300_000 },
+);
+
+test(
+  "a stage leaves alone what another computer's run made on the same Docker engine",
+  Effect.gen(function* () {
+    const { ca } = yield* fixture;
+    // Another computer's id and a pid that runs nowhere here.
+    const name = `iae-other-computer-${process.pid}`;
+    yield* Effect.acquireRelease(
+      Process.run("docker", [
+        "create",
+        "--name",
+        name,
+        "--label",
+        "infra-as-effect.owner=0123456789abcdef0123456789abcdef/p999999999s1",
+        "--dns-search",
+        ".",
+        "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
+      ]),
+      () => Process.run("docker", ["rm", "--force", name]).pipe(Effect.orDie),
+    );
+    yield* Effect.scoped(
+      Dev.make({ guests: 1 }).pipe(Effect.provideService(CertificateAuthority, ca)),
+    );
+    const left = yield* Process.run("docker", [
+      "ps",
+      "--all",
+      "--quiet",
+      "--filter",
+      `name=^${name}$`,
+    ]);
+    expect(Str.trim(left)).not.toBe("");
+  }),
+  { timeout: 300_000 },
 );

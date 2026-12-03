@@ -19,9 +19,12 @@ import * as Path from "effect/Path";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Random from "effect/Random";
 import * as Record from "effect/Record";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import * as Owner from "../Owner.ts";
 import * as Process from "../Process.ts";
+import { onlyBackupDiffers } from "./Config.ts";
 import { ProxmoxForbidden, ProxmoxRequestFailed } from "./Errors.ts";
 import { type Guest, type GuestStatus, type Pending, ProxmoxNode } from "./Node.ts";
 
@@ -82,11 +85,69 @@ const State = Schema.Struct({
   StartedAt: Schema.String,
 });
 
-/** What Proxmox VE applies to a running container at once (see Config.ts). */
-const liveKey = (key: string, file: ConfigFile) =>
-  ["hostname", "cores", "memory", "swap", "onboot", "tags", "description"].includes(key) ||
-  /^net\d+$/.test(key) ||
-  (/^mp\d+$/.test(key) && file.config[key] === undefined);
+/** Whether Proxmox VE applies `key: value` to a running container at once (see Config.ts). */
+const liveKey = (key: string, value: string | undefined, file: ConfigFile) => {
+  if (["hostname", "cores", "memory", "swap", "onboot", "tags", "description"].includes(key))
+    return true;
+  if (/^net\d+$/.test(key)) return true;
+  if (!/^mp\d+$/.test(key)) return false;
+  const current = file.config[key];
+  return current === undefined
+    ? value !== undefined
+    : value !== undefined && onlyBackupDiffers({ from: current, to: value });
+};
+
+/** The number of the next disk of a guest: one past the highest any key names, so no volume name comes back. */
+const nextDisk = (guest: Guest, file: ConfigFile) => {
+  const pattern = new RegExp(`:vm-${guest.vmid}-disk-(\\d+)`);
+  const numbers = Arr.filterMap(
+    [...Record.values(file.config), ...Record.values(file.pending)],
+    (value) => {
+      const match = value === null ? null : pattern.exec(value);
+      return match === null ? Result.failVoid : Result.succeed(Number(match[1]));
+    },
+  );
+  return numbers.length === 0 ? 0 : Math.max(...numbers) + 1;
+};
+
+/** The configuration once `key` is deleted: a mount point's volume stays, as an unused disk (`unusedN`). */
+const without = (config: Readonly<Record<string, string>>, key: string) => {
+  const { [key]: removed, ...rest } = config;
+  if (removed === undefined || !/^mp\d+$/.test(key)) return rest;
+  const volume = Str.split(removed, ",")[0];
+  let index = 0;
+  while (rest[`unused${index}`] !== undefined) index++;
+  return { ...rest, [`unused${index}`]: volume };
+};
+
+/** The configuration with its pending changes applied, as at a restart. */
+const applyPending = (content: ConfigFile): Record<string, string> => {
+  let config: Record<string, string> = { ...content.config };
+  for (const [key, value] of Record.toEntries(content.pending)) {
+    config = value === null ? without(config, key) : { ...config, [key]: value };
+  }
+  return config;
+};
+
+/**
+ * Drops pending changes that change nothing, as Proxmox VE's `cleanup_pending` does after every update: a value
+ * equal to the current one, a deletion of a key that is not there.
+ */
+const cleanupPending = (content: ConfigFile): ConfigFile => ({
+  config: content.config,
+  pending: Record.filter(content.pending, (value, key) =>
+    value === null ? content.config[key] !== undefined : content.config[key] !== value,
+  ),
+});
+
+/** A disk's value with another size. */
+const withSize = (value: string, size: string) =>
+  Arr.join(
+    Arr.map(Str.split(value, ","), (option) =>
+      Str.startsWith("size=")(option) ? `size=${size}` : option,
+    ),
+    ",",
+  );
 
 /** `local-lvm:8` (a new volume, as the create call takes it) as Proxmox VE stores it. */
 const allocate = (guest: Guest, value: string, disk: number) => {
@@ -142,8 +203,11 @@ export const LocalNode: Layer.Layer<
     const path = yield* Path.Path;
     const options = yield* LocalNodeOptions;
     const context = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
+    // What killed runs left: their finalizers never ran.
+    yield* Owner.sweep.pipe(Effect.orDie);
+    const owner = yield* Owner.labelValue.pipe(Effect.orDie);
     const directory = yield* fs
-      .makeTempDirectoryScoped({ prefix: "iae-pve-local-" })
+      .makeTempDirectoryScoped({ prefix: yield* Owner.prefix("iae-pve-local").pipe(Effect.orDie) })
       .pipe(Effect.orDie);
 
     const docker = (args: ReadonlyArray<string>) =>
@@ -349,6 +413,8 @@ export const LocalNode: Layer.Layer<
             `${nodeLabel}=${guest.node}`,
             "--label",
             `${vmidLabel}=${guest.vmid}`,
+            "--label",
+            `${Owner.label}=${owner}`,
             "--network",
             options.network,
             "--dns-search",
@@ -362,35 +428,37 @@ export const LocalNode: Layer.Layer<
           yield* applyRuntime(guest, stored);
         }),
 
-      update: (guest, set, remove) =>
+      update: (guest, set, remove, revert) =>
         Effect.gen(function* () {
           yield* checkAccess(guest, "changing the configuration");
           const state = yield* existing(guest);
           const content = yield* readFile(guest);
-          const config: Record<string, string> = { ...content.config };
+          let config: Record<string, string> = { ...content.config };
           const pending: Record<string, string | null> = { ...content.pending };
-          let disk = Arr.filter(Record.keys(config), (k) => /^(rootfs|mp\d+)$/.test(k)).length;
+          let disk = nextDisk(guest, content);
           for (const [key, raw] of Record.toEntries(set)) {
             const value =
               /^mp\d+$/.test(key) && config[key] === undefined ? allocate(guest, raw, disk++) : raw;
-            if (!state.Running || liveKey(key, content)) {
+            if (!state.Running || liveKey(key, value, content)) {
               config[key] = value;
               delete pending[key];
             } else {
               pending[key] = value;
             }
           }
+          for (const key of revert) delete pending[key];
           for (const key of remove) {
-            if (!state.Running || (liveKey(key, content) && !/^mp\d+$/.test(key))) {
-              delete config[key];
+            if (!state.Running || (liveKey(key, undefined, content) && !/^mp\d+$/.test(key))) {
+              config = without(config, key);
               delete pending[key];
-            } else {
+            } else if (config[key] !== undefined) {
               pending[key] = null;
             }
+            // A running guest without the key: Proxmox VE 9.3 changes nothing, not even a pending value for it.
           }
           // Docker first: a failed `docker update` leaves the file as it was, so a retry tries again.
           yield* applyRuntime(guest, config);
-          yield* writeFile(guest, { config, pending });
+          yield* writeFile(guest, cleanupPending({ config, pending }));
         }),
 
       resize: (guest, disk, size) =>
@@ -405,15 +473,14 @@ export const LocalNode: Layer.Layer<
               reason: `unable to find disk ${disk}`,
             });
           }
-          const resized = Arr.join(
-            Arr.map(Str.split(value, ","), (item) =>
-              Str.startsWith("size=")(item) ? `size=${size}` : item,
-            ),
-            ",",
-          );
+          // The pending value of the disk too, as Proxmox VE does: the restart that applies it keeps the new size.
+          const waiting = content.pending[disk];
           return yield* writeFile(guest, {
-            ...content,
-            config: { ...content.config, [disk]: resized },
+            config: { ...content.config, [disk]: withSize(value, size) },
+            pending:
+              waiting === undefined || waiting === null
+                ? content.pending
+                : { ...content.pending, [disk]: withSize(waiting, size) },
           });
         }),
 
@@ -431,7 +498,7 @@ export const LocalNode: Layer.Layer<
         Effect.gen(function* () {
           yield* checkAccess(guest, "restarting");
           const content = yield* readFile(guest);
-          const applied = withPending(content);
+          const applied = applyPending(content);
           yield* writeFile(guest, { config: applied, pending: {} });
           yield* docker(["restart", "--time", "30", containerName(guest)]).pipe(
             Effect.mapError(failed(guest, `restarting guest ${guest.vmid}`)),
@@ -447,7 +514,7 @@ export const LocalNode: Layer.Layer<
             Effect.mapError(failed(guest, `shutting down guest ${guest.vmid}`)),
           );
           // Pending changes apply when a guest stops, as on Proxmox VE.
-          yield* writeFile(guest, { config: withPending(content), pending: {} });
+          yield* writeFile(guest, { config: applyPending(content), pending: {} });
         }),
 
       destroy: (guest) =>

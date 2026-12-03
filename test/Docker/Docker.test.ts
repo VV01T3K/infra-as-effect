@@ -24,7 +24,10 @@ const unsignedLogin = Deferred.makeUnsafe<Options>();
 // The contexts the tests create go to a Docker config of their own, not this computer's ~/.docker.
 const dockerConfig = Deferred.makeUnsafe<string>();
 
-const providersFor = (login: Deferred.Deferred<Options>) =>
+const providersFor = (
+  login: Deferred.Deferred<Options>,
+  environment: Readonly<Record<string, string>> = {},
+) =>
   DockerSsh.providers.pipe(
     Layer.provide(
       Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))),
@@ -33,7 +36,7 @@ const providersFor = (login: Deferred.Deferred<Options>) =>
       Layer.effect(
         DockerEnvironment,
         Deferred.await(dockerConfig).pipe(
-          Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+          Effect.map((directory) => ({ ...environment, DOCKER_CONFIG: directory })),
         ),
       ),
     ),
@@ -43,6 +46,34 @@ const providersFor = (login: Deferred.Deferred<Options>) =>
 const { test, beforeAll } = Test.make({ providers: providersFor(signedLogin) });
 // The same providers, logging in with a key that has no certificate.
 const unsigned = Test.make({ providers: providersFor(unsignedLogin) });
+// The same providers in an environment that selects the guest's engine (`DOCKER_CONTEXT`), as a shell may.
+const selected = Test.make({
+  providers: providersFor(signedLogin, { DOCKER_CONTEXT: "selected" }),
+});
+/** The guest's address, once the stage runs. */
+const guestAddress = Deferred.makeUnsafe<string>();
+// The same providers in an environment whose default engine is the guest's (`DOCKER_HOST`).
+const elsewhere = Test.make({
+  providers: DockerSsh.providers.pipe(
+    Layer.provide(
+      Layer.effect(SshClient, Deferred.await(signedLogin).pipe(Effect.flatMap(SshClient.make))),
+    ),
+    Layer.provide(
+      Layer.effect(
+        DockerEnvironment,
+        Effect.all([Deferred.await(dockerConfig), Deferred.await(guestAddress)], {
+          concurrency: 2,
+        }).pipe(
+          Effect.map(([directory, address]) => ({
+            DOCKER_CONFIG: directory,
+            DOCKER_HOST: `ssh://root@${address}`,
+          })),
+        ),
+      ),
+    ),
+    Layer.orDie,
+  ),
+});
 
 /** The guests' base image, which the dev stage has just built from: on this computer, no pull needed. */
 const base =
@@ -78,6 +109,7 @@ const fixture = beforeAll(
       Effect.provideService(CertificateAuthority, ca),
     );
     yield* Deferred.succeed(signedLogin, { identity, knownHosts: stage.knownHosts, user: "root" });
+    yield* Deferred.succeed(guestAddress, guest.address);
     yield* Deferred.succeed(unsignedLogin, {
       identity: { key: identity.key, certificate: `${identity.key}-missing-cert.pub` },
       knownHosts: stage.knownHosts,
@@ -249,6 +281,61 @@ unsigned.test.provider(
         "docker network ls --filter type=custom --format '{{.Name}}'",
       );
       expect(networks).toBe("");
+    }),
+  { timeout: 120_000 },
+);
+
+selected.test.provider(
+  "a loaded image comes from this computer's engine even when the environment selects another",
+  (stack) =>
+    Effect.gen(function* () {
+      const { guest, images } = yield* fixture;
+      const directory = yield* Deferred.await(dockerConfig);
+      // In the fixture's Docker config, removed with it.
+      yield* Process.run("docker", [
+        "--config",
+        directory,
+        "context",
+        "create",
+        "selected",
+        "--docker",
+        `host=ssh://root@${guest.address}`,
+      ]);
+      yield* stack.destroy();
+      const image = DockerSsh.LoadedImage("copy", { image: images.v1, context: "selected" });
+      const loaded = yield* stack.deploy(image);
+      expect(loaded.sourceId).toBe(images.v1);
+      const there = yield* inGuest(guest, "docker images -a -q --no-trunc");
+      expect(there).toBe(images.v1);
+      const again = yield* stack.plan(image);
+      expect(actions(again)).toEqual({ copy: "noop" });
+      yield* stack.destroy();
+      const left = yield* inGuest(guest, "docker images -a -q --no-trunc");
+      expect(left).toBe("");
+    }),
+  { timeout: 120_000 },
+);
+
+elsewhere.test.provider(
+  "a loaded image never comes from an engine the environment points the default context at",
+  (stack) =>
+    Effect.gen(function* () {
+      const { guest, images } = yield* fixture;
+      yield* stack.destroy();
+      const error: unknown = yield* Effect.flip(
+        stack.deploy(
+          Effect.gen(function* () {
+            const engine = yield* Docker.Context("engine", {
+              docker: `host=ssh://root@${guest.address}`,
+            });
+            return yield* DockerSsh.LoadedImage("copy", { image: images.v1, context: engine });
+          }),
+        ),
+      );
+      expect(error).toBeInstanceOf(DockerSsh.SourceNotLocal);
+      const there = yield* inGuest(guest, "docker images -a -q --no-trunc");
+      expect(there).toBe("");
+      yield* stack.destroy();
     }),
   { timeout: 120_000 },
 );

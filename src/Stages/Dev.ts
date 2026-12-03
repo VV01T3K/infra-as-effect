@@ -13,6 +13,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Str from "effect/String";
+import * as Owner from "../Owner.ts";
 import * as Process from "../Process.ts";
 import { CertificateAuthority } from "../Ssh/CertificateAuthority.ts";
 
@@ -85,7 +86,8 @@ export const installHostCertificate = Effect.fn("Dev.installHostCertificate")(fu
 /**
  * Starts `guests` dev guests (at least one) on a network of their own, each with a host certificate from the
  * `CertificateAuthority` and its user CA installed, sshd and dockerd running. Closing the scope removes the
- * guests, their volumes and the network.
+ * guests, their volumes and the network; if the process is killed first, the next run's stage removes them
+ * (`Owner.sweep`).
  */
 export const make = Effect.fn("Dev.make")(
   function* (options: { readonly guests: number }) {
@@ -96,7 +98,14 @@ export const make = Effect.fn("Dev.make")(
     // Unique per worktree (its path) and per run, so parallel runs never share a name.
     const run = yield* Random.nextIntBetween(0, 0xffffffff);
     const prefix = `iae-dev-${hex(Hash.string(root))}-${hex(run)}`;
-    const labels = ["--label", `${label}=${prefix}`];
+    const labels = [
+      "--label",
+      `${label}=${prefix}`,
+      "--label",
+      `${Owner.label}=${yield* Owner.labelValue}`,
+    ];
+    // What killed runs left: their finalizers never ran.
+    yield* Owner.sweep;
 
     // Run by ID, untagged: another worktree building a different image at the same time changes nothing here.
     const image = yield* docker(["build", "--quiet", path.join(root, "images/dev-guest")]);

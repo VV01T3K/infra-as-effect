@@ -1,4 +1,5 @@
 // The package managers Host.Package drives, one implementation each: apk (Alpine) now, apt (Debian) to follow.
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import {
   quote,
@@ -23,15 +24,25 @@ export interface PackageManager {
 
 /** Exit code of the install script when no repository has the package. */
 const notFound = 100;
+/** Exit code of the check script when the package is not installed on its own. */
+const notInstalled = 10;
 
 const apk = (ssh: SshClient["Service"], host: string): PackageManager => ({
   name: "apk",
   isInstalled: Effect.fnUntraced(function* (name: string) {
-    // /etc/apk/world lists what was asked for, one per line, possibly with a version or repository constraint.
-    const script = `awk -v n=${quote(name)} '{ sub(/[<>=~@].*/, "") } $0 == n { found = 1 } END { exit !found }' /etc/apk/world && apk info -e ${quote(name)} >/dev/null`;
+    // /etc/apk/world lists what was asked for, one per line, possibly with a version or repository constraint. Exit
+    // 10 says "not installed": awk exits 1 or 2 when it cannot read the file, and `apk info -e` exits 1 for a
+    // missing package and another code when it cannot read its database.
+    const script = Arr.join(
+      [
+        `awk -v n=${quote(name)} '{ sub(/[<>=~@].*/, "") } $0 == n { found = 1 } END { exit found ? 0 : ${notInstalled} }' /etc/apk/world || exit`,
+        `apk info -e ${quote(name)} >/dev/null || { s=$?; [ $s -eq 1 ] && exit ${notInstalled}; exit $s; }`,
+      ],
+      "\n",
+    );
     const output = yield* ssh.exec(host, script);
     if (output.exitCode === 0) return true;
-    if (output.exitCode === 1) return false;
+    if (output.exitCode === notInstalled) return false;
     return yield* UnexpectedOutput.make({ host, command: script, output: output.stderr });
   }),
   install: Effect.fnUntraced(function* (name: string) {

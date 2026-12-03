@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Str from "effect/String";
+import * as Owner from "../Owner.ts";
 import * as Process from "../Process.ts";
 import { quote, SshClient } from "../Ssh/SshClient.ts";
 import { LoadedImage, LoadedImageProvider } from "./LoadedImage.ts";
@@ -27,7 +28,9 @@ const environment = Effect.gen(function* () {
   const searchPath = yield* Config.String("PATH");
   const found = yield* Process.run("sh", ["-c", "command -v ssh"]);
   const real = Str.trim(found);
-  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-docker-ssh-" });
+  const directory = yield* fs.makeTempDirectoryScoped({
+    prefix: yield* Owner.prefix("iae-docker-ssh"),
+  });
   const wrapper = path.join(directory, "ssh");
   yield* fs.writeFileString(
     wrapper,

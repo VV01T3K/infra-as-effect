@@ -160,7 +160,7 @@ export const LiveNode: Layer.Layer<
           Lxc.postNodesByNodeLxc({ ...wire(config), ...guest, ostemplate: template, start: false }),
         ),
 
-      update: (guest, set, remove) =>
+      update: (guest, set, remove, revert) =>
         call(
           guest.node,
           describe("changing the configuration", guest),
@@ -168,6 +168,7 @@ export const LiveNode: Layer.Layer<
             ...wire(set),
             ...guest,
             ...(remove.length === 0 ? {} : { delete: Arr.join(remove, ",") }),
+            ...(revert.length === 0 ? {} : { revert: Arr.join(revert, ",") }),
           }),
         ).pipe(Effect.asVoid),
 

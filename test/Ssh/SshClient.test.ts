@@ -120,3 +120,40 @@ test(
   }),
   { timeout: 60_000 },
 );
+
+test(
+  "a client whose connection ended opens a new one: commands share it again and a command's own exit 255 is its exit code",
+  Effect.gen(function* () {
+    const { stage, guest, identity } = yield* fixture;
+    yield* Effect.gen(function* () {
+      const ssh = yield* SshClient.make({ identity, knownHosts: stage.knownHosts, user: "root" });
+      yield* ssh.run(guest.address, "true");
+      // The connection ends, as when the guest restarts.
+      yield* Process.run("ssh", ["-F", ssh.config, "-O", "exit", guest.address]);
+      const ended = yield* openConnections(guest).pipe(
+        Effect.repeat({ until: (count) => count === 0, times: 20 }),
+      );
+      expect(ended).toBe(0);
+
+      const exit255 = yield* ssh.exec(guest.address, "exit 255");
+      expect(exit255.exitCode).toBe(255);
+      const [, during] = yield* Effect.all(
+        [
+          Effect.forEach(
+            [1, 2, 3, 4],
+            (index) => ssh.run(guest.address, `sleep 1; echo ${index}`),
+            {
+              concurrency: "unbounded",
+            },
+          ),
+          Effect.sleep("500 millis").pipe(Effect.andThen(openConnections(guest))),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(during).toBe(1);
+    }).pipe(Effect.scoped);
+    const after = yield* openConnections(guest);
+    expect(after).toBe(0);
+  }),
+  { timeout: 60_000 },
+);

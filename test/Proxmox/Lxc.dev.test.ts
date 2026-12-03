@@ -120,6 +120,10 @@ scenarios({
     replace: 204,
     retain: 206,
     privileges: 207,
+    mounts: 208,
+    adoptRestart: 209,
+    pending: 210,
+    pendingMounts: 211,
   },
   timeout: 120_000,
 });

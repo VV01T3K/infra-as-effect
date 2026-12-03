@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import * as Owner from "../Owner.ts";
 import type { Providers } from "./Providers.ts";
 
 /** `docker load` did not say which image it loaded. */
@@ -24,6 +25,18 @@ export class UnexpectedLoadOutput extends Schema.TaggedError<
 }) {
   override get message(): string {
     return `docker load into ${this.context} did not name the image it loaded: ${this.output}`;
+  }
+}
+
+/** The `default` context, which names this computer's engine, names another one (`DOCKER_HOST`). */
+export class SourceNotLocal extends Schema.TaggedError<
+  SourceNotLocal,
+  { readonly brand: unique symbol }
+>()("SourceNotLocal", {
+  host: Schema.String,
+}) {
+  override get message(): string {
+    return `a loaded image comes from this computer's engine, but Docker's default context is ${this.host} (DOCKER_HOST): expected a unix socket`;
   }
 }
 
@@ -79,8 +92,11 @@ export const LoadedImage = Resource<LoadedImage>("DockerSsh.LoadedImage");
 const sourceRef = (image: LoadedImageProps["image"]): string =>
   typeof image === "string" ? image : (image.imageId ?? image.imageRef);
 
+/** This computer's engine: the source of every copy, whatever context the environment selects. */
+const local = "default";
+
 /** The context's name, `default` for this computer's engine. */
-const contextOf = (context: Docker.ContextRef): string => dockerContextName(context) ?? "default";
+const contextOf = (context: Docker.ContextRef): string => dockerContextName(context) ?? local;
 
 /** The copy's reference in the target engine: a name unique to the resource and its instance. */
 const imageRefOf = (id: string, instanceId: string) =>
@@ -100,16 +116,33 @@ export const LoadedImageProvider = Provider.effect(
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
       );
 
+    /** This computer's engine, as the `default` context names it: a unix socket (rootless Docker's too). */
+    const localEngine = yield* Effect.cached(
+      docker.run(["context", "inspect", local, "--format", "{{.Endpoints.docker.Host}}"]).pipe(
+        Effect.flatMap(({ stdout }) => {
+          const host = Str.trim(stdout);
+          return Str.startsWith("unix://")(host)
+            ? Effect.void
+            : Effect.fail(SourceNotLocal.make({ host }));
+        }),
+      ),
+    );
+
     /** The id of the source image here; fails if there is none. */
     const sourceIdOf = (image: LoadedImageProps["image"]) =>
-      docker.image.inspect(sourceRef(image)).pipe(Effect.map((found) => found.Id));
+      localEngine.pipe(
+        Effect.andThen(docker.image.inspect(sourceRef(image), local)),
+        Effect.map((found) => found.Id),
+      );
 
     /** Copies the image `sourceId` into `context` and names it `imageRef` there; returns its id there. */
     const load = Effect.fnUntraced(function* (sourceId: string, context: string, imageRef: string) {
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-image-" });
+      const directory = yield* fs.makeTempDirectoryScoped({
+        prefix: yield* Owner.prefix("iae-image"),
+      });
       const archive = path.join(directory, "image.tar");
       // By id: the archive names no reference, so loading it adds none besides `imageRef`.
-      yield* docker.run(["save", sourceId, "-o", archive]);
+      yield* docker.run(["--context", local, "save", sourceId, "-o", archive]);
       const loaded = yield* docker.run(["--context", context, "load", "-i", archive]);
       const imageId = yield* Arr.findLast(Str.split(loaded.stdout, "\n"), (line) =>
         Str.startsWith("Loaded image ID: ")(line),
