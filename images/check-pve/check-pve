@@ -206,6 +206,32 @@ build() {
   log "cache ready in $((SECONDS - started)) s"
 }
 
+# Reads QEMU's messages on the resume's monitor connection (fd 3 in, fd 4 out) until one matches the jq filter $1,
+# and prints that one. Fails on an error reply, and when QEMU closes the connection: it stopped.
+monitor_until() {
+  local message
+  while IFS= read -r message <&3; do
+    if jq -e 'has("error")' <<<"$message" >/dev/null; then
+      log "QEMU rejected a command: $(jq -c .error <<<"$message")"
+      return 1
+    fi
+    if jq -e "$1" <<<"$message" >/dev/null; then
+      printf '%s\n' "$message"
+      return 0
+    fi
+  done
+  log "QEMU stopped while resuming"
+  return 1
+}
+
+# Sends one QMP command on the resume's monitor connection and waits for its reply, told from others by its id.
+monitor_execute() {
+  local id
+  id=$(jq -r .execute <<<"$1")
+  jq -c --arg id "$id" '. + {id: $id}' <<<"$1" >&4
+  monitor_until "has(\"return\") and .id == \"$id\"" >/dev/null
+}
+
 resume() {
   [[ -f /cache/ready ]] || { log "no cache: run check-pve build first"; return 1; }
   mkdir -p /run/check-pve
@@ -214,17 +240,24 @@ resume() {
   local pid=$!
   trap 'kill $pid 2>/dev/null' TERM INT
   wait_for_socket
-  qmp '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"mapped-ram","state":true}]}}' \
-    '{"execute":"migrate-incoming","arguments":{"uri":"file:/cache/state"}}' >/dev/null
-  local status=""
-  until [[ $status == completed ]]; do
-    kill -0 "$pid" 2>/dev/null || { log "QEMU stopped while resuming"; return 1; }
-    [[ $status == failed ]] && { log "loading the snapshot failed"; return 1; }
-    sleep 0.1
-    status=$(qmp_return '{"execute":"query-migrate"}' | jq -r '.return.status')
-  done
+  # One connection for the whole load, without a timeout. QEMU loads the snapshot in its main loop, so its monitor
+  # answers nothing until the load is done: 3 s on an idle computer, more under load. Its MIGRATION event says when.
+  coproc monitor { socat - "UNIX-CONNECT:$qmp_socket"; }
+  # Moved to fds 3 and 4, which subshells keep: bash closes a coprocess's own descriptors in them. Closing 3 and 4
+  # then ends the connection, and frees QEMU's monitor for the next client.
+  local monitor_in=${monitor[0]} monitor_out=${monitor[1]}
+  exec 3<&"$monitor_in" 4>&"$monitor_out" {monitor_in}<&- {monitor_out}>&-
+  monitor_execute '{"execute":"qmp_capabilities"}'
+  monitor_execute '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"mapped-ram","state":true},{"capability":"events","state":true}]}}'
+  # Its reply may come before or after the events: only the last event counts.
+  printf '%s\n' '{"execute":"migrate-incoming","arguments":{"uri":"file:/cache/state"}}' >&4
+  local status
+  status=$(monitor_until 'select(.event == "MIGRATION") | .data.status | IN("completed", "failed")' \
+    | jq -r .data.status)
+  [[ $status == completed ]] || { log "loading the snapshot failed"; return 1; }
   # The snapshot was taken paused.
-  qmp '{"execute":"cont"}' >/dev/null
+  monitor_execute '{"execute":"cont"}'
+  exec 3<&- 4>&-
   echo CHECK-PVE-RESUMED
   wait "$pid"
 }
