@@ -16,5 +16,6 @@ export default defineConfig({
   sortImports: {
     newlinesBetween: false,
   },
-  ignorePatterns: ["vendor/**", "**/*.md"],
+  // images/traefik/plugins-local is upstream code, copied as is (scripts/vendor-traefik-plugin.sh).
+  ignorePatterns: ["vendor/**", "**/*.md", "images/traefik/plugins-local/**"],
 } satisfies OxfmtConfig);

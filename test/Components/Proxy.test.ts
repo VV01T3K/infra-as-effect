@@ -1,0 +1,384 @@
+/* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
+// Traefik and CrowdSec in a dev guest, deployed over SSH, with a backend, and Pebble as the ACME server on an internal
+// network of the guest: nothing reaches a real ACME server or the lab (the guest has no way out). This computer
+// asks the routes with curl, at the guest's address, trusting only Pebble's root.
+import { expect } from "bun:test";
+import * as Docker from "@alchemy.run/docker";
+import { DockerEnvironment } from "@alchemy.run/docker/Docker";
+import * as Test from "@alchemy.run/test/Bun";
+import * as Plan from "alchemy/Plan";
+import * as Arr from "effect/Array";
+import * as Clock from "effect/Clock";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Record from "effect/Record";
+import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Str from "effect/String";
+import * as Components from "../../src/Components/index.ts";
+import * as DockerSsh from "../../src/Docker/index.ts";
+import * as Host from "../../src/Host/index.ts";
+import * as Inventory from "../../src/Inventory.ts";
+import * as Process from "../../src/Process.ts";
+import { CertificateAuthority } from "../../src/Ssh/CertificateAuthority.ts";
+import { makeIdentity, type Options, SshClient } from "../../src/Ssh/SshClient.ts";
+import * as Dev from "../../src/Stages/Dev.ts";
+
+/** How long LAN routes trust a clean answer from CrowdSec in this test. */
+const lanCacheSeconds = 10;
+
+const pebble: Components.PinnedImage = {
+  name: "ghcr.io/letsencrypt/pebble",
+  tag: "2.10.0@sha256:68cf1ec8a8db96f64244d5f559c448bc8e54f2934e0dd53a414eabffda7a6f22",
+};
+const challtestsrv: Components.PinnedImage = {
+  name: "ghcr.io/letsencrypt/pebble-challtestsrv",
+  tag: "2.10.0@sha256:df85447c39114cd2b3da971e751682ad2db19a996034b47d5392cd4a0f43406a",
+};
+const whoami: Components.PinnedImage = {
+  name: "docker.io/traefik/whoami",
+  tag: "v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44",
+};
+const ref = (image: Components.PinnedImage) => `${image.name}:${image.tag}`;
+
+const login = Deferred.makeUnsafe<Options>();
+// The Docker contexts go to a config of the run's own, not this computer's ~/.docker.
+const dockerConfig = Deferred.makeUnsafe<string>();
+
+const { test, beforeAll } = Test.make({
+  providers: Layer.mergeAll(DockerSsh.providers, Host.providers).pipe(
+    Layer.provide(
+      Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))),
+    ),
+    Layer.provide(
+      Layer.effect(
+        DockerEnvironment,
+        Deferred.await(dockerConfig).pipe(
+          Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+        ),
+      ),
+    ),
+    Layer.orDie,
+  ),
+});
+
+const fixture = beforeAll(
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const ca = yield* CertificateAuthority.makeLocal;
+    const stage = yield* Dev.make({ guests: 1 }).pipe(
+      Effect.provideService(CertificateAuthority, ca),
+    );
+    const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
+    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
+      Effect.provideService(CertificateAuthority, ca),
+    );
+    yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-proxy-test-" });
+    const config = path.join(directory, "docker");
+    yield* fs.makeDirectory(config);
+    yield* Deferred.succeed(dockerConfig, config);
+
+    // Pebble's test CA, which signs the certificate its ACME API serves: read from its image.
+    yield* Process.run("docker", ["pull", "--quiet", ref(pebble)]);
+    const created = yield* Effect.acquireRelease(
+      Process.run("docker", ["create", ref(pebble)]).pipe(Effect.map(Str.trim)),
+      (id) => Process.run("docker", ["rm", id]).pipe(Effect.orDie),
+    );
+    const pebbleCa = yield* Process.run("docker", [
+      "cp",
+      `${created}:/test/certs/pebble.minica.pem`,
+      "-",
+    ]).pipe(Effect.flatMap((tar) => Process.run("tar", ["-xO"], { stdin: tar })));
+    return { guest, directory, pebbleCa };
+  }),
+  { timeout: 300_000 },
+);
+
+const bouncerKey = Redacted.make(`test-${SecureRandom.uuidV4Unsafe()}`);
+
+/** Every route sends to whoami, which answers with the request it got (its headers too). */
+type Routes = Readonly<Record<string, Inventory.Route<"whoami">>>;
+const inventory = (routes: Routes) =>
+  Inventory.make({
+    domains: { public: "example.test", lan: "lab.example.test" },
+    hosts: { apps: { address: "whoami" } },
+    backends: { whoami: { host: "apps", port: 80 } },
+    routes,
+  });
+
+const routes: Routes = {
+  app: { backend: "whoami", exposure: "public" },
+  admin: { backend: "whoami", exposure: "lan" },
+};
+
+/** The lab of this test in `guest`: Pebble and its DNS server, a backend, CrowdSec, Traefik. */
+const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
+  Effect.gen(function* () {
+    const engine = yield* Docker.Context("engine", { docker: `host=ssh://root@${guest.address}` });
+    const target: Components.Target = { host: guest.address, context: engine };
+
+    const acme = yield* Docker.Network("acme", { context: engine, internal: true });
+    yield* Docker.Container("challtestsrv", {
+      context: engine,
+      image: yield* Components.pinnedImage("challtestsrv-image", challtestsrv, target),
+      // Only its DNS server and management API.
+      command: ["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""],
+      networks: [{ name: acme.name, aliases: ["challtestsrv"] }],
+      dnsSearch: ["."],
+      start: true,
+    });
+    const pebbleContainer = yield* Docker.Container("pebble", {
+      context: engine,
+      image: yield* Components.pinnedImage("pebble-image", pebble, target),
+      command: ["-config", "/test/config/pebble-config.json", "-dnsserver", "challtestsrv:8053"],
+      // No pause before validating, and no nonces refused at random.
+      environment: { PEBBLE_VA_NOSLEEP: "1", PEBBLE_WFE_NONCEREJECT: "0" },
+      networks: [{ name: acme.name, aliases: ["pebble"] }],
+      dnsSearch: ["."],
+      start: true,
+    });
+
+    const apps = yield* Docker.Network("apps", { context: engine, internal: true });
+    yield* Docker.Container("whoami", {
+      context: engine,
+      image: yield* Components.pinnedImage("whoami-image", whoami, target),
+      networks: [{ name: apps.name, aliases: ["whoami"] }],
+      dnsSearch: ["."],
+      start: true,
+    });
+
+    const crowdsec = yield* Components.CrowdSec("crowdsec", {
+      target,
+      bouncerKey,
+      offline: true,
+      // Long enough to outlast stopping CrowdSec, short enough to wait out (see the outage step).
+      decisionCacheSeconds: lanCacheSeconds,
+    });
+    const traefik = yield* Components.Traefik("traefik", {
+      target,
+      inventory: inventory(labRoutes),
+      acme: {
+        server: "https://pebble:14000/dir",
+        email: "admin@example.test",
+        dns: {
+          provider: "challtestsrv",
+          url: "http://challtestsrv:8055",
+          resolver: "challtestsrv:8053",
+        },
+        ca: pebbleCa,
+      },
+      crowdsec: crowdsec.bouncer,
+      networks: [acme.name, apps.name],
+    });
+    return {
+      crowdsec: crowdsec.container.name,
+      traefik: traefik.container.name,
+      image: traefik.image.imageRef,
+      pebble: pebbleContainer.name,
+    };
+  });
+
+/** Runs `script` in the guest without SSH: what the tests observe does not go through the providers. */
+const inGuest = (guest: Dev.Guest, script: string) =>
+  Process.run("docker", ["exec", guest.name, "sh", "-c", script]).pipe(Effect.map(Str.trim));
+
+/** What the guest holds that the lab could leave behind. */
+const leftovers = (guest: Dev.Guest) =>
+  Effect.all(
+    {
+      containers: inGuest(guest, "docker ps -a --format '{{.Names}}'"),
+      networks: inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
+      volumes: inGuest(guest, "docker volume ls -q"),
+      images: inGuest(guest, "docker images -a -q --no-trunc"),
+      files: inGuest(guest, "ls -A /opt"),
+    },
+    { concurrency: 1 },
+  );
+
+class Unexpected extends Schema.TaggedError<Unexpected, { readonly brand: unique symbol }>()(
+  "Unexpected",
+  {
+    message: Schema.String,
+  },
+) {}
+
+/** Retries `effect` every half second for up to `seconds`. */
+const eventually = <A, E, R>(effect: Effect.Effect<A, E, R>, seconds = 60) =>
+  Effect.retry(effect, {
+    schedule: Schedule.spaced("500 millis").pipe(Schedule.upTo({ duration: `${seconds} seconds` })),
+  });
+
+interface Answer {
+  readonly status: string;
+  readonly body: string;
+}
+
+/**
+ * Asks `https://<name>/` at the guest's address with curl, trusting only the PEM in `rootFile`: fails if the
+ * handshake or the certificate does.
+ */
+const ask = (guest: Dev.Guest, rootFile: string, name: string) =>
+  Process.run("curl", [
+    "--silent",
+    "--show-error",
+    "--max-time",
+    "5",
+    "--cacert",
+    rootFile,
+    "--resolve",
+    `${name}:443:${guest.address}`,
+    "--write-out",
+    "\n%{http_code}",
+    `https://${name}/`,
+  ]).pipe(
+    Effect.map((output): Answer => {
+      const lines = Str.split(output, "\n");
+      return { status: Arr.lastNonEmpty(lines), body: Arr.join(Arr.dropRight(lines, 1), "\n") };
+    }),
+  );
+
+/** Waits until `name` answers with `status`. */
+const until = (guest: Dev.Guest, rootFile: string, name: string, status: string) =>
+  eventually(
+    ask(guest, rootFile, name).pipe(
+      Effect.filterOrFail(
+        (answer) => answer.status === status,
+        (answer) =>
+          Unexpected.make({ message: `${name} answered ${answer.status}, not ${status}` }),
+      ),
+    ),
+  );
+
+/** The resources a plan changes, with what it does to each. */
+const changes = (plan: Plan.Plan) =>
+  Record.fromEntries(
+    Arr.flatMap(Plan.describePlan(plan).resources, (row) =>
+      row.action === "noop" ? [] : [[row.logicalId, row.action] as const],
+    ),
+  );
+
+test.provider(
+  "Traefik serves the inventory's routes with Pebble's certificates, keeps them when a route is invalid, fails closed on public routes and open on LAN ones without CrowdSec, refuses a banned client, and leaves nothing",
+  (stack) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { guest, directory, pebbleCa } = yield* fixture;
+      yield* stack.destroy();
+      const before = yield* leftovers(guest);
+
+      const deployed = yield* stack.deploy(lab(guest, pebbleCa, routes));
+
+      // Pebble's root, which it makes anew at each start: asked from inside the guest, through Traefik's
+      // container, the only one on Pebble's network with a client. Trusting it alone below proves the
+      // certificate is Pebble's.
+      const root = yield* eventually(
+        inGuest(
+          guest,
+          `docker exec ${deployed.traefik} wget -q -O - --no-check-certificate https://pebble:15000/roots/0`,
+        ),
+      );
+      const rootFile = path.join(directory, "pebble-root.pem");
+      yield* fs.writeFileString(rootFile, `${root}\n`);
+
+      const app = yield* until(guest, rootFile, "app.example.test", "200");
+      expect(app.body).toContain("Host: app.example.test");
+      const admin = yield* until(guest, rootFile, "admin.lab.example.test", "200");
+      expect(admin.body).toContain("Host: admin.lab.example.test");
+      const issuer = yield* Process.run("sh", [
+        "-c",
+        `openssl s_client -connect ${guest.address}:443 -servername app.example.test </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName`,
+      ]);
+      expect(issuer).toContain("Pebble Intermediate CA");
+      expect(issuer).toContain("DNS:*.example.test");
+      // A name under no wildcard is refused at the handshake.
+      const unknown = yield* Effect.flip(ask(guest, rootFile, "app.elsewhere.test"));
+      expect(unknown.message).toContain("curl");
+
+      // Nothing changed: the second plan is empty.
+      const again = yield* stack.plan(lab(guest, pebbleCa, routes));
+      expect(changes(again)).toEqual({});
+
+      // An invalid route fails the plan; Traefik's routes stay as they were, and it serves them.
+      const routesOnGuest = () => inGuest(guest, "sha256sum /opt/traefik/dynamic/routes.yml");
+      const routesBefore = yield* routesOnGuest();
+      const invalid: unknown = yield* Effect.flip(
+        stack.plan(
+          lab(guest, pebbleCa, {
+            ...routes,
+            "New Route": { backend: "whoami", exposure: "public" },
+          }),
+        ),
+      );
+      expect(invalid).toBeInstanceOf(Inventory.InvalidRoutes);
+      expect(String(invalid)).toContain(`"New Route" is not a DNS label`);
+      const routesAfter = yield* routesOnGuest();
+      expect(routesAfter).toBe(routesBefore);
+      const stillApp = yield* until(guest, rootFile, "app.example.test", "200");
+      expect(stillApp.body).toContain("Host: app.example.test");
+
+      // A new route only rewrites the routes file: Traefik reads it without a restart.
+      const containerId = () =>
+        inGuest(guest, `docker inspect --format '{{.Id}}' ${deployed.traefik}`);
+      const idBefore = yield* containerId();
+      const withNew: Routes = { ...routes, new: { backend: "whoami", exposure: "public" } };
+      const adding = yield* stack.plan(lab(guest, pebbleCa, withNew));
+      expect(changes(adding)).toEqual({ routes: "update" });
+      yield* stack.deploy(lab(guest, pebbleCa, withNew));
+      const added = yield* until(guest, rootFile, "new.example.test", "200");
+      expect(added.body).toContain("Host: new.example.test");
+      const idAfter = yield* containerId();
+      expect(idAfter).toBe(idBefore);
+
+      // CrowdSec stopped: the public route refuses at once, the LAN route still answers. The client was just let in
+      // on the LAN route, whose cache must not let it in on the public one.
+      const warmed = yield* Clock.currentTimeMillis;
+      const lanBefore = yield* ask(guest, rootFile, "admin.lab.example.test");
+      expect(lanBefore.status).toBe("200");
+      yield* inGuest(guest, `docker stop ${deployed.crowdsec}`);
+      const publicWithout = yield* ask(guest, rootFile, "app.example.test");
+      expect(publicWithout.status).toBe("403");
+      // The client's clean LAN decision was still cached when the public route refused it.
+      const refused = yield* Clock.currentTimeMillis;
+      expect(refused - warmed).toBeLessThan(lanCacheSeconds * 1000);
+      // Past the LAN cache, so the LAN route asks CrowdSec and lets the request through when it can't answer.
+      yield* Effect.sleep(`${lanCacheSeconds + 1} seconds`);
+      const lanWithout = yield* ask(guest, rootFile, "admin.lab.example.test");
+      expect(lanWithout.status).toBe("200");
+      yield* inGuest(guest, `docker start ${deployed.crowdsec}`);
+      yield* until(guest, rootFile, "app.example.test", "200");
+
+      // A banned client is refused on the public route. Its address is the one Traefik sees, as whoami reports.
+      const seen = yield* ask(guest, rootFile, "app.example.test");
+      const forwardedFor = yield* Effect.fromOption(
+        Arr.findFirst(Str.split(seen.body, "\n"), Str.startsWith("X-Forwarded-For: ")),
+      );
+      const client = Str.trim(Str.slice(17)(forwardedFor));
+      yield* eventually(
+        inGuest(
+          guest,
+          `docker exec ${deployed.crowdsec} cscli decisions add --ip ${client} --duration 1h --reason test`,
+        ),
+      );
+      const banned = yield* ask(guest, rootFile, "app.example.test");
+      expect(banned.status).toBe("403");
+
+      yield* stack.destroy();
+      const after = yield* leftovers(guest);
+      expect(after).toEqual(before);
+      // The image built on this computer is gone too.
+      const image = yield* Process.exec("docker", ["image", "inspect", deployed.image]);
+      expect(image.exitCode).not.toBe(0);
+    }).pipe(
+      // A failed run removes what it deployed too, while the guest is still there.
+      Effect.onError(() => stack.destroy().pipe(Effect.ignore)),
+    ),
+  { timeout: 600_000 },
+);

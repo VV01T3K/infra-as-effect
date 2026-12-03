@@ -37,7 +37,7 @@ These exist only because of the current tools:
 |---|---|
 | `services/tofu-state` (PostgreSQL on zoltan), the states' passphrase | Alchemy's state in Cloudflare R2 ("Target architecture") |
 | `require-main.sh`, "commit the encrypted files after the run" | Nothing in Git changes during a run |
-| `inventory/hosts.yml` + Jinja | Typed `inventory.ts` |
+| `inventory/hosts.yml` + Jinja | Typed `src/Inventory.ts` |
 | Python in guests, Ansible's `pct exec` connection | Host provider over SSH |
 | `ops/scripts/ci-apply.sh` allow-list, typing `destroy <n>` | A typed plan policy: resource kinds that are never replaced or destroyed without an explicit flag |
 | ansible-lint, OpenTofu formatting, rendering templates with fake secrets | `tsc` and tests against the dev stage |
@@ -76,7 +76,7 @@ OpenBao role writes keep omitted fields, an empty `allowed_critical_options` all
 Layers, each using only the one below:
 
 1. **Stack** (`stack/alchemy.run.ts`): wires components to machines; the stage picks live or local providers.
-2. **Components** (`stack/services/*`): one per platform service, what each `services/<name>/` is today. A
+2. **Components** (`src/Components/*`): one per platform service, what each `services/<name>/` is today. A
    component returns its Docker resources, its Traefik route, its DNS record and its backup job.
 3. **Providers** (`providers/*`): resources, each with a live and a local implementation (`ProviderLayer.dual`).
 4. **Clients**: `@distilled.cloud/*` (proxmox, unifi, docker, forgejo, technitium, discord, …). OpenBao has none:
@@ -87,7 +87,29 @@ Typing turns rules into compile errors: a Traefik route can't name a service tha
 declares a volume must declare its backup (rule 7); DNS records and firewall rules come from the inventory, not
 kept by hand.
 
-### Providers
+### Components
+
+Set by Traefik and CrowdSec (phase 3), for every later component:
+
+- A component is a function `(id, props)` that declares its resources under the namespace `id` and returns what other
+  components need from it (CrowdSec returns the `bouncer` Traefik takes). It deploys onto a `Target`: the guest's SSH
+  name for `Host` resources and its Docker context, over the same connection.
+- What it reads from the lab comes from the typed inventory (`src/Inventory.ts`): a route naming a backend that
+  doesn't exist doesn't compile; values that type-check but can't work (a name that is no DNS label, a port out of
+  range) fail the plan with every problem listed, before anything is written.
+- Images: upstream ones pinned by tag and digest, pulled on this computer and loaded over SSH (`pinnedImage`); our own
+  built here (`images/<name>/`) and loaded the same way. No guest pulls from a registry.
+- Files live in one directory per component on the target (`directory`); a file a container reads at start only is
+  in that container's labels by hash, so a change replaces it; a file it watches (Traefik's routes) is written in one
+  rename and restarts nothing.
+- Settings a stage without a way out needs are props, not forks: ACME against Pebble and pebble-challtestsrv
+  (`provider: "challtestsrv"`), CrowdSec `offline` (local API only: its agent installs hub items from the internet at
+  every start, so the dev stage doesn't exercise the agent).
+- CrowdSec's bouncer: in stream mode the plugin keeps CrowdSec's health in one flag for the whole Traefik process,
+  so public routes couldn't fail closed while LAN routes fail open. Public routes use its `none` mode (ask at every
+  request, refuse when CrowdSec can't answer), LAN routes its `live` mode (let through when it can't, clean answers
+  cached for `decisionCacheSeconds`, a cache `none` never reads).
+
 
 | Provider | Resources | Live | Local (dev stage) |
 |---|---|---|---|

@@ -1,0 +1,357 @@
+// Traefik (infra-as-script's services/traefik): the lab's HTTPS proxy, with wildcard certificates from ACME over
+// DNS-01 and CrowdSec's bouncer on every route.
+//
+// Every route comes from the inventory, rendered into one file and checked here, in the program: a route that
+// can't work fails the plan and never reaches Traefik (quirk 16: Traefik's file provider drops every file of its
+// folder when one fails to load). The file is replaced in one step (Host.File writes a temporary file and renames
+// it), and Traefik, watching it, reads the new routes without a restart.
+//
+// CrowdSec's bouncer is a local plugin, the copy in images/traefik/plugins-local (scripts/vendor-traefik-plugin.sh),
+// in an image built here. Public routes fail closed and LAN routes fail open (Inventory.Exposure). Its stream mode
+// can't do both: it keeps whether CrowdSec answers in one flag for the whole process. Public routes use its `none`
+// mode, which asks CrowdSec at every request and refuses when it can't; LAN routes its `live` mode, which lets
+// requests through when CrowdSec can't be asked and keeps clean answers in a cache. The cache is shared by every
+// middleware, and only `none` never reads it, so a client let in on a LAN route is never let in on a public one
+// from it (bouncer.go, `ServeHTTP` and `handleNoStreamCache`).
+import { fileURLToPath } from "node:url";
+import * as Docker from "@alchemy.run/docker";
+import type { Input } from "alchemy/Input";
+import * as Namespace from "alchemy/Namespace";
+import * as Arr from "effect/Array";
+import * as Effect from "effect/Effect";
+import * as Record from "effect/Record";
+import type * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import { LoadedImage } from "../Docker/LoadedImage.ts";
+import * as Host from "../Host/index.ts";
+import * as Inventory from "../Inventory.ts";
+import type { Bouncer } from "./CrowdSec.ts";
+import { directory, type Target } from "./Target.ts";
+
+/** How Traefik proves to the ACME server that it holds a domain: a TXT record (DNS-01). */
+export type AcmeDns =
+  | {
+      /** Cloudflare's API, with a token that may edit the zone's DNS. */
+      readonly provider: "cloudflare";
+      readonly apiToken: Redacted.Redacted;
+    }
+  | {
+      /**
+       * Pebble's challenge test server (pebble-challtestsrv), for stages that must never reach a real ACME
+       * server: Traefik sets the record through its management API and asks its DNS server for it.
+       */
+      readonly provider: "challtestsrv";
+      /** Its management API, `http://<host>:<port>`. */
+      readonly url: string;
+      /** Its DNS server, `<host>:<port>`. */
+      readonly resolver: string;
+    };
+
+export interface Acme {
+  /** The ACME directory, e.g. Let's Encrypt's. No default: a test must never reach a real one by accident. */
+  readonly server: string;
+  readonly email: string;
+  readonly dns: AcmeDns;
+  /** PEM of a CA to trust for the ACME server, besides the system's (Pebble's test CA). */
+  readonly ca?: string;
+}
+
+export interface TraefikProps {
+  readonly target: Target;
+  /** Its routes, and the hosts and backends they reach: made by `Inventory.make`. */
+  readonly inventory: Inventory.Checked;
+  readonly acme: Acme;
+  /** CrowdSec's local API (`CrowdSec(...).bouncer`). */
+  readonly crowdsec: Bouncer;
+  /** More Docker networks to join: where backends or the ACME server are, by name. */
+  readonly networks?: ReadonlyArray<Input<string>>;
+  /**
+   * Its directory on the target: the static settings, `dynamic/routes.yml`, and what ACME needs.
+   * @default "/opt/traefik"
+   */
+  readonly directory?: string;
+}
+
+/** Inside the container: the directory on the target, read only. */
+const configPath = "/etc/traefik";
+const routesFile = "dynamic/routes.yml";
+const acmeScript = "acme-dns.sh";
+const acmeCa = "acme-ca.pem";
+const resolver = "acme";
+const pluginModule = "github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin";
+/** The middleware each exposure's routes use. */
+const middleware = (exposure: Inventory.Exposure) => `crowdsec-${exposure}`;
+
+/** The image: Traefik with the bouncer's code, built on this computer. */
+const imageDirectory = fileURLToPath(new URL("../../images/traefik", import.meta.url));
+
+/** The CrowdSec bouncer for `exposure`: blocks while CrowdSec can't be asked when `public`, lets through when `lan`. */
+const bouncerMiddleware = (bouncer: Bouncer, exposure: Inventory.Exposure) => ({
+  plugin: {
+    crowdsec: {
+      enabled: true,
+      ...(exposure === "public"
+        ? { crowdsecMode: "none", updateMaxFailure: 0 }
+        : {
+            crowdsecMode: "live",
+            updateMaxFailure: -1,
+            defaultDecisionSeconds: bouncer.decisionCacheSeconds,
+          }),
+      crowdsecLapiScheme: "http",
+      crowdsecLapiHost: bouncer.lapi,
+      // Traefik fills it in from its environment, so the key is in no file.
+      crowdsecLapiKey: "{{ env `CROWDSEC_API_KEY` }}",
+      // No proxy in front yet (cloudflared comes with the Cloudflare provider): never take the client's address
+      // from a header (an empty list would trust anyone's), always from the connection.
+      forwardedHeadersTrustedIPs: ["127.0.0.1/32"],
+    },
+  },
+});
+
+/** Traefik's settings that need a restart to change: `traefik.yml`. */
+const renderStatic = (acme: Acme) => {
+  const dns =
+    acme.dns.provider === "cloudflare"
+      ? { provider: "cloudflare", resolvers: ["1.1.1.1:53", "1.0.0.1:53"] }
+      : {
+          provider: "exec",
+          resolvers: [acme.dns.resolver],
+          // The test server answers only the records it was given: no zone to find, nothing to wait for.
+          propagation: { disableChecks: true },
+        };
+  return {
+    global: { checkNewVersion: false, sendAnonymousUsage: false, aliasHeadersStrategy: "delete" },
+    log: { level: "INFO", noColor: true },
+    // One JSON line per request on standard output, which CrowdSec reads from Docker. Request headers are left
+    // out (credentials), except the User-Agent CrowdSec's scenarios look at.
+    accessLog: {
+      format: "json",
+      fields: { headers: { defaultMode: "drop", names: { "User-Agent": "keep" } } },
+    },
+    ping: { entryPoint: "ping" },
+    entryPoints: {
+      web: {
+        address: ":80",
+        http: {
+          redirections: { entryPoint: { to: "websecure", scheme: "https", permanent: true } },
+        },
+      },
+      websecure: {
+        address: ":443",
+        http3: {},
+        // Long Git pushes: Traefik's default cuts a request off after 60 s.
+        transport: { respondingTimeouts: { readTimeout: "10m" } },
+        http: {
+          // Forgejo's API takes branch names and file paths with encoded slashes.
+          encodedCharacters: { allowEncodedSlash: true, allowEncodedPercent: true },
+          tls: { certResolver: resolver },
+        },
+      },
+      ping: { address: ":8082" },
+    },
+    certificatesResolvers: {
+      [resolver]: {
+        acme: {
+          caServer: acme.server,
+          email: acme.email,
+          storage: "/acme/acme.json",
+          dnsChallenge: dns,
+        },
+      },
+    },
+    providers: { file: { filename: `${configPath}/${routesFile}`, watch: true } },
+    experimental: { localPlugins: { crowdsec: { moduleName: pluginModule } } },
+  };
+};
+
+export interface Rendered {
+  /** `traefik.yml`, the static settings. */
+  readonly static: string;
+  /** `dynamic/routes.yml`, every route. */
+  readonly routes: string;
+}
+
+/** The wildcard certificate for `domain`, as a router asks for it. */
+const wildcard = (domain: string) => ({ main: `*.${domain}` });
+
+/** Renders the plain values Traefik reads as JSON (which is YAML too), with a newline at the end. */
+const json = (value: unknown) =>
+  Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown, { space: 2 }))(value).pipe(
+    Effect.map((text) => `${text}\n`),
+    Effect.orDie,
+  );
+
+/**
+ * Renders Traefik's two files from the inventory, or fails with every route that can't work
+ * (`Inventory.routes`).
+ */
+export const render = Effect.fn("Traefik.render")(function* (props: {
+  readonly inventory: Inventory.Checked;
+  readonly acme: Acme;
+  readonly bouncer: Bouncer;
+}) {
+  const { bouncer } = props;
+  const { domains } = props.inventory.inventory;
+  const routes = yield* Inventory.routes(props.inventory);
+  const dynamic = {
+    http: {
+      routers: {
+        // Asks for every wildcard certificate, also before a route names it. Its rule matches no real name.
+        "wildcard-certificates": {
+          rule: "Host(`wildcard-certificates.invalid`)",
+          entryPoints: ["websecure"],
+          service: "noop@internal",
+          tls: {
+            certResolver: resolver,
+            domains: [wildcard(domains.public), wildcard(domains.lan)],
+          },
+        },
+        ...Record.fromEntries(
+          Arr.map(routes, (route) => [
+            `route-${route.name}`,
+            {
+              rule: `Host(\`${route.hostName}\`)`,
+              entryPoints: ["websecure"],
+              middlewares: [middleware(route.exposure)],
+              service: `route-${route.name}`,
+              tls: { certResolver: resolver, domains: [wildcard(route.domain)] },
+            },
+          ]),
+        ),
+      },
+      middlewares: {
+        "crowdsec-public": bouncerMiddleware(bouncer, "public"),
+        "crowdsec-lan": bouncerMiddleware(bouncer, "lan"),
+      },
+      services: Record.fromEntries(
+        Arr.map(routes, (route) => [
+          `route-${route.name}`,
+          { loadBalancer: { servers: [{ url: route.url }] } },
+        ]),
+      ),
+    },
+    // A name with no certificate is refused at the handshake: only names under the wildcards connect.
+    tls: { options: { default: { sniStrict: true } } },
+  };
+  const rendered: Rendered = {
+    static: yield* json(renderStatic(props.acme)),
+    routes: yield* json(dynamic),
+  };
+  return rendered;
+});
+
+/** Sets and clears the challenge's TXT record on pebble-challtestsrv: lego's `exec` provider runs it. */
+const challtestsrvScript = (url: string) => `#!/bin/sh
+# Managed by infra-as-effect (src/Components/Traefik.ts). lego runs: $0 present|cleanup <fqdn> <value>
+case "$1" in
+present) exec wget -q -O /dev/null --post-data "{\\"host\\":\\"$2\\",\\"value\\":\\"$3\\"}" ${url}/set-txt ;;
+cleanup) exec wget -q -O /dev/null --post-data "{\\"host\\":\\"$2\\"}" ${url}/clear-txt ;;
+esac
+`;
+
+/**
+ * Traefik on `target`, publishing ports 80 (a redirect) and 443: its image built on this computer and loaded
+ * there, its settings and routes in `directory`, its certificates in a Docker volume. Joins CrowdSec's network,
+ * a network of its own (its published ports, its way out) and `networks`. Fails with `Inventory.InvalidRoutes`,
+ * writing nothing, when a route can't work.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
+export const Traefik = (id: string, props: TraefikProps) =>
+  Namespace.push(
+    id,
+    Effect.gen(function* () {
+      const { target, acme } = props;
+      const rendered = yield* render({ inventory: props.inventory, acme, bouncer: props.crowdsec });
+      const path = props.directory ?? "/opt/traefik";
+
+      const dir = yield* directory("directory", target, path, ["dynamic"]);
+      const settings = yield* Host.File("settings", {
+        host: dir.host,
+        path: `${path}/traefik.yml`,
+        content: rendered.static,
+      });
+      const routes = yield* Host.File("routes", {
+        host: dir.host,
+        path: `${path}/${routesFile}`,
+        content: rendered.routes,
+      });
+      const script =
+        acme.dns.provider === "challtestsrv"
+          ? yield* Host.File("acme-script", {
+              host: dir.host,
+              path: `${path}/${acmeScript}`,
+              content: challtestsrvScript(acme.dns.url),
+              mode: "0755",
+            })
+          : undefined;
+      const ca =
+        acme.ca === undefined
+          ? undefined
+          : yield* Host.File("acme-ca", {
+              host: dir.host,
+              path: `${path}/${acmeCa}`,
+              content: acme.ca,
+            });
+
+      const built = yield* Docker.Image("image", {
+        // Without provenance, a build of the same files gets the same id: no new image at every plan.
+        build: { context: imageDirectory, options: ["--provenance=false"] },
+      });
+      const image = yield* LoadedImage("loaded-image", { image: built, context: target.context });
+      const network = yield* Docker.Network("network", { context: target.context });
+      const certificates = yield* Docker.Volume("certificates", { context: target.context });
+
+      const container = yield* Docker.Container("container", {
+        context: target.context,
+        image,
+        environment: {
+          CROWDSEC_API_KEY: props.crowdsec.key,
+          ...(acme.dns.provider === "cloudflare"
+            ? { CF_DNS_API_TOKEN: acme.dns.apiToken }
+            : { EXEC_PATH: `${configPath}/${acmeScript}` }),
+          ...(acme.ca === undefined ? {} : { LEGO_CA_CERTIFICATES: `${configPath}/${acmeCa}` }),
+        },
+        networks: [
+          { name: network.name },
+          { name: props.crowdsec.network },
+          ...Arr.map(props.networks ?? [], (name) => ({ name })),
+        ],
+        ports: [
+          { external: 80, internal: 80 },
+          { external: 443, internal: 443 },
+          { external: 443, internal: 443, protocol: "udp" },
+        ],
+        volumes: [
+          // The folder, not single files: a file replaced by a rename is seen inside the container.
+          { hostPath: path, containerPath: configPath, readOnly: true },
+          { hostPath: certificates.name, containerPath: "/acme" },
+        ],
+        labels: {
+          // Static settings are read at start only: new ones replace the container.
+          "infra-as-effect.settings-sha256": settings.sha256,
+          // Written before Traefik starts, but never restarts it: Traefik reads new routes by itself, and lego runs
+          // the script anew for each challenge.
+          "infra-as-effect.routes": routes.path,
+          ...(script === undefined ? {} : { "infra-as-effect.acme-script": script.path }),
+          // Read at start.
+          ...(ca === undefined ? {} : { "infra-as-effect.acme-ca-sha256": ca.sha256 }),
+          // CrowdSec reads this container's access log (CrowdSec.ts, its acquisition).
+          "crowdsec.enable": "true",
+          "crowdsec.labels.type": "traefik",
+        },
+        healthcheck: {
+          cmd: ["CMD", "traefik", "healthcheck", "--ping"],
+          interval: "10 seconds",
+          timeout: "5 seconds",
+          startPeriod: "30 seconds",
+          startInterval: "2 seconds",
+        },
+        restart: "unless-stopped",
+        noNewPrivileges: true,
+        dnsSearch: ["."],
+        start: true,
+      });
+
+      return { container, image: built };
+    }),
+  );

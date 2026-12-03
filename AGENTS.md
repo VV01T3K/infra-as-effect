@@ -26,6 +26,9 @@ point ACME at an address that answers nothing.
 - **Distilled**: `vendor/distilled/packages/<name>`, the generated API clients (proxmox, unifi, docker, forgejo,
   technitium, tailscale, discord).
 
+`images/traefik/plugins-local/` is upstream code (CrowdSec's Traefik bouncer), copied by
+`scripts/vendor-traefik-plugin.sh` at the version `images/traefik/Dockerfile` pins: never edit it by hand.
+
 `vendor/` is gitignored and exists only in the main checkout: from another worktree, read
 `~/Projects/infra-as-effect/vendor/`. `bun run vendor` clones the three repos at the installed versions. Their instructions
 for working inside them (`.agents/`, PR and release rules) are for those repos.
