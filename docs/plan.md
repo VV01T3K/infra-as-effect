@@ -216,3 +216,36 @@ certificate and `known_hosts`. The Docker CLI runs `ssh` from `PATH`, so the pro
 that runs ssh with the transport's config; Docker's commands then share the transport's connection to the guest.
 Guests have no registry: `LoadedImage` copies an image from this computer (`docker save`, `docker load` over the
 same connection) under a reference of its own, and removes it with the resource.
+
+## State
+
+`src/State/`: `State.bucket` is Alchemy's bucket store (`alchemy/State/BucketState`) over an S3-compatible bucket
+through `@distilled.cloud/s3`, every secret sealed with Alchemy's passphrase encryption (`ALCHEMY_STATE_PASSPHRASE`).
+The bucket comes from config: `STATE_BUCKET_ENDPOINT`, `STATE_BUCKET_NAME`, `STATE_BUCKET_ACCESS_KEY_ID`,
+`STATE_BUCKET_SECRET_ACCESS_KEY`, `STATE_BUCKET_REGION` (default `auto`), `STATE_BUCKET_PREFIX`. The store never
+creates or configures the bucket, so a token for objects in that one bucket is enough. Alchemy's AWS store is not
+used: it needs KMS, STS and bucket settings R2 doesn't have. Local stages keep `Alchemy.localState()`.
+
+Break glass: `alchemy state migrate --rollback [--stack <s>] [--stage <s>]` copies stages from the bucket to
+`.alchemy/state` (sealed the same way) and locks them in the bucket (their lease gets a token that never expires, so
+deploys from the bucket fail); deploy with `State.local` meanwhile. `alchemy state migrate --stage <s>` copies the
+stage back, removes the local copy and unlocks it. Forward needs `--stage`, since local state also holds the local
+stages. The lock records which copy is whole, so a run that stops part way is finished by running it again. Run one
+migration at a time, with no deploy of the stage running: Alchemy's lease does not stop a write already in flight.
+
+Rollback reads the bucket, so it is for when R2 still answers but Cloudflare is failing otherwise, or before planned
+work on the bucket. If R2 is down entirely, there is nothing to copy from: deploying with `State.local` then needs a
+copy of the stage taken earlier. Forward makes local state the truth: it overwrites the bucket's copy of the stage
+with it, whatever the bucket holds. `test/State/Bucket.test.ts` runs all of this against RustFS in a container.
+
+**Owner checks on R2 (phase 4)**, before the live stage uses it; the fixture `test/State/fixtures/stack.ts` (its
+header says how) deploys a stage of notes with the CLI:
+
+1. Conditional puts: PutObject with `If-None-Match: *` on an existing key answers 412; with `If-Match` at an old
+   ETag, 412; at the current one, a new ETag. Two deploys of one stage at once: the second fails with "another deploy
+   holds the S3 state lock".
+2. Conditional delete: DeleteObject with `If-Match` at an old ETag leaves the object; at the current one deletes it.
+   A deploy's lease is gone after it ends (`__lease__.json`), and `state migrate` unlocks a stage.
+3. The custom endpoint: `https://<account id>.r2.cloudflarestorage.com`, region `auto`, path-style keys, with a
+   token for that bucket only: ListObjectsV2 (with and without `Delimiter`), GetObject, PutObject, DeleteObject and
+   DeleteObjects all work, and a redeploy plans no changes.

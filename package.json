@@ -13,14 +13,15 @@
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test"
   },
   "dependencies": {
-    "@alchemy.run/docker": "2.0.0-beta.87",
+    "@alchemy.run/docker": "2.0.0-beta.88",
     "@distilled.cloud/proxmox": "1.0.0-rc.22",
+    "@distilled.cloud/s3": "1.0.0-rc.22",
     "@effect/platform-bun": "4.2.0",
-    "alchemy": "2.0.0-beta.87",
+    "alchemy": "2.0.0-beta.88",
     "effect": "4.2.0"
   },
   "devDependencies": {
-    "@alchemy.run/test": "2.0.0-beta.87",
+    "@alchemy.run/test": "2.0.0-beta.88",
     "@effect/tsgo": "0.74.1",
     "@types/bun": "1.4.5",
     "oxfmt": "0.81.0",
