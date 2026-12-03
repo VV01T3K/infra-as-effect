@@ -1,0 +1,208 @@
+#!/bin/bash
+# check-pve build: install Proxmox VE into /cache once, boot it, snapshot its memory. Runs that find the cache ready
+#   return at once; concurrent runs wait for the one building it (flock).
+# check-pve resume: resume that snapshot on a throwaway overlay; the cache, mounted read-only, is never written.
+#   Prints CHECK-PVE-RESUMED once the VM runs, then stays in the foreground until the VM stops.
+#
+# /cache: the install (pve.qcow2), the memory snapshot (state), what the stage returns (info.json), and `ready`
+#   once all three are complete. One volume per image, shared by every run and worktree.
+# /iso: downloaded ISOs, named by their SHA-256. One volume shared by every image.
+set -euo pipefail
+
+share=/usr/local/share/check-pve
+# shellcheck source=/dev/null
+. "$share/iso.env"
+qmp_socket=/run/check-pve-qmp.sock
+
+log() { echo "check-pve: $*" >&2; }
+
+# The VM. The install, the first boot and every resume use the same machine, so the snapshot fits it.
+qemu() {
+  local disk=$1 serial=$2 forward=$3
+  shift 3
+  rm -f "$qmp_socket"
+  qemu-system-x86_64 \
+    -machine q35,accel=kvm -cpu host -smp 2 -m 2048 \
+    -display none -serial "file:$serial" \
+    -qmp "unix:$qmp_socket,server=on,wait=off" \
+    -drive "if=none,id=disk0,file=$disk,format=qcow2,cache=unsafe" \
+    -device virtio-blk-pci,drive=disk0 \
+    -netdev "user,id=net0,net=10.0.2.0/24,hostfwd=tcp:$forward:8006-:8006" \
+    -device virtio-net-pci,netdev=net0,mac=52:54:00:c4:ec:01 \
+    "$@"
+}
+
+# Sends QMP commands (one JSON object per argument) and prints QEMU's replies, one per line. Fails unless QEMU
+# accepted every one of them.
+qmp() {
+  local replies accepted
+  replies=$({ echo '{"execute":"qmp_capabilities"}'; printf '%s\n' "$@"; } | socat -t 5 - "UNIX-CONNECT:$qmp_socket")
+  if jq -e 'select(has("error"))' <<<"$replies" >/dev/null; then
+    log "QEMU rejected a command: $(jq -c 'select(has("error")) | .error' <<<"$replies")"
+    return 1
+  fi
+  accepted=$(jq -s '[.[] | select(has("return"))] | length' <<<"$replies")
+  if ((accepted != $# + 1)); then
+    log "QEMU answered $accepted of $(($# + 1)) commands, qmp_capabilities included"
+    return 1
+  fi
+  printf '%s\n' "$replies"
+}
+
+# The value of the last QMP command's reply, skipping the greeting and events.
+qmp_return() {
+  qmp "$@" | jq -c 'select(has("return") or has("error"))' | tail -n 1
+}
+
+wait_for_socket() {
+  for _ in $(seq 100); do
+    [[ -S $qmp_socket ]] && return 0
+    sleep 0.1
+  done
+  log "QEMU's monitor socket never appeared"
+  return 1
+}
+
+fetch_iso() {
+  local iso=/iso/$PVE_ISO_SHA256.iso
+  exec 8>/iso/.lock
+  flock 8
+  if [[ ! -f $iso ]]; then
+    log "downloading $PVE_ISO_FILE"
+    curl -fsSL --retry 3 -o "$iso.part" "https://download.proxmox.com/iso/$PVE_ISO_FILE"
+    echo "$PVE_ISO_SHA256  $iso.part" | sha256sum -c --quiet
+    mv "$iso.part" "$iso"
+  fi
+  exec 8>&-
+  echo "$iso"
+}
+
+# Waits for QEMU (pid $1) to exit within $2 seconds; on timeout saves a screenshot next to the logs and fails.
+wait_for_exit() {
+  local pid=$1 deadline=$((SECONDS + $2))
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((SECONDS > deadline)); then
+      qmp '{"execute":"screendump","arguments":{"filename":"/cache/work/timeout.ppm"}}' >/dev/null || true
+      kill "$pid"
+      log "QEMU did not finish in time; screenshot in /cache/work/timeout.ppm"
+      return 1
+    fi
+    sleep 2
+  done
+  wait "$pid"
+}
+
+build() {
+  exec 9>/cache/.lock
+  flock 9
+  if [[ -f /cache/ready ]]; then
+    log "cache is ready"
+    return 0
+  fi
+  rm -rf /cache/work /cache/pve.qcow2 /cache/state /cache/info.json
+  mkdir -p /cache/work
+  local work=/cache/work started=$SECONDS
+
+  local iso
+  iso=$(fetch_iso)
+
+  local password
+  password=$(openssl rand -hex 24)
+  local answer
+  answer=$(<"$share/answer.toml")
+  # Shell built-ins only, so the password is in no process's arguments.
+  printf '%s\n' "${answer//@ROOT_PASSWORD@/$password}" >"$work/answer.toml"
+  proxmox-auto-install-assistant validate-answer "$work/answer.toml"
+  proxmox-auto-install-assistant prepare-iso "$iso" --fetch-from iso --answer-file "$work/answer.toml" \
+    --on-first-boot "$share/first-boot.sh" --output "$work/auto.iso"
+  rm "$work/answer.toml"
+  qemu-img create -q -f qcow2 "$work/pve.qcow2" 32G
+
+  log "installing Proxmox VE"
+  qemu "$work/pve.qcow2" "$work/install-serial.log" 127.0.0.1 \
+    -drive "file=$work/auto.iso,media=cdrom,readonly=on" -boot once=d &
+  wait_for_exit $! 2400
+  rm "$work/auto.iso"
+  log "installed in $((SECONDS - started)) s; first boot"
+
+  qemu "$work/pve.qcow2" "$work/serial.log" 127.0.0.1 &
+  local pid=$! deadline=$((SECONDS + 1200))
+  until grep -q '^CHECK-PVE-DONE' "$work/serial.log" 2>/dev/null; do
+    if grep -q '^CHECK-PVE-FAILED' "$work/serial.log" 2>/dev/null || ((SECONDS > deadline)) \
+      || ! kill -0 "$pid" 2>/dev/null; then
+      log "the first-boot script failed or timed out; its output:"
+      tr -d '\r' <"$work/serial.log" | tail -n 40 >&2
+      kill "$pid" 2>/dev/null || true
+      return 1
+    fi
+    sleep 2
+  done
+
+  # The stage's API token, made over the API with the root password: it never passes the console or a log. The API
+  # answers before the snapshot is taken, so every resume starts with it answering.
+  local api=https://127.0.0.1:8006/api2/json login token
+  until login=$(printf '%s' "$password" | curl -fsk --data-urlencode username=root@pam --data-urlencode password@- \
+    "$api/access/ticket"); do
+    ((SECONDS < deadline)) || { log "the API never answered"; return 1; }
+    sleep 2
+  done
+  token=$(jq -r '.data | "Cookie: PVEAuthCookie=\(.ticket)\nCSRFPreventionToken: \(.CSRFPreventionToken)"' <<<"$login" \
+    | curl -fsk -H @- -d privsep=0 "$api/access/users/root@pam/token/check" | jq -c .data)
+
+  value() { tr -d '\r' <"$work/serial.log" | sed -n "s/^CHECK-PVE-$1 //p" | tail -n 1; }
+  # The token on stdin, so it is in no process's arguments.
+  jq --arg node "$(value NODE)" --arg fingerprint "$(value FINGERPRINT)" \
+    --arg template "$(value TEMPLATE)" --arg ca "$(value CA | base64 -d)" \
+    '{node: $node, tokenId: .["full-tokenid"], tokenSecret: .value, fingerprint: $fingerprint,
+      certificateAuthority: $ca, template: $template}' <<<"$token" >"$work/info.json"
+
+  log "booted in $((SECONDS - started)) s; saving the memory snapshot"
+  wait_for_socket
+  qmp '{"execute":"stop"}' \
+    '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"mapped-ram","state":true}]}}' \
+    "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"file:$work/state\"}}" >/dev/null
+  local status=""
+  until [[ $status == completed ]]; do
+    sleep 1
+    status=$(qmp_return '{"execute":"query-migrate"}' | jq -r '.return.status')
+    [[ $status == failed ]] && { log "saving the snapshot failed"; return 1; }
+  done
+  qmp '{"execute":"quit"}' >/dev/null 2>&1 || true
+  wait "$pid" || true
+
+  mv "$work/pve.qcow2" "$work/state" "$work/info.json" /cache/
+  touch /cache/ready
+  log "cache ready in $((SECONDS - started)) s"
+}
+
+resume() {
+  [[ -f /cache/ready ]] || { log "no cache: run check-pve build first"; return 1; }
+  mkdir -p /run/check-pve
+  qemu-img create -q -f qcow2 -b /cache/pve.qcow2 -F qcow2 /run/check-pve/overlay.qcow2
+  qemu /run/check-pve/overlay.qcow2 /run/check-pve/serial.log "" -incoming defer &
+  local pid=$!
+  trap 'kill $pid 2>/dev/null' TERM INT
+  wait_for_socket
+  qmp '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"mapped-ram","state":true}]}}' \
+    '{"execute":"migrate-incoming","arguments":{"uri":"file:/cache/state"}}' >/dev/null
+  local status=""
+  until [[ $status == completed ]]; do
+    kill -0 "$pid" 2>/dev/null || { log "QEMU stopped while resuming"; return 1; }
+    [[ $status == failed ]] && { log "loading the snapshot failed"; return 1; }
+    sleep 0.1
+    status=$(qmp_return '{"execute":"query-migrate"}' | jq -r '.return.status')
+  done
+  # The snapshot was taken paused.
+  qmp '{"execute":"cont"}' >/dev/null
+  echo CHECK-PVE-RESUMED
+  wait "$pid"
+}
+
+case "${1:-}" in
+  build) build ;;
+  resume) resume ;;
+  *)
+    echo "usage: check-pve build|resume" >&2
+    exit 2
+    ;;
+esac

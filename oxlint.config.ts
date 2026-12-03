@@ -37,8 +37,9 @@ export default defineConfig({
     ...effectRules,
     // For libraries that publish an API; this repo publishes none.
     "effecttsgo/api-stability-leak": "off",
-    // Effect 4 marks its platform modules (FileSystem, Path, process) unstable, and running ssh-keygen, ssh and
-    // docker needs them. tsconfig.json turns the same diagnostic off for the type checker.
+    // Effect 4 marks its platform modules (FileSystem, Path, process, http) unstable, and running ssh-keygen, ssh
+    // and docker and calling the Proxmox API need them. tsconfig.json turns the same diagnostic off for the type
+    // checker.
     "effecttsgo/unstable-api-usage": "off",
 
     "typescript/await-thenable": "error",

@@ -44,6 +44,9 @@ before every commit: format, lint, typecheck, tests.
 - `@effect/tsgo` supports only certain oxlint and tsrs versions: upgrade the three together; the patch output
   lists the supported versions.
 - `bun test` runs only `test/` (`bunfig.toml`): `vendor/` holds tests that deploy to real clouds.
+- The check stage (`src/Stages/Check.ts`) needs `/dev/kvm` and Docker. The first run on a computer installs Proxmox
+  VE into a Docker volume (minutes); later runs resume its snapshot in seconds. A changed `images/check-pve` installs
+  again into a new volume; old ones stay until removed (`docker volume ls --filter label=infra-as-effect-check`).
 - Stack tests use `Test.make` from `@alchemy.run/test/Bun`: deploy in `beforeAll`, destroy in `afterAll`
   (`test/smoke.test.ts`).
 
