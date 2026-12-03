@@ -81,11 +81,13 @@ const base =
 
 /**
  * An image of a tiny HTTP server answering `$MESSAGE` on port 8080, distinct per `variant`. Variants name the run's
- * guest: identical builds share an image id, and a parallel run removing its image would remove this one.
+ * guest: identical builds share an image id, and a parallel run removing its image would remove this one. The shell
+ * runs as PID 1, which ignores SIGTERM without a handler, so it traps it to stop at once instead of after Docker's
+ * 10 s grace; `nc` runs in the background so `wait` lets the trap fire while it listens.
  */
 const serverDockerfile = (variant: string) => `FROM ${base}
 LABEL infra-as-effect.test=${variant}
-CMD ["sh", "-c", "while true; do printf 'HTTP/1.0 200 OK\\\\r\\\\n\\\\r\\\\n%s\\\\n' \\"$MESSAGE\\" | nc -l -p 8080 > /dev/null; done"]
+CMD ["sh", "-c", "trap 'exit 0' TERM; while true; do printf 'HTTP/1.0 200 OK\\\\r\\\\n\\\\r\\\\n%s\\\\n' \\"$MESSAGE\\" | nc -l -p 8080 > /dev/null & wait $!; done"]
 `;
 
 /** Builds the server's image for `variant` on this computer, untagged; removes it with the scope. */
