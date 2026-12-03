@@ -7,6 +7,7 @@ import * as Docker from "@alchemy.run/docker";
 import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Plan from "alchemy/Plan";
+import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -118,7 +119,10 @@ const routes: Routes = {
   admin: { backend: "whoami", exposure: "lan" },
 };
 
-/** The lab of this test in `guest`: Pebble and its DNS server, a backend, CrowdSec, Traefik. */
+/**
+ * The lab of this test in `guest`: Pebble and its DNS server, a backend, CrowdSec, Traefik. Its data goes with the
+ * stack (`destroy`); real data stays (rule 7).
+ */
 const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
   Effect.gen(function* () {
     const engine = yield* Docker.Context("engine", { docker: `host=ssh://root@${guest.address}` });
@@ -183,7 +187,7 @@ const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
       image: traefik.image.imageRef,
       pebble: pebbleContainer.name,
     };
-  });
+  }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 
 /** Runs `script` in the guest without SSH: what the tests observe does not go through the providers. */
 const inGuest = (guest: Dev.Guest, script: string) =>

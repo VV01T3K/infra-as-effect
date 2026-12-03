@@ -5,6 +5,7 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Str from "effect/String";
 import { quote, SshClient } from "../Ssh/SshClient.ts";
 import {
@@ -21,8 +22,12 @@ export interface FileProps {
   host: string;
   /** Absolute path. Its directory must exist. Changing it, or `host`, replaces the file. */
   path: string;
-  /** The whole content, as UTF-8 text. */
-  content: string;
+  /**
+   * The whole content, as UTF-8 text. A `Redacted` one (a password, a private key) is sealed in state like every
+   * secret and never shown in a plan; its SHA-256 is an attribute like any file's, so give it a random secret, not
+   * one a person chose.
+   */
+  content: string | Redacted.Redacted;
   /**
    * Permission bits in octal.
    * @default "0644"
@@ -91,6 +96,10 @@ const exit = { parentMissing: 3, unknownOwner: 4, notRegular: 5 } as const;
 
 const sha256 = (content: string) => new Bun.CryptoHasher("sha256").update(content).digest("hex");
 
+/** The content as text, secret or not. */
+const text = (content: FileProps["content"]) =>
+  Redacted.isRedacted(content) ? Redacted.value(content) : content;
+
 /** Four octal digits, as `stat -c %a` prints them once padded. */
 const normalizeMode = (mode: string) => Str.padStart(Str.replace(/^0+(?=\d)/, "")(mode), 4, "0");
 
@@ -136,7 +145,7 @@ const desired = (props: FileProps) =>
     const onDisk: OnDisk = {
       host: props.host,
       path: props.path,
-      sha256: sha256(props.content),
+      sha256: sha256(text(props.content)),
       mode: normalizeMode(mode),
       owner: props.owner ?? "root",
       group: props.group ?? "root",
@@ -286,7 +295,7 @@ export const FileProvider = Provider.effect(
         const want = yield* desired(news);
         const live = yield* observe(want.host, want.path);
         if (live === undefined || live.sha256 !== want.sha256) {
-          yield* writeAll(want, news.content);
+          yield* writeAll(want, text(news.content));
         } else if (!sameMetadata(live, want)) {
           yield* writeMetadata(want);
         } else if (output !== undefined) {

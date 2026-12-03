@@ -2,6 +2,7 @@
 import * as Docker from "@alchemy.run/docker";
 import type { Docker as DockerEngine } from "@alchemy.run/docker/Docker";
 import type { Input } from "alchemy/Input";
+import type * as Output from "alchemy/Output";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import { LoadedImage } from "../Docker/LoadedImage.ts";
@@ -15,6 +16,9 @@ export interface Target {
   /** Its Docker engine, over the same SSH connection: a `Docker.Context` with `host=ssh://root@<host>`. */
   readonly context: Input<DockerEngine.ContextRef>;
 }
+
+/** A value known now, or once a resource it comes from is deployed. */
+export type Value<A> = A | Output.Output<A>;
 
 /** An upstream image, pinned by tag and digest (`tag` is `<tag>@sha256:<digest>`). */
 export interface PinnedImage {

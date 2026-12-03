@@ -7,6 +7,7 @@ import * as Namespace from "alchemy/Namespace";
 import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
 import * as Host from "../Host/index.ts";
+import * as Data from "./Data.ts";
 import { directory, type PinnedImage, pinnedImage, type Target } from "./Target.ts";
 
 /** infra-as-script's services/traefik/versions.yml (`crowdsec_image`). */
@@ -89,8 +90,19 @@ export const CrowdSec = (id: string, props: CrowdSecProps) =>
       const loaded = yield* pinnedImage("image", image, target);
       // Internal: Traefik reaches the local API here, and nothing else does.
       const network = yield* Docker.Network("network", { context: target.context, internal: true });
-      const config = yield* Docker.Volume("config", { context: target.context });
-      const data = yield* Docker.Volume("data", { context: target.context });
+      // Nothing to back up: everything here comes back at the next start.
+      const config = yield* Data.volume("config", {
+        target,
+        backup: Data.exempt(
+          "CrowdSec's configuration: the image writes it at the first start, and the acquisition is the repo's",
+        ),
+      });
+      const data = yield* Data.volume("data", {
+        target,
+        backup: Data.exempt(
+          "decisions expire within hours and the bouncer registers again from BOUNCER_KEY at start; with the agent, the hub's items install again",
+        ),
+      });
       // The agent's way out: hub updates and the Central API.
       const outbound = offline
         ? undefined
@@ -114,8 +126,8 @@ export const CrowdSec = (id: string, props: CrowdSecProps) =>
           ...(outbound === undefined ? [] : [{ name: outbound.name }]),
         ],
         volumes: [
-          { hostPath: config.name, containerPath: "/etc/crowdsec" },
-          { hostPath: data.name, containerPath: "/var/lib/crowdsec/data" },
+          { hostPath: config.volume.name, containerPath: "/etc/crowdsec" },
+          { hostPath: data.volume.name, containerPath: "/var/lib/crowdsec/data" },
           // The repo's copy replaces the one in the volume.
           { hostPath: acquis.path, containerPath: "/etc/crowdsec/acquis.yaml", readOnly: true },
           // The agent reads the containers' logs; without it nothing needs the engine.

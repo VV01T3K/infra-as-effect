@@ -84,6 +84,33 @@ export const installHostCertificate = Effect.fn("Dev.installHostCertificate")(fu
 });
 
 /**
+ * Bind-mounts `source` at `target` inside the guest, as Proxmox VE mounts a folder of its machine into a guest:
+ * with `idOffset` 100000, ID-mapped as for an unprivileged guest (the machine's 101000 is 1000 at `target`; ids
+ * outside the mapping show as nobody). `source`'s parent must be on `/tank`. Closing the scope unmounts it and removes
+ * the empty `target`.
+ */
+export const bindMount = Effect.fn("Dev.bindMount")(function* (
+  guest: Guest,
+  options: { readonly source: string; readonly target: string; readonly idOffset: number },
+) {
+  const { source, target, idOffset } = options;
+  const idMap = idOffset === 0 ? "" : ` -o X-mount.idmap=b:${idOffset}:0:65536`;
+  yield* Effect.acquireRelease(
+    docker([
+      "exec",
+      guest.name,
+      "sh",
+      "-ec",
+      `mkdir -p ${source} ${target} && mount --bind${idMap} ${source} ${target}`,
+    ]),
+    () =>
+      docker(["exec", guest.name, "sh", "-ec", `umount ${target} && rmdir ${target}`]).pipe(
+        Effect.orDie,
+      ),
+  );
+});
+
+/**
  * Starts `guests` dev guests (at least one) on a network of their own, each with a host certificate from the
  * `CertificateAuthority` and its user CA installed, sshd and dockerd running. Closing the scope removes the
  * guests, their volumes and the network; if the process is killed first, the next run's stage removes them
@@ -137,6 +164,9 @@ export const make = Effect.fn("Dev.make")(
           // Docker's data inside the guest: overlayfs cannot hold it.
           "--mount",
           "type=volume,destination=/var/lib/docker",
+          // Stands in for the NAS pool (`tank`): a filesystem that ID-mapped bind mounts work on (`bindMount`).
+          "--mount",
+          "type=volume,destination=/tank",
           image,
         ]),
         () => docker(["rm", "--force", "--volumes", name]).pipe(Effect.orDie),

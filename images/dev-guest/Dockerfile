@@ -3,9 +3,12 @@
 # the user CA; until then sshd presents no certificate and accepts no login.
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
-RUN apk add --no-cache openrc openrc-init openssh-server docker \
+# busybox-openrc and crond in the default runlevel, as Alpine's guests have them: the backup jobs run from cron.
+# util-linux's mount: the dev stage makes ID-mapped bind mounts, standing in for an unprivileged guest's (Dev.ts).
+RUN apk add --no-cache openrc openrc-init openssh-server docker busybox-openrc mount \
  && rc-update add sshd default \
  && rc-update add docker default \
+ && rc-update add crond default \
  # Tell OpenRC it runs in a container: it skips the services that set up hardware, consoles and mounts.
  && sed -i 's/^#rc_sys=""/rc_sys="docker"/' /etc/rc.conf \
  && grep -qx 'rc_sys="docker"' /etc/rc.conf \
@@ -15,12 +18,12 @@ RUN apk add --no-cache openrc openrc-init openssh-server docker \
  && sed -i 's/^root:\*:/root::/' /etc/shadow \
  && rm -f /etc/ssh/sshd_config.d/*
 
-# The packages test/Host installs, kept in apk's cache with the index: the stage network is internal, so apk has no
+# The packages the tests install (test/Host: lighttpd; test/Components: samba), kept in apk's cache with the index: the stage network is internal, so apk has no
 # mirror to reach and installs from the cache.
 RUN mkdir -p /var/cache/apk \
  && ln -s /var/cache/apk /etc/apk/cache \
  && apk update \
- && apk cache download lighttpd lighttpd-openrc
+ && apk cache download lighttpd lighttpd-openrc samba samba-server-openrc
 
 COPY sshd_config /etc/ssh/sshd_config
 

@@ -102,6 +102,16 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
 - Files live in one directory per component on the target (`directory`); a file a container reads at start only is
   in that container's labels by hash, so a change replaces it; a file it watches (Traefik's routes) is written in one
   rename and restarts nothing.
+- Data (rule 7): a component makes a volume or a data directory only through `Data` (`src/Components/Data.ts`), whose
+  `backup` prop is required: `Data.backedUp` (a nightly restic job, with a dump first where the data isn't
+  consistent while in use) or `Data.exempt(reason)`. Declaring data without deciding doesn't compile; oxlint forbids
+  `Docker.Volume` elsewhere in `src/Components`. Data is kept when its declaration goes, unless the removal policy says
+  `destroy`.
+- Backups (`src/Components/Restic.ts`): one restic repository on the storage machine, written over SFTP by an
+  account jailed in it that takes only the writers' keys; each writer pins the storage machine's host key. A job is a
+  script in `/etc/periodic/daily` that crond runs; retention 7 daily, 4 weekly, 6 monthly; a failure runs the client's
+  alert hook (syslog until Discord's). `Restic.snapshots`, `restore` (with `--verify`) and `check` are the restore
+  side. The repository's password comes from OpenBao; the writers' keys are Alchemy `KeyPair`s, sealed in state.
 - Settings a stage without a way out needs are props, not forks: ACME against Pebble and pebble-challtestsrv
   (`provider: "challtestsrv"`), CrowdSec `offline` (local API only: its agent installs hub items from the internet at
   every start, so the dev stage doesn't exercise the agent).

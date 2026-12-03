@@ -86,4 +86,21 @@ export default defineConfig({
     "unicorn/no-useless-spread": "error",
     "unicorn/prefer-string-starts-ends-with": "error",
   },
+  overrides: [
+    {
+      // Rule 7, "Data outlives guests": a component's volume declares its backup, or why it needs none.
+      files: ["src/Components/**"],
+      rules: {
+        "no-restricted-properties": [
+          "error",
+          {
+            object: "Docker",
+            property: "Volume",
+            message:
+              "Use Data.volume: it declares the volume's backup, or why it needs none (rule 7).",
+          },
+        ],
+      },
+    },
+  ],
 } satisfies OxlintConfig);

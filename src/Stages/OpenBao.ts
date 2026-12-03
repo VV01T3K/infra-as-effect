@@ -10,6 +10,7 @@ import * as Hash from "effect/Hash";
 import type * as HttpClient from "effect/http/HttpClient";
 import * as Path from "effect/Path";
 import * as Random from "effect/Random";
+import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -43,6 +44,16 @@ export interface OpenBaoStage {
   readonly deployToken: Redacted.Redacted;
   /** A token with OpenBao's `default` policy only: it may read nothing the provider manages. */
   readonly limitedToken: Redacted.Redacted;
+  /** A token that may read the secrets `make` was given (`kv/data/*`), as a stack reads a component's secrets. */
+  readonly readerToken: Redacted.Redacted;
+}
+
+export interface OpenBaoStageOptions {
+  /**
+   * Secrets to put in a kv-v2 engine at `kv` before the root token goes: by path in the engine (`services/backups`),
+   * each its values by key. Without them, no engine is enabled.
+   */
+  readonly secrets?: Readonly<Record<string, Readonly<Record<string, Redacted.Redacted>>>>;
 }
 
 /** Every container and network of a run carries this label, with the run's prefix as value. */
@@ -61,7 +72,7 @@ const Token = Schema.Struct({ auth: Schema.Struct({ client_token: Schema.String 
  * killed first, the next run's stage removes them (`Owner.sweep`).
  */
 export const make = Effect.fn("OpenBao.make")(
-  function* () {
+  function* (options: OpenBaoStageOptions = {}) {
     const path = yield* Path.Path;
     const http = yield* Effect.context<HttpClient.HttpClient>();
     const root = path.resolve(import.meta.dirname, "../..");
@@ -176,23 +187,46 @@ export const make = Effect.fn("OpenBao.make")(
             Effect.flatMap(Schema.decodeUnknownEffect(Token)),
             Effect.map((token) => Redacted.make(token.auth.client_token)),
           );
+      const secrets = Record.toEntries(options.secrets ?? {});
+      if (Arr.isArrayNonEmpty(secrets)) {
+        yield* bao.write("sys/mounts/kv", "enabling the kv engine", {
+          type: "kv",
+          options: { version: "2" },
+        });
+        yield* Effect.forEach(
+          secrets,
+          ([secret, values]) =>
+            bao.write(`kv/data/${secret}`, `writing secret ${secret}`, {
+              data: Record.map(values, Redacted.value),
+            }),
+          { concurrency: 1 },
+        );
+      }
+      yield* bao.write(
+        "sys/policies/acl/secrets-reader",
+        "writing the secrets reader's policy",
+        { policy: `path "kv/data/*" { capabilities = ["read"] }\n` },
+        "PUT",
+      );
       const deployToken = yield* makeToken(["deploy"]);
       const limitedToken = yield* makeToken(["default"]);
+      const readerToken = yield* makeToken(["secrets-reader"]);
       yield* bao.request({
         method: "POST",
         path: "auth/token/revoke-self",
         operation: "revoking the root token",
       });
-      return { deployToken, limitedToken };
+      return { deployToken, limitedToken, readerToken };
     });
     const tokens = yield* setup;
 
     const stage: OpenBaoStage = { name, network, address, ...tokens };
     return stage;
   },
-  Effect.mapError((cause) =>
-    Schema.is(OpenBaoStageError)(cause)
-      ? cause
-      : OpenBaoStageError.make({ message: `OpenBao stage: ${cause.message}`, cause }),
-  ),
+  (effect, _options?: OpenBaoStageOptions) =>
+    Effect.mapError(effect, (cause) =>
+      Schema.is(OpenBaoStageError)(cause)
+        ? cause
+        : OpenBaoStageError.make({ message: `OpenBao stage: ${cause.message}`, cause }),
+    ),
 );

@@ -26,6 +26,7 @@ import { LoadedImage } from "../Docker/LoadedImage.ts";
 import * as Host from "../Host/index.ts";
 import * as Inventory from "../Inventory.ts";
 import type { Bouncer } from "./CrowdSec.ts";
+import * as Data from "./Data.ts";
 import { directory, type Target } from "./Target.ts";
 
 /** How Traefik proves to the ACME server that it holds a domain: a TXT record (DNS-01). */
@@ -299,7 +300,12 @@ export const Traefik = (id: string, props: TraefikProps) =>
       });
       const image = yield* LoadedImage("loaded-image", { image: built, context: target.context });
       const network = yield* Docker.Network("network", { context: target.context });
-      const certificates = yield* Docker.Volume("certificates", { context: target.context });
+      const certificates = yield* Data.volume("certificates", {
+        target,
+        backup: Data.exempt(
+          "ACME's account and certificates: Traefik asks for them again at start (two wildcard certificates, well within Let's Encrypt's limits)",
+        ),
+      });
 
       const container = yield* Docker.Container("container", {
         context: target.context,
@@ -324,7 +330,7 @@ export const Traefik = (id: string, props: TraefikProps) =>
         volumes: [
           // The folder, not single files: a file replaced by a rename is seen inside the container.
           { hostPath: path, containerPath: configPath, readOnly: true },
-          { hostPath: certificates.name, containerPath: "/acme" },
+          { hostPath: certificates.volume.name, containerPath: "/acme" },
         ],
         labels: {
           // Static settings are read at start only: new ones replace the container.

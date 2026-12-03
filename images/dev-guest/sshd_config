@@ -1,3 +1,5 @@
+# The drop-ins first: sshd keeps the first value it reads, and a Match block in a drop-in ends with its file.
+Include /etc/ssh/sshd_config.d/*.conf
 # Certificates only: logins need a user certificate from our CA, the host presents its certificate.
 # No passwords, no authorized_keys.
 HostKey /etc/ssh/ssh_host_ed25519_key
