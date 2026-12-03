@@ -1,0 +1,21 @@
+# A dev guest: the dev stage's stand-in for a lab guest (docs/plan.md, "Phase 1 design").
+# Run privileged, with a volume on /var/lib/docker. src/Stages/Dev.ts starts it, signs its host key and installs
+# the user CA; until then sshd presents no certificate and accepts no login.
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+
+RUN apk add --no-cache openrc openrc-init openssh-server docker \
+ && rc-update add sshd default \
+ && rc-update add docker default \
+ # Tell OpenRC it runs in a container: it skips the services that set up hardware, consoles and mounts.
+ && sed -i 's/^#rc_sys=""/rc_sys="docker"/' /etc/rc.conf \
+ && grep -qx 'rc_sys="docker"' /etc/rc.conf \
+ # Only an ed25519 host key, made at first boot so every guest has its own.
+ && echo 'key_types_to_generate="ed25519"' >> /etc/conf.d/sshd \
+ # The root account has no password; "*" would keep sshd from logging anyone in as root.
+ && sed -i 's/^root:\*:/root::/' /etc/shadow \
+ && rm -f /etc/ssh/sshd_config.d/*
+
+COPY sshd_config /etc/ssh/sshd_config
+
+# On SIGTERM (docker stop), openrc-init stops the services and exits.
+ENTRYPOINT ["/sbin/openrc-init"]
