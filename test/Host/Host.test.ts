@@ -132,12 +132,12 @@ const site = (host: string, tag: string) =>
     yield* Host.Service("lighttpd-service", {
       host: lighttpd.host,
       name: "lighttpd",
-      restartOn: [config.sha256],
+      restartOn: [config.revision],
     });
     return { config: config.sha256 };
   });
 
-/** The Server header lighttpd answers with, and its process id. */
+/** The Server header lighttpd answers with, its process id, and when that process started, in clock ticks since boot. */
 const served = (guest: Dev.Guest) =>
   Effect.all(
     {
@@ -146,6 +146,7 @@ const served = (guest: Dev.Guest) =>
         "wget -S -O /dev/null http://127.0.0.1:8080/index.html 2>&1 | sed -n 's/^ *Server: //p'",
       ),
       pid: stdoutInGuest(guest, "cat /run/lighttpd.pid"),
+      started: stdoutInGuest(guest, "cut -d' ' -f22 /proc/$(cat /run/lighttpd.pid)/stat"),
     },
     { concurrency: 1 },
   );
@@ -193,6 +194,10 @@ test.provider(
         index: "noop",
         "lighttpd-service": "noop",
       });
+      // Deploying it anyway writes nothing and restarts nothing.
+      yield* stack.deploy(site(guest.address, "v1"));
+      const redeployed = yield* served(guest);
+      expect(redeployed).toEqual(first);
 
       // A new configuration rewrites the file and restarts the service.
       const changed = yield* stack.plan(site(guest.address, "v2"));
@@ -261,6 +266,47 @@ test.provider(
         runlevel: false,
         running: false,
       });
+    }),
+  { timeout: 300_000 },
+);
+
+test.provider(
+  "a configuration edited on the host and loaded by a manual restart is put back, and its service restarted onto it",
+  (stack) =>
+    Effect.gen(function* () {
+      const { guest } = yield* fixture;
+      yield* stack.destroy();
+      yield* stack.deploy(site(guest.address, "v1"));
+      const managed = yield* served(guest);
+      expect(managed.server).toBe("v1");
+
+      yield* inGuest(
+        guest,
+        'sed -i \'s/"v1"/"by-hand"/\' /etc/lighttpd/lighttpd.conf && rc-service lighttpd restart',
+      );
+      const byHand = yield* served(guest);
+      expect(byHand.server).toBe("by-hand");
+
+      const drifted = yield* stack.plan(site(guest.address, "v1"));
+      expect(actions(drifted)).toEqual({
+        lighttpd: "noop",
+        "lighttpd-conf": "update",
+        index: "noop",
+        "lighttpd-service": "update",
+      });
+      yield* stack.deploy(site(guest.address, "v1"));
+      const restored = yield* served(guest);
+      expect(restored.server).toBe("v1");
+      expect(restored.started).not.toBe(byHand.started);
+
+      const again = yield* stack.plan(site(guest.address, "v1"));
+      expect(actions(again)).toEqual({
+        lighttpd: "noop",
+        "lighttpd-conf": "noop",
+        index: "noop",
+        "lighttpd-service": "noop",
+      });
+      yield* stack.destroy();
     }),
   { timeout: 300_000 },
 );

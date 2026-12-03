@@ -40,15 +40,25 @@ export interface FileProps {
   group?: string;
 }
 
-export interface FileAttributes {
+/** The file as it is on the host. */
+interface OnDisk {
   host: string;
   path: string;
-  /** SHA-256 of the content, in hex. Pass it to `Host.Service`'s `restartOn` to restart a service when it changes. */
+  /** SHA-256 of the content, in hex. */
   sha256: string;
   /** Permission bits in octal, four digits. */
   mode: string;
   owner: string;
   group: string;
+}
+
+export interface FileAttributes extends OnDisk {
+  /**
+   * Changes each time a deploy writes the file: its content, mode or owner changed in the props, or someone
+   * changed them on the host and the deploy put them back. It stays the same while the deploy writes nothing.
+   * Pass it to `Host.Service`'s `restartOn`.
+   */
+  revision: string;
 }
 
 /**
@@ -87,7 +97,7 @@ const normalizeMode = (mode: string) => Str.padStart(Str.replace(/^0+(?=\d)/, ""
 /** A user or group name as `stat -c %U` prints it: not a number, not empty. */
 const validName = /^(?!\d+$)[A-Za-z0-9_][A-Za-z0-9._-]*\$?$/;
 
-/** The attributes `props` describe, or the prop that cannot be applied. */
+/** The file `props` describe, or the prop that cannot be applied. */
 const desired = (props: FileProps) =>
   Effect.gen(function* () {
     if (!Str.startsWith("/")(props.path)) {
@@ -123,7 +133,7 @@ const desired = (props: FileProps) =>
         message: `${mode} is not three or four octal digits`,
       });
     }
-    const attributes: FileAttributes = {
+    const onDisk: OnDisk = {
       host: props.host,
       path: props.path,
       sha256: sha256(props.content),
@@ -131,16 +141,18 @@ const desired = (props: FileProps) =>
       owner: props.owner ?? "root",
       group: props.group ?? "root",
     };
-    return attributes;
+    return onDisk;
   });
 
-const sameMetadata = (a: FileAttributes, b: FileAttributes) =>
+const sameMetadata = (a: OnDisk, b: OnDisk) =>
   a.mode === b.mode && a.owner === b.owner && a.group === b.group;
 
-const sameFile = (a: FileAttributes, b: FileAttributes) =>
-  a.sha256 === b.sha256 && sameMetadata(a, b);
+const sameFile = (a: OnDisk, b: OnDisk) => a.sha256 === b.sha256 && sameMetadata(a, b);
 
-const ownership = (want: FileAttributes) => quote(`${want.owner}:${want.group}`);
+/** A value no earlier write of any file produced. */
+const newRevision = Effect.sync(() => Bun.randomUUIDv7());
+
+const ownership = (want: OnDisk) => quote(`${want.owner}:${want.group}`);
 
 const statPattern = /^([0-7]+) (\S+) (\S+)\n([0-9a-f]{64}) /;
 
@@ -174,7 +186,7 @@ export const FileProvider = Provider.effect(
         return yield* UnexpectedOutput.make({ host, command: script, output: output.stdout });
       }
       const [, mode = "", owner = "", group = "", hash = ""] = match;
-      const attributes: FileAttributes = {
+      const onDisk: OnDisk = {
         host,
         path,
         sha256: hash,
@@ -182,15 +194,11 @@ export const FileProvider = Provider.effect(
         owner,
         group,
       };
-      return attributes;
+      return onDisk;
     });
 
     /** Runs a script that writes the file, turning its exit codes into the failures they stand for. */
-    const write = Effect.fnUntraced(function* (
-      want: FileAttributes,
-      script: string,
-      stdin?: string,
-    ) {
+    const write = Effect.fnUntraced(function* (want: OnDisk, script: string, stdin?: string) {
       const output = yield* ssh.exec(want.host, script, stdin === undefined ? {} : { stdin });
       if (output.exitCode === 0) return output;
       if (output.exitCode === exit.parentMissing) {
@@ -212,7 +220,7 @@ export const FileProvider = Provider.effect(
     });
 
     /** Writes content, mode and owner: into a temporary file beside the target, then moved over it. */
-    const writeAll = (want: FileAttributes, content: string) =>
+    const writeAll = (want: OnDisk, content: string) =>
       write(
         want,
         Arr.join(
@@ -229,7 +237,7 @@ export const FileProvider = Provider.effect(
         content,
       );
 
-    const writeMetadata = (want: FileAttributes) =>
+    const writeMetadata = (want: OnDisk) =>
       write(
         want,
         Arr.join(
@@ -253,7 +261,11 @@ export const FileProvider = Provider.effect(
         const ours =
           output !== undefined ||
           (previous !== undefined && previous.host === live.host && previous.path === live.path);
-        return ours ? live : Unowned(live);
+        const attributes: FileAttributes = {
+          ...live,
+          revision: output?.revision ?? (yield* newRevision),
+        };
+        return ours ? attributes : Unowned(attributes);
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
@@ -270,15 +282,19 @@ export const FileProvider = Provider.effect(
         return { action: "noop" } as const;
       }),
 
-      reconcile: Effect.fn(function* ({ news }) {
+      reconcile: Effect.fn(function* ({ news, output }) {
         const want = yield* desired(news);
         const live = yield* observe(want.host, want.path);
         if (live === undefined || live.sha256 !== want.sha256) {
           yield* writeAll(want, news.content);
         } else if (!sameMetadata(live, want)) {
           yield* writeMetadata(want);
+        } else if (output !== undefined) {
+          const attributes: FileAttributes = { ...want, revision: output.revision };
+          return attributes;
         }
-        return want;
+        const attributes: FileAttributes = { ...want, revision: yield* newRevision };
+        return attributes;
       }),
 
       delete: Effect.fn(function* ({ output }) {

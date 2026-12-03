@@ -32,8 +32,12 @@ export interface ServiceProps {
    */
   running?: boolean;
   /**
-   * Values the running service depends on, usually the `sha256` of each `Host.File` it reads. When one changes,
-   * the deploy restarts the service. Passing them also orders the service after those files.
+   * Values the running service depends on: the `revision` of each `Host.File` it reads. When one changes since
+   * the last deploy, the deploy restarts the service; on its first deploy, or once adopted, any value restarts it.
+   * A File's `revision` changes whenever its deploy writes the file, including when it puts back a file someone
+   * changed on the host, so a service restarted by hand onto that change returns to the managed file. A deploy
+   * that does not write a file keeps its `revision`, so that file restarts nothing. Passing them also orders the service
+   * after those files.
    */
   restartOn?: ReadonlyArray<string>;
 }
@@ -60,7 +64,7 @@ export interface ServiceAttributes {
  * const lighttpd = yield* Host.Service("lighttpd", {
  *   host: "web-1",
  *   name: "lighttpd",
- *   restartOn: [config.sha256],
+ *   restartOn: [config.revision],
  * });
  * ```
  */
