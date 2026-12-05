@@ -5,6 +5,7 @@ import { OpenBaoClient } from "./Client.ts";
 import { JwtAuth, JwtAuthProvider, JwtRole, JwtRoleProvider } from "./Jwt.ts";
 import { AuthMethod, AuthMethodProvider, SecretsMount, SecretsMountProvider } from "./Mount.ts";
 import { Policy, PolicyProvider } from "./Policy.ts";
+import { GeneratedSecret, GeneratedSecretProvider } from "./Secret.ts";
 import { SshCa, SshCaProvider, SshRole, SshRoleProvider } from "./Ssh.ts";
 
 export class Providers extends Provider.ProviderCollection<Providers>()("OpenBao") {}
@@ -25,6 +26,7 @@ export const providers = Layer.effect(
     JwtRole,
     SshCa,
     SshRole,
+    GeneratedSecret,
   ]),
 ).pipe(
   Layer.provide(
@@ -37,13 +39,15 @@ export const providers = Layer.effect(
       JwtRoleProvider,
       SshCaProvider,
       SshRoleProvider,
+      GeneratedSecretProvider,
     ),
   ),
   Layer.provide(OpenBaoClient.layer),
 );
 
 /**
- * The ACL policy a deploy's token needs for every resource here, and to sign with `CertificateAuthority`'s OpenBao
+ * The ACL policy a deploy's token needs for every resource here (`GeneratedSecret` reads and writes every kv-v2
+ * engine's secrets), and to sign with `CertificateAuthority`'s OpenBao
  * implementation: no more. Enabling and disabling engines and auth methods needs `sudo` (OpenBao's rule for
  * `sys/mounts` and `sys/auth`).
  */
@@ -58,4 +62,6 @@ path "+/issuers/import/*" { capabilities = ["create", "update"] }
 path "+/issuer/*" { capabilities = ["delete"] }
 path "+/roles/*" { capabilities = ["create", "read", "update", "delete"] }
 path "+/sign/*" { capabilities = ["update"] }
+path "+/data/*" { capabilities = ["create", "read", "update"] }
+path "+/metadata/*" { capabilities = ["delete"] }
 `;

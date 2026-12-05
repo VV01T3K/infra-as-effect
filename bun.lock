@@ -6,6 +6,7 @@
       "name": "infra-as-effect",
       "dependencies": {
         "@alchemy.run/docker": "2.0.0-beta.88",
+        "@distilled.cloud/forgejo": "1.0.0-rc.22",
         "@distilled.cloud/proxmox": "1.0.0-rc.22",
         "@distilled.cloud/s3": "1.0.0-rc.22",
         "@distilled.cloud/technitium": "1.0.0-rc.22",
@@ -35,6 +36,8 @@
     "@distilled.cloud/aws4signer": ["@distilled.cloud/aws4signer@1.0.0-rc.22", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.22" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-y8Ohy9jTa9/ooAR1i1DnpVSuXZClPd+UbmFC4spREq2FC8B2RLvKEcZQEN/saZfwhFmuSQCYW9ij0Y9hee1rmA=="],
 
     "@distilled.cloud/core": ["@distilled.cloud/core@1.0.0-rc.22", "", { "peerDependencies": { "effect": "~4.1.7" } }, "sha512-UbvSMmhmVl3coC8SlAulyMYtdanVgDlB+i4/m2s4uiPly8LBZrJa5pBCrvLfIEHd8xwnWyBGpz900Hxp45G4EA=="],
+
+    "@distilled.cloud/forgejo": ["@distilled.cloud/forgejo@1.0.0-rc.22", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.22" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-t6EC+3VjPDhf8FFjwwjXoggP6TDyDsMkATiDHFlx0fzelmi2AI+P/Q/N2/GkOYlRTbmjIT50VPrV3I9C7X7nHg=="],
 
     "@distilled.cloud/proxmox": ["@distilled.cloud/proxmox@1.0.0-rc.22", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.22" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-7BRVANERhcsSd56/VQyZYwJRC3kXVA+Tr+/dF3rNeHvYWNz+H79mMZD2kAtxwtpte+jL7lxfPhP62TpSML3MUQ=="],
 

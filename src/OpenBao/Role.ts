@@ -5,9 +5,11 @@
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Function from "effect/Function";
 import * as Predicate from "effect/Predicate";
 import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
+import * as Str from "effect/String";
 import { type Json, OpenBaoClient } from "./Client.ts";
 import { InvalidOpenBaoProps } from "./Errors.ts";
 
@@ -33,6 +35,17 @@ export interface TokenProps {
   tokenBoundCidrs?: ReadonlyArray<string>;
 }
 
+/**
+ * An address range as OpenBao keeps it: a single address (`/32`, `/128`) without its prefix length, so what a plan
+ * reads back compares equal to what was written.
+ */
+const asStored = (cidr: string) =>
+  Function.pipe(
+    cidr,
+    Str.replace(/^([\d.]+)\/32$/, "$1"),
+    Str.replace(/^([\da-fA-F:.]*:[\da-fA-F:.]*)\/128$/, "$1"),
+  );
+
 /** Every token field, a prop left out as OpenBao's default. */
 export const tokenFields = (props: TokenProps): Json => ({
   token_policies: props.tokenPolicies ?? [],
@@ -43,7 +56,7 @@ export const tokenFields = (props: TokenProps): Json => ({
   token_period: props.tokenPeriod ?? 0,
   token_num_uses: props.tokenNumUses ?? 0,
   token_type: props.tokenType ?? "default",
-  token_bound_cidrs: props.tokenBoundCidrs ?? [],
+  token_bound_cidrs: Arr.map(props.tokenBoundCidrs ?? [], asStored),
   token_strictly_bind_ip: false,
 });
 

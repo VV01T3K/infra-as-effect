@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@alchemy.run/docker": "2.0.0-beta.88",
+    "@distilled.cloud/forgejo": "1.0.0-rc.22",
     "@distilled.cloud/proxmox": "1.0.0-rc.22",
     "@distilled.cloud/s3": "1.0.0-rc.22",
     "@distilled.cloud/technitium": "1.0.0-rc.22",

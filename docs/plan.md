@@ -62,8 +62,8 @@ classified as a real tool limit, self-inflicted, or gone with Alchemy; the owner
 | Recovery order | No cycles: OpenBao comes up alone (its CI login is a separate resource after Forgejo, with a direct `jwks_url`); the router and restic are reached directly, not through zoltan's Traefik | Most of the old 13-step "Losing zoltan" came from these dependencies |
 | Guests | The Proxmox provider applies changes Proxmox can do live and shows a needed restart as its own plan step; forbidden and not-found are different errors | The old provider rebooted guests on in-place changes, and once read "forbidden" as "gone" and destroyed every LXC |
 | Tailscale | interloper rebuildable: a tagged node, routes approved by `autoApprovers`, auth key in OpenBao. Own zone, /32 routes, grants | Today it must never be rebuilt |
-| Cloudflare, Forgejo setup | Tunnel routes, DNS records, WAF, Access, push mirrors, collaborators and tokens in code | Set by hand today |
-| Kept as is | OpenBao, Forgejo (main copy, GitHub mirror), PDM, Samba, ZFS + sanoid, disk alerts, two CI runners | Each earned its place |
+| Cloudflare, Forgejo setup | Tunnel routes, DNS records, WAF, Access, collaborators and tokens in code | Set by hand today |
+| Kept as is | OpenBao, Forgejo (main copy), PDM, Samba, ZFS + sanoid, disk alerts, two CI runners | Each earned its place |
 | Dropped | RustFS, Arcane, the OpenTofu state database and CI plan/apply logins, test fixtures (`ci-smoke`, `kv/staging/hello`), old names (`caddy`, `komodo`) | Only there for the old tools |
 
 Real limits carried over (from the audit): only root@pam makes bind mounts or features beyond nesting; a deeper
@@ -120,6 +120,15 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
   request, refuse when CrowdSec can't answer), LAN routes its `live` mode (let through when it can't, clean answers
   cached for `decisionCacheSeconds`, a cache `none` never reads).
 
+Set by Forgejo and its runners (phase 3):
+
+- A service's own secrets are made in OpenBao (`OpenBao.GeneratedSecret`) and reach its container as environment
+  variables, which its start script moves into a tmpfs (docs/decisions.md).
+- What waits for a service without calling it through a provider (OpenBao fetching Forgejo's keys) depends on a
+  resource that waits until the service answers (`Forgejo.Instance`), not on its container.
+- The CI split is OpenBao's to enforce (docs/decisions.md): a job token names no runner, so the deploy role binds the
+  repository's ID, `refs/heads/main`, the events and the deploy runner's address (`token_bound_cidrs`).
+
 
 | Provider | Resources | Live | Local (dev stage) |
 |---|---|---|---|
@@ -128,7 +137,7 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
 | Host | File, Package, Service, Command | SSH (below) | SSH to dev guests: one implementation |
 | UniFi | Networks, DHCP, firewall | Router API directly, its certificate pinned (no proxy in the path) | In-memory fake |
 | OpenBao | Mounts, policies, auth roles | OpenBao API | `bao server -dev` container |
-| Forgejo | Repos, runners, secrets | Forgejo API | Forgejo container |
+| Forgejo | Users, repos, collaborators, tokens, runner registrations | Forgejo API | Forgejo container |
 
 ### Host provider
 
@@ -168,6 +177,8 @@ Tailscale SSH.
    - OpenBao's seal key on zoltan next to its data (as today), or unseal by hand.
    - The cosmetic Proxmox and PDM patches: keep, keep only the subscription pop-up hide, or drop.
    - A printed sheet of the root secrets for losing both YubiKeys (today there is no paper recovery key).
+3. For the review before switch-over: a copy of the repositories outside the lab (today a GitHub push mirror,
+   set by hand), and if so, how. The Forgejo provider has no push mirror resource (owner, 2026-12-05).
 
 ## Phases
 
