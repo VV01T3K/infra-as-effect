@@ -187,7 +187,6 @@ test(
   "a run killed while its stage is up leaves nothing behind once the next stage starts",
   Effect.gen(function* () {
     const { ca } = yield* fixture;
-    const before = yield* temporaryDirectories;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const child = yield* spawner.spawn(
       ChildProcess.make("bun", [`${import.meta.dir}/fixtures/hold-dev-stage.ts`]),
@@ -200,8 +199,10 @@ test(
     );
     const network = Option.getOrElse(Option.map(ready, Str.slice(6)), () => "");
     expect(network).toStartWith("iae-dev-");
+    // The killed run's own: their names carry its pid (`Owner.prefix`). Other test files make theirs meanwhile.
+    const own = `-p${child.pid}s`;
     const after = yield* temporaryDirectories;
-    const made = Arr.difference(after, before);
+    const made = Arr.filter(after, (entry) => Str.includes(own)(entry));
     expect(made.length).toBeGreaterThan(0);
     // No finalizer runs.
     yield* child.kill({ killSignal: "SIGKILL" });

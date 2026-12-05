@@ -7,7 +7,6 @@ import { UnknownAwsError } from "@distilled.cloud/s3/Errors";
 import { plainCodec } from "alchemy/State/StateEncryption";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -158,6 +157,18 @@ const readLease = (run: Run) =>
     Effect.flatMap(Schema.decodeEffect(Lease)),
   );
 
+/** Replaces the stage's lease object, past the state store. */
+const writeLease = (run: Run, lease: typeof Lease.Type) =>
+  Effect.gen(function* () {
+    const server = yield* fixture;
+    const body = yield* Schema.encodeEffect(Lease)(lease);
+    yield* S3.putObject({
+      Bucket: server.bucket,
+      Key: `${run.stack}/${STAGE}/__lease__.json`,
+      Body: body,
+    }).pipe(Effect.provideContext(server.context));
+  });
+
 /** Waits for `file` to exist. */
 const waitFor = (file: string) =>
   Effect.gen(function* () {
@@ -202,6 +213,7 @@ test(
       expect(gone).toBeInstanceOf(S3.NoSuchKey);
     }).pipe(Effect.provideContext(server.context));
   }),
+  { timeout: 60_000 },
 );
 
 test(
@@ -271,15 +283,18 @@ test(
     expect(early.exitCode).not.toBe(0);
     expect(early.output).toContain(heldMessage(run));
 
+    // A lease that is not renewed ends within a minute (Alchemy's fixed lease time). The test does not wait that
+    // minute out: it moves the killed deploy's lease past its end, as the clock would, token and all.
     const now = yield* Clock.currentTimeMillis;
     expect(lease.expiresAt).toBeGreaterThan(now);
-    yield* Effect.sleep(Duration.millis(lease.expiresAt - now + 1000));
+    expect(lease.expiresAt).toBeLessThanOrEqual(now + 60_000);
+    yield* writeLease(run, { ...lease, expiresAt: now - 1000 });
     const next = yield* deploy(run);
     expect(outcome(next)).toBe("succeeded");
     const keys = yield* bucketKeys(`${run.stack}/`);
     expect(keys).toEqual(stageKeys(run, ["__stack_output__.json", "a.json"]));
   }).pipe(Effect.scoped),
-  { timeout: 150_000 },
+  { timeout: 60_000 },
 );
 
 test(

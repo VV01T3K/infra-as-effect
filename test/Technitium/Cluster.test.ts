@@ -8,6 +8,7 @@ import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
@@ -34,6 +35,9 @@ const { test, beforeAll } = Test.make({
           FetchHttpClient.RequestInit,
           Effect.map(Deferred.await(ca), Nodes.requestInit),
         ),
+        // Every node here answers once it has started; only the stopped primary never does, and the deploy that
+        // finds it gone needs only one wait, not two minutes of them.
+        Layer.succeed(Technitium.ClusterOptions, { readyTimeout: Duration.seconds(5) }),
       ),
     ),
   ),

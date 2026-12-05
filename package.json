@@ -9,7 +9,7 @@
     "format:check": "oxfmt --check",
     "lint": "EFFECT_TSGO_TSGOLINT_PATH=scripts/tsrs-lint.sh oxlint -c oxlint.config.ts",
     "typecheck": "tsrs --noEmit",
-    "test": "bun test",
+    "test": "bun test --parallel",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test"
   },
   "dependencies": {

@@ -50,6 +50,7 @@ test(
     expect(pve.template).toStartWith("local:vztmpl/alpine-");
     expect(Array.map(templates, (template) => template.volid)).toContain(pve.template);
   }),
+  { timeout: 60_000 },
 );
 
 test(
@@ -93,4 +94,5 @@ test(
     expect({ status: response.status, body, logs }).toMatchObject({ logs: "" });
     expect(response.status).not.toBe(200);
   }),
+  { timeout: 60_000 },
 );

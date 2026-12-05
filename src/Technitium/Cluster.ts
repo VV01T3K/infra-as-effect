@@ -12,6 +12,8 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
@@ -121,8 +123,18 @@ export const Cluster = Resource<Cluster>("Technitium.Cluster");
 
 const resourceType = "Technitium.Cluster";
 
-/** How long a deploy waits for a node that does not answer, and how often it asks again. */
-const readyTimeoutMillis = 120_000;
+export interface ClusterOptions {
+  /** How long a deploy waits for a node that does not answer before it gives up on it. */
+  readonly readyTimeout: Duration.Duration;
+}
+
+/** The cluster provider's settings, read when it is built. Tests shorten the wait; deploys keep the default. */
+export const ClusterOptions = Context.Reference<ClusterOptions>(
+  "infra-as-effect/Technitium/Cluster/ClusterOptions",
+  { defaultValue: () => ({ readyTimeout: Duration.minutes(2) }) },
+);
+
+/** How often a deploy asks a node that does not answer again. */
 const readyPollMillis = 2_000;
 /** How long joining, promoting and leaving may take: the node talks to the primary meanwhile. */
 const clusterCallTimeout = "2 minutes";
@@ -394,6 +406,7 @@ export const ClusterProvider = Provider.effect(
   Effect.gen(function* () {
     // Calls run with the Login and HTTP client the stack provides when it builds the providers.
     const context = yield* Effect.context<Requirements>();
+    const readyTimeoutMillis = Duration.toMillis((yield* ClusterOptions).readyTimeout);
 
     /**
      * Observes the nodes until every one answers, or until only the primary does not and `promote` names another

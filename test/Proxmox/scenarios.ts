@@ -149,31 +149,44 @@ const loseState = (stack: {
     yield* store.deleteStack({ stack: stack.name, stage: stack.stage });
   }).pipe(Effect.scoped);
 
+/** One vmid per test, so a failed test's guest never meets another test. */
+export interface Vmids {
+  readonly lifecycle: number;
+  readonly live: number;
+  readonly adopt: number;
+  readonly forbidden: number;
+  readonly replace: number;
+  readonly retain: number;
+  readonly privileges: number;
+  readonly mounts: number;
+  readonly adoptRestart: number;
+  readonly pending: number;
+  readonly pendingMounts: number;
+}
+
+export type Scenario = keyof Vmids;
+
 export const scenarios = ({
   test,
   environment,
   vmids,
+  only,
   timeout,
 }: {
   readonly test: Harness["test"];
   readonly environment: Effect.Effect<Environment, unknown>;
-  /** One vmid per test, so a failed test's guest never meets another test. */
-  readonly vmids: {
-    readonly lifecycle: number;
-    readonly live: number;
-    readonly adopt: number;
-    readonly forbidden: number;
-    readonly replace: number;
-    readonly retain: number;
-    readonly privileges: number;
-    readonly mounts: number;
-    readonly adoptRestart: number;
-    readonly pending: number;
-    readonly pendingMounts: number;
-  };
+  readonly vmids: Vmids;
+  /** The scenarios this file runs; every one when left out. */
+  readonly only?: ReadonlyArray<Scenario>;
   readonly timeout: number;
 }) => {
-  test.provider(
+  /** Registers `scenario`'s test if this file runs it. */
+  const provider = (scenario: Scenario, ...args: Parameters<Harness["test"]["provider"]>) => {
+    if (only === undefined || only.includes(scenario)) test.provider(...args);
+  };
+
+  provider(
+    "lifecycle",
     "creates and starts a guest, plans nothing the second time, and destroys it",
     (stack) =>
       Effect.gen(function* () {
@@ -232,7 +245,8 @@ export const scenarios = ({
     { timeout },
   );
 
-  test.provider(
+  provider(
+    "live",
     "applies memory and a new mount point to a running guest without a restart, and restarts for a feature as a step of its own",
     (stack) =>
       Effect.gen(function* () {
@@ -289,7 +303,8 @@ export const scenarios = ({
     { timeout },
   );
 
-  test.provider(
+  provider(
+    "adopt",
     "takes over an existing guest only when adopted, and finds it again after the state is lost",
     (stack) =>
       Effect.gen(function* () {
@@ -331,7 +346,8 @@ export const scenarios = ({
     { timeout },
   );
 
-  test.provider(
+  provider(
+    "forbidden",
     "a guest the token may not read fails the plan loudly; nothing is created, replaced or deleted",
     (stack) =>
       Effect.gen(function* () {
@@ -374,7 +390,8 @@ export const scenarios = ({
     { timeout },
   );
 
-  test.provider(
+  provider(
+    "replace",
     "a change that needs a new guest fails the plan unless replacement is allowed",
     (stack) =>
       Effect.gen(function* () {
@@ -409,7 +426,8 @@ export const scenarios = ({
     { timeout },
   );
 
-  test.provider(
+  provider(
+    "retain",
     "removing a guest from the stack keeps it",
     (stack) =>
       Effect.gen(function* () {
@@ -428,7 +446,8 @@ export const scenarios = ({
     { timeout },
   );
 
-  test.provider(
+  provider(
+    "privileges",
     "a token without the privileges a guest needs fails before anything is read or changed",
     (stack) =>
       Effect.gen(function* () {
@@ -449,7 +468,8 @@ export const scenarios = ({
       ),
     { timeout },
   );
-  test.provider(
+  provider(
+    "mounts",
     "keeps each mount point's volume when one before it is removed, and applies a backup flag without a restart",
     (stack) =>
       Effect.gen(function* () {
@@ -502,7 +522,8 @@ export const scenarios = ({
     { timeout },
   );
 
-  test.provider(
+  provider(
+    "adoptRestart",
     "adopting a running guest that needs a restart restarts it in the restart step; the next plan is empty",
     (stack) =>
       Effect.gen(function* () {
@@ -532,7 +553,8 @@ export const scenarios = ({
     { timeout },
   );
 
-  test.provider(
+  provider(
+    "pending",
     "a pending change keeps a resize made after it, and setting a pending key back to its value drops it",
     (stack) =>
       Effect.gen(function* () {
@@ -601,7 +623,8 @@ export const scenarios = ({
       }),
     { timeout },
   );
-  test.provider(
+  provider(
+    "pendingMounts",
     "a running guest's mount points keep their volumes whatever pending changes move, and a deploy that takes one back applies the rest at once",
     (stack) =>
       Effect.gen(function* () {

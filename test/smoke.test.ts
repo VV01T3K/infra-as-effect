@@ -22,4 +22,5 @@ test(
     const found = Bun.spawnSync(["docker", "network", "inspect", network]);
     expect(found.exitCode).toBe(0);
   }),
+  { timeout: 60_000 },
 );

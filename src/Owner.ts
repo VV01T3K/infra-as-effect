@@ -10,6 +10,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Str from "effect/String";
 import * as Process from "./Process.ts";
 
@@ -68,27 +69,56 @@ const alive = (value: string) =>
     return start === match[2];
   });
 
-/** Removes a container or network another run may be removing too: gone either way is done. */
+/** Whether a container or network is still there. Only Docker's own not-found answer says it is gone. */
+const exists = (kind: "container" | "network", id: string) => {
+  const args = [kind, "inspect", "--format", "{{.Id}}", id];
+  return Process.exec("docker", args).pipe(
+    Effect.flatMap((found) =>
+      found.exitCode === 0
+        ? Effect.succeed(true)
+        : Str.includes(
+              kind === "container" ? `No such container: ${id}` : `network ${id} not found`,
+            )(found.stderr)
+          ? Effect.succeed(false)
+          : Effect.fail(
+              Process.CommandError.make({
+                command: Arr.join(["docker", ...args], " "),
+                exitCode: found.exitCode,
+                stderr: found.stderr,
+              }),
+            ),
+    ),
+  );
+};
+
+/**
+ * Removes a container or network another run may be removing too: gone either way is done. Docker refuses to remove
+ * a container another run is removing at this moment; that one is done once the other removal ends.
+ */
 const removeDocker = (kind: "container" | "network", id: string) => {
   const args = kind === "container" ? ["rm", "--force", "--volumes", id] : ["network", "rm", id];
   return Process.exec("docker", args).pipe(
-    Effect.flatMap((removed) =>
-      removed.exitCode === 0
-        ? Effect.void
-        : Process.exec("docker", [kind, "inspect", id]).pipe(
-            Effect.flatMap((still) =>
-              still.exitCode === 0
-                ? Effect.fail(
-                    Process.CommandError.make({
-                      command: Arr.join(["docker", ...args], " "),
-                      exitCode: removed.exitCode,
-                      stderr: removed.stderr,
-                    }),
-                  )
-                : Effect.void,
-            ),
-          ),
-    ),
+    Effect.flatMap((removed) => {
+      if (removed.exitCode === 0) return Effect.void;
+      const another = Str.includes("is already in progress")(removed.stderr);
+      return exists(kind, id).pipe(
+        Effect.repeat({
+          while: (still) => still && another,
+          schedule: Schedule.spaced("200 millis").pipe(Schedule.upTo({ duration: "2 minutes" })),
+        }),
+        Effect.flatMap((still) =>
+          still
+            ? Effect.fail(
+                Process.CommandError.make({
+                  command: Arr.join(["docker", ...args], " "),
+                  exitCode: removed.exitCode,
+                  stderr: removed.stderr,
+                }),
+              )
+            : Effect.void,
+        ),
+      );
+    }),
   );
 };
 
@@ -147,12 +177,14 @@ const removeDirectory = Effect.fnUntraced(function* (directory: string) {
 export const sweep = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  // Networks are listed first: a run that ends between the two lists then leaves a network that is not removed
+  // yet, never one whose containers are still there.
+  const networks = yield* orphaned("network");
   const containers = yield* orphaned("container");
   yield* Effect.forEach(containers, (id) => removeDocker("container", id), {
     concurrency: "unbounded",
     discard: true,
   });
-  const networks = yield* orphaned("network");
   yield* Effect.forEach(networks, (id) => removeDocker("network", id), {
     concurrency: "unbounded",
     discard: true,
