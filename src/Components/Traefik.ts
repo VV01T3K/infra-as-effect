@@ -25,9 +25,10 @@ import * as Schema from "effect/Schema";
 import { LoadedImage } from "../Docker/LoadedImage.ts";
 import * as Host from "../Host/index.ts";
 import * as Inventory from "../Inventory.ts";
+import { Cloudflared } from "./Cloudflared.ts";
 import type { Bouncer } from "./CrowdSec.ts";
 import * as Data from "./Data.ts";
-import { directory, type Target } from "./Target.ts";
+import { directory, type PinnedImage, type Target } from "./Target.ts";
 
 /** How Traefik proves to the ACME server that it holds a domain: a TXT record (DNS-01). */
 export type AcmeDns =
@@ -57,6 +58,24 @@ export interface Acme {
   readonly ca?: string;
 }
 
+/**
+ * The Cloudflare tunnel in front of Traefik: cloudflared, on a private network the two share with fixed addresses
+ * (infra-as-script's `cloudflare_ingress`). Forwarded headers and CF-Connecting-IP are trusted from the connector's
+ * address only.
+ */
+export interface TraefikTunnel {
+  /** The tunnel's token (`Edge(...).tunnel.token`). */
+  readonly token: Input<Redacted.Redacted>;
+  /** The shared network's subnet, e.g. `172.31.255.0/29`. */
+  readonly subnet: string;
+  /** Traefik's address on it: the tunnel's origin (`Edge`'s `origin`). */
+  readonly proxy: string;
+  /** cloudflared's address on it. */
+  readonly connector: string;
+  /** @default cloudflaredImage */
+  readonly image?: PinnedImage;
+}
+
 export interface TraefikProps {
   readonly target: Target;
   /** Its routes, and the hosts and backends they reach: made by `Inventory.make`. */
@@ -66,6 +85,8 @@ export interface TraefikProps {
   readonly crowdsec: Bouncer;
   /** More Docker networks to join: where backends or the ACME server are, by name. */
   readonly networks?: ReadonlyArray<Input<string>>;
+  /** The Cloudflare tunnel's connector in front of the public routes; none: no tunnel. */
+  readonly tunnel?: TraefikTunnel;
   /**
    * Its directory on the target: the static settings, `dynamic/routes.yml`, and what ACME needs.
    * @default "/opt/traefik"
@@ -86,8 +107,15 @@ const middleware = (exposure: Inventory.Exposure) => `crowdsec-${exposure}`;
 /** The image: Traefik with the bouncer's code, built on this computer. */
 const imageDirectory = fileURLToPath(new URL("../../images/traefik", import.meta.url));
 
-/** The CrowdSec bouncer for `exposure`: blocks while CrowdSec can't be asked when `public`, lets through when `lan`. */
-const bouncerMiddleware = (bouncer: Bouncer, exposure: Inventory.Exposure) => ({
+/**
+ * The CrowdSec bouncer for `exposure`: blocks while CrowdSec can't be asked when `public`, lets through when `lan`.
+ * Behind the tunnel the client's address is CF-Connecting-IP, read only from `connector`.
+ */
+const bouncerMiddleware = (
+  bouncer: Bouncer,
+  exposure: Inventory.Exposure,
+  connector: string | undefined,
+) => ({
   plugin: {
     crowdsec: {
       enabled: true,
@@ -102,15 +130,22 @@ const bouncerMiddleware = (bouncer: Bouncer, exposure: Inventory.Exposure) => ({
       crowdsecLapiHost: bouncer.lapi,
       // Traefik fills it in from its environment, so the key is in no file.
       crowdsecLapiKey: "{{ env `CROWDSEC_API_KEY` }}",
-      // No proxy in front yet (cloudflared comes with the Cloudflare provider): never take the client's address
-      // from a header (an empty list would trust anyone's), always from the connection.
-      forwardedHeadersTrustedIPs: ["127.0.0.1/32"],
+      ...(connector === undefined
+        ? {
+            // No proxy in front: never take the client's address from a header (an empty list would trust
+            // anyone's), always from the connection.
+            forwardedHeadersTrustedIPs: ["127.0.0.1/32"],
+          }
+        : {
+            forwardedHeadersCustomName: "CF-Connecting-IP",
+            forwardedHeadersTrustedIPs: [`${connector}/32`],
+          }),
     },
   },
 });
 
 /** Traefik's settings that need a restart to change: `traefik.yml`. */
-const renderStatic = (acme: Acme) => {
+const renderStatic = (acme: Acme, connector: string | undefined) => {
   const dns =
     acme.dns.provider === "cloudflare"
       ? { provider: "cloudflare", resolvers: ["1.1.1.1:53", "1.0.0.1:53"] }
@@ -140,6 +175,10 @@ const renderStatic = (acme: Acme) => {
       websecure: {
         address: ":443",
         http3: {},
+        // X-Forwarded-* from the tunnel's connector only; anyone else's are replaced.
+        ...(connector === undefined
+          ? {}
+          : { forwardedHeaders: { trustedIPs: [`${connector}/32`] } }),
         // Long Git pushes: Traefik's default cuts a request off after 60 s.
         transport: { respondingTimeouts: { readTimeout: "10m" } },
         http: {
@@ -190,8 +229,10 @@ export const render = Effect.fn("Traefik.render")(function* (props: {
   readonly inventory: Inventory.Checked;
   readonly acme: Acme;
   readonly bouncer: Bouncer;
+  /** The tunnel's connector's address, when there is one. */
+  readonly connector?: string;
 }) {
-  const { bouncer } = props;
+  const { bouncer, connector } = props;
   const { domains } = props.inventory.inventory;
   const routes = yield* Inventory.routes(props.inventory);
   const dynamic = {
@@ -221,8 +262,8 @@ export const render = Effect.fn("Traefik.render")(function* (props: {
         ),
       },
       middlewares: {
-        "crowdsec-public": bouncerMiddleware(bouncer, "public"),
-        "crowdsec-lan": bouncerMiddleware(bouncer, "lan"),
+        "crowdsec-public": bouncerMiddleware(bouncer, "public", connector),
+        "crowdsec-lan": bouncerMiddleware(bouncer, "lan", connector),
       },
       services: Record.fromEntries(
         Arr.map(routes, (route) => [
@@ -235,7 +276,7 @@ export const render = Effect.fn("Traefik.render")(function* (props: {
     tls: { options: { default: { sniStrict: true } } },
   };
   const rendered: Rendered = {
-    static: yield* json(renderStatic(props.acme)),
+    static: yield* json(renderStatic(props.acme, connector)),
     routes: yield* json(dynamic),
   };
   return rendered;
@@ -262,7 +303,13 @@ export const Traefik = (id: string, props: TraefikProps) =>
     id,
     Effect.gen(function* () {
       const { target, acme } = props;
-      const rendered = yield* render({ inventory: props.inventory, acme, bouncer: props.crowdsec });
+      const { tunnel } = props;
+      const rendered = yield* render({
+        inventory: props.inventory,
+        acme,
+        bouncer: props.crowdsec,
+        ...(tunnel === undefined ? {} : { connector: tunnel.connector }),
+      });
       const path = props.directory ?? "/opt/traefik";
 
       const dir = yield* directory("directory", target, path, ["dynamic"]);
@@ -306,6 +353,15 @@ export const Traefik = (id: string, props: TraefikProps) =>
           "ACME's account and certificates: Traefik asks for them again at start (two wildcard certificates, well within Let's Encrypt's limits)",
         ),
       });
+      // Only Traefik and cloudflared: no way out through it.
+      const ingress =
+        tunnel === undefined
+          ? undefined
+          : yield* Docker.Network("ingress", {
+              context: target.context,
+              internal: true,
+              ipam: { config: [{ subnet: tunnel.subnet }] },
+            });
 
       const container = yield* Docker.Container("container", {
         context: target.context,
@@ -321,6 +377,9 @@ export const Traefik = (id: string, props: TraefikProps) =>
           { name: network.name },
           { name: props.crowdsec.network },
           ...Arr.map(props.networks ?? [], (name) => ({ name })),
+          ...(tunnel === undefined || ingress === undefined
+            ? []
+            : [{ name: ingress.name, ipv4Address: tunnel.proxy }]),
         ],
         ports: [
           { external: 80, internal: 80 },
@@ -358,6 +417,17 @@ export const Traefik = (id: string, props: TraefikProps) =>
         start: true,
       });
 
-      return { container, image: built };
+      const connector =
+        tunnel === undefined || ingress === undefined
+          ? undefined
+          : yield* Cloudflared("cloudflared", {
+              target,
+              token: tunnel.token,
+              ingress: ingress.name,
+              address: tunnel.connector,
+              ...(tunnel.image === undefined ? {} : { image: tunnel.image }),
+            });
+
+      return { container, image: built, cloudflared: connector?.container };
     }),
   );

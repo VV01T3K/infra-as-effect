@@ -11,3 +11,5 @@ export * as Restic from "./Restic.ts";
 export * from "./Samba.ts";
 export * from "./Target.ts";
 export * from "./Traefik.ts";
+export * from "./Edge.ts";
+export * from "./Cloudflared.ts";

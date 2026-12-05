@@ -119,6 +119,21 @@ const routes: Routes = {
   admin: { backend: "whoami", exposure: "lan" },
 };
 
+/** The tunnel's private network in the guest, as the lab's `cloudflare_ingress`. */
+const ingress = { subnet: "172.31.255.0/29", connector: "172.31.255.2", proxy: "172.31.255.3" };
+
+/**
+ * A well-formed tunnel token for a tunnel that doesn't exist: cloudflared starts with it and tries to reach
+ * Cloudflare, which the guest has no way to.
+ */
+const tunnelToken = Redacted.make(
+  Buffer.from(
+    `{"a":"0123456789abcdef0123456789abcdef","t":"${SecureRandom.uuidV4Unsafe()}","s":"${Buffer.from(
+      SecureRandom.uuidV4Unsafe(),
+    ).toString("base64")}"}`,
+  ).toString("base64"),
+);
+
 /**
  * The lab of this test in `guest`: Pebble and its DNS server, a backend, CrowdSec, Traefik. Its data goes with the
  * stack (`destroy`); real data stays (rule 7).
@@ -180,10 +195,12 @@ const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
       },
       crowdsec: crowdsec.bouncer,
       networks: [acme.name, apps.name],
+      tunnel: { token: tunnelToken, ...ingress },
     });
     return {
       crowdsec: crowdsec.container.name,
       traefik: traefik.container.name,
+      cloudflared: traefik.cloudflared?.name ?? "",
       image: traefik.image.imageRef,
       pebble: pebbleContainer.name,
     };
@@ -310,6 +327,47 @@ test.provider(
       const again = yield* stack.plan(lab(guest, pebbleCa, routes));
       expect(changes(again)).toEqual({});
 
+      // cloudflared runs, tries to reach Cloudflare and can't (the guest has no way out), and reaches its origin:
+      // Traefik at its fixed address, the route's name as the TLS server name, as the tunnel's routes dial it.
+      const state = yield* inGuest(
+        guest,
+        `docker inspect --format '{{.State.Running}} {{.RestartCount}}' ${deployed.cloudflared}`,
+      );
+      expect(state).toBe("true 0");
+      const tried = yield* eventually(
+        inGuest(guest, `docker logs ${deployed.cloudflared} 2>&1`).pipe(
+          Effect.filterOrFail(
+            (logs) => Str.includes("argotunnel.com")(logs),
+            () => Unexpected.make({ message: "cloudflared has not tried to reach Cloudflare yet" }),
+          ),
+        ),
+      );
+      expect(tried).toMatch(/ERR|error/);
+      /** Asks a public route from inside cloudflared's network, the name pointed at Traefik's address. */
+      const throughConnector = (headers: ReadonlyArray<string>) =>
+        inGuest(
+          guest,
+          Arr.join(
+            [
+              // Traefik's image, as the guest has it: its busybox wget.
+              "hosts=$(mktemp)",
+              `printf '${ingress.proxy} app.example.test\\n' > "$hosts"`,
+              `out=$(docker run --rm --network container:${deployed.cloudflared} -v "$hosts:/etc/hosts:ro" --entrypoint wget $(docker inspect --format '{{.Image}}' ${deployed.traefik}) -q -O - --no-check-certificate ${Arr.join(
+                Arr.map(headers, (header) => `--header '${header}'`),
+                " ",
+              )} https://app.example.test/ 2>&1); status=$?`,
+              'rm -f "$hosts"',
+              // A refusal's status goes to standard error, which the failure reports.
+              'if [ $status -eq 0 ]; then echo "$out"; else echo "$out" >&2; fi',
+              "exit $status",
+            ],
+            "; ",
+          ),
+        );
+      const viaTunnel = yield* eventually(throughConnector(["X-Forwarded-For: 203.0.113.7"]));
+      // From the connector, forwarded headers are kept.
+      expect(viaTunnel).toContain("X-Forwarded-For: 203.0.113.7");
+
       // An invalid route fails the plan; Traefik's routes stay as they were, and it serves them.
       const routesOnGuest = () => inGuest(guest, "sha256sum /opt/traefik/dynamic/routes.yml");
       const routesBefore = yield* routesOnGuest();
@@ -373,6 +431,18 @@ test.provider(
       );
       const banned = yield* ask(guest, rootFile, "app.example.test");
       expect(banned.status).toBe("403");
+
+      // Behind the tunnel the client is CF-Connecting-IP: a banned one is refused, another let through.
+      yield* inGuest(
+        guest,
+        `docker exec ${deployed.crowdsec} cscli decisions add --ip 203.0.113.9 --duration 1h --reason test`,
+      );
+      const bannedViaTunnel = yield* Effect.flip(
+        throughConnector(["CF-Connecting-IP: 203.0.113.9"]),
+      );
+      expect(bannedViaTunnel.message).toContain("403");
+      const otherViaTunnel = yield* throughConnector(["CF-Connecting-IP: 203.0.113.10"]);
+      expect(otherViaTunnel).toContain("Host: app.example.test");
 
       yield* stack.destroy();
       const after = yield* leftovers(guest);
