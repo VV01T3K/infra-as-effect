@@ -88,8 +88,14 @@ export default defineConfig({
   },
   overrides: [
     {
+      // Alchemy's packages export `providers()` as a function, which this rule calls needless indirection. tsconfig.json
+      // turns its type-checker suggestion off; lint keeps the rule everywhere else.
+      files: ["src/**/Providers.ts"],
+      rules: { "effecttsgo/lazy-effect": "off" },
+    },
+    {
       // Rule 7, "Data outlives guests": a component's volume declares its backup, or why it needs none.
-      files: ["src/Components/**"],
+      files: ["src/Proxy/**", "src/Git/**", "src/Backups/**"],
       rules: {
         "no-restricted-properties": [
           "error",

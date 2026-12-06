@@ -13,6 +13,24 @@ torus, kestrel, their guests) is reached only in the live phases, which the owne
 local stacks directly: give test containers `dns_search: ["."]` (this computer's search domain is the lab's), and
 point ACME at an address that answers nothing.
 
+## Layout
+
+Alchemy's shape (`vendor/alchemy/website/src/content/docs/project-structure/file-layout.mdx`):
+
+- `src/providers/<Name>/`: reusable providers, shaped like Alchemy's packages: one resource per file, a
+  `Providers.ts` exporting `providers()`, a namespaced `index.ts`, typed errors in `Errors.ts`.
+- `src/<Concern>/`: lab units, grouped by what changes together (`Proxy`, `Git`, `Backups`); `src/Target.ts` and the
+  typed inventory `src/Inventory.ts` beside them.
+- `src/lib/`: support code that is no provider (SSH transport, state store, `Owner`, `Process`).
+- `test/` mirrors `src/`; `test/fixtures/` builds test environments (dev guests, Proxmox VE in QEMU, OpenBao).
+
+## Comments
+
+Comment at Alchemy's level (`vendor/alchemy/packages/docker/src` is the model): a short JSDoc on exported types,
+props and resources where the name doesn't say it all, and a one- or two-line inline comment for a why the code
+can't show. Keep warnings that stop a real mistake, short. A design reason longer than that goes in
+`docs/decisions.md`; history, infra-as-script's story and quirk numbers go in commits and docs.
+
 ## References
 
 - **infra-as-script** (`~/Projects/infra-as-script`, read-only from here): what runs today and why
@@ -47,7 +65,7 @@ before every commit: format, lint, typecheck, tests.
 - `@effect/tsgo` supports only certain oxlint and tsrs versions: upgrade the three together; the patch output
   lists the supported versions.
 - `bun test` runs only `test/` (`bunfig.toml`): `vendor/` holds tests that deploy to real clouds.
-- The check stage (`src/Stages/Check.ts`) needs `/dev/kvm` and Docker. The first run on a computer installs Proxmox
+- The check stage (`test/fixtures/ProxmoxVe.ts`) needs `/dev/kvm` and Docker. The first run on a computer installs Proxmox
   VE into a Docker volume (minutes); later runs resume its snapshot in seconds. A changed `images/check-pve` installs
   again into a new volume; old ones stay until removed (`docker volume ls --filter label=infra-as-effect-check`).
 - Stack tests use `Test.make` from `@alchemy.run/test/Bun`: deploy in `beforeAll`, destroy in `afterAll`

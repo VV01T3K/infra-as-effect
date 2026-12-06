@@ -30,7 +30,7 @@
       {
         "name": "@effect/language-service",
         "namespaceImportPackages": ["effect", "@effect/*"],
-        "diagnosticSeverity": { "unstableApiUsage": "off" }
+        "diagnosticSeverity": { "unstableApiUsage": "off", "lazyEffect": "off" }
       }
     ]
   }

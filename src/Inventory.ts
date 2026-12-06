@@ -1,9 +1,3 @@
-// The typed inventory (docs/plan.md, "What goes away": infra-as-script's `inventory/hosts.yml` and Jinja): what the
-// components need to know about the lab, checked by the compiler. A backend names a host of the inventory, and a
-// route names a backend of it; naming one that doesn't exist is a type error, not a broken file found at deploy.
-//
-// Only what components use so far: the two domains, the hosts' addresses, the backends Traefik routes to, and the
-// routes. `routes` checks their values too: a name or a port can be well typed and still invalid.
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -53,10 +47,7 @@ export interface Inventory<
   readonly routes: { readonly [R in RouteName]: Route<NoInfer<BackendName>> };
 }
 
-/**
- * An inventory made by `make`, so with its names checked: what components take. A class with a private field and a
- * private constructor, so no other value has its type: not a copy made with a spread, nor one made by a subclass.
- */
+/** An inventory made by `make`, so with its names checked. A private constructor and field keep copies out. */
 export class Checked<
   HostName extends string = string,
   BackendName extends string = string,

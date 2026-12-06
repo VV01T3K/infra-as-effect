@@ -6,7 +6,7 @@ import * as Arr from "effect/Array";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as Check from "../src/Stages/Check.ts";
+import * as Check from "../test/fixtures/ProxmoxVe.ts";
 
 const [parallel = 4, rounds = 5] = Arr.map(process.argv.slice(2), Number);
 

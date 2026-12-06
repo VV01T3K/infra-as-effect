@@ -73,15 +73,23 @@ OpenBao role writes keep omitted fields, an empty `allowed_critical_options` all
 
 ## Design
 
-Layers, each using only the one below:
+Layers, each using only the one below, laid out as Alchemy's `project-structure/file-layout` page describes:
 
-1. **Stack** (`stack/alchemy.run.ts`): wires components to machines; the stage picks live or local providers.
-2. **Components** (`src/Components/*`): one per platform service, what each `services/<name>/` is today. A
-   component returns its Docker resources, its Traefik route, its DNS record and its backup job.
-3. **Providers** (`providers/*`): resources, each with a live and a local implementation (`ProviderLayer.dual`).
+1. **Stack** (`alchemy.run.ts`): the composition root; wires lab units to machines, and `alchemy deploy` or
+   `alchemy dev` picks live or local providers. Today a smoke stack: the lab is composed in `test/` until the
+   whole-lab step.
+2. **Lab units** (`src/<Concern>/`): the platform services, grouped by what changes together: `Proxy` (Traefik,
+   CrowdSec, cloudflared, the Cloudflare edge), `Git` (Forgejo, its runners, CI's OpenBao login), `Backups` (restic,
+   Samba, the `Data` declarations). `src/Target.ts` is what they deploy onto; `src/Inventory.ts` the typed inventory.
+3. **Providers** (`src/providers/<Name>/`): one resource per file, a `providers()` function per provider, each
+   resource with a live and a local implementation where the stage needs one (`ProviderLayer.dual`).
 4. **Clients**: `@distilled.cloud/*` (proxmox, unifi, docker, forgejo, technitium, discord, …). OpenBao has none:
    we write one.
 5. **Effect**: layers, schema, config. Secrets come from OpenBao or sops at run time, never stored in state.
+
+Support code that is no provider (the SSH transport, the state store, `Owner`, `Process`) is in `src/lib/`. Test
+environment builders (dev guests, Proxmox VE in QEMU, an OpenBao dev server) are in `test/fixtures/`; tests mirror
+`src/` under `test/`.
 
 Typing turns rules into compile errors: a Traefik route can't name a service that doesn't exist; a component that
 declares a volume must declare its backup (rule 7); DNS records and firewall rules come from the inventory, not
@@ -102,12 +110,12 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
 - Files live in one directory per component on the target (`directory`); a file a container reads at start only is
   in that container's labels by hash, so a change replaces it; a file it watches (Traefik's routes) is written in one
   rename and restarts nothing.
-- Data (rule 7): a component makes a volume or a data directory only through `Data` (`src/Components/Data.ts`), whose
+- Data (rule 7): a component makes a volume or a data directory only through `Data` (`src/Backups/Data.ts`), whose
   `backup` prop is required: `Data.backedUp` (a nightly restic job, with a dump first where the data isn't
   consistent while in use) or `Data.exempt(reason)`. Declaring data without deciding doesn't compile; oxlint forbids
-  `Docker.Volume` elsewhere in `src/Components`. Data is kept when its declaration goes, unless the removal policy says
+  `Docker.Volume` elsewhere in the lab units. Data is kept when its declaration goes, unless the removal policy says
   `destroy`.
-- Backups (`src/Components/Restic.ts`): one restic repository on the storage machine, written over SFTP by an
+- Backups (`src/Backups/Restic.ts`): one restic repository on the storage machine, written over SFTP by an
   account jailed in it that takes only the writers' keys; each writer pins the storage machine's host key. A job is a
   script in `/etc/periodic/daily` that crond runs; retention 7 daily, 4 weekly, 6 monthly; a failure runs the client's
   alert hook (syslog until Discord's). `Restic.snapshots`, `restore` (with `--verify`) and `check` are the restore
@@ -115,10 +123,7 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
 - Settings a stage without a way out needs are props, not forks: ACME against Pebble and pebble-challtestsrv
   (`provider: "challtestsrv"`), CrowdSec `offline` (local API only: its agent installs hub items from the internet at
   every start, so the dev stage doesn't exercise the agent).
-- CrowdSec's bouncer: in stream mode the plugin keeps CrowdSec's health in one flag for the whole Traefik process,
-  so public routes couldn't fail closed while LAN routes fail open. Public routes use its `none` mode (ask at every
-  request, refuse when CrowdSec can't answer), LAN routes its `live` mode (let through when it can't, clean answers
-  cached for `decisionCacheSeconds`, a cache `none` never reads).
+- CrowdSec's bouncer runs in mode `none` on public routes and `live` on LAN routes (docs/decisions.md).
 
 Set by Forgejo and its runners (phase 3):
 
@@ -135,8 +140,8 @@ Set by Forgejo and its runners (phase 3):
 | Proxmox | Lxc, Vm, template download | PVE API (`@distilled.cloud/proxmox`); adopts existing guests, never replaces without a flag | Dev-stage guest containers |
 | Docker | Container, Network, Volume, Image | Each guest's Docker socket, over its SSH connection | Local Docker daemon |
 | Host | File, Package, Service, Command | SSH (below) | SSH to dev guests: one implementation |
-| UniFi | Network (with DHCP), FirewallZone, FirewallPolicy, FixedClient | Router API directly, its certificate pinned (no proxy in the path): Integration API with a key, fixed addresses through the classic API's login. Adopts existing objects by name, MAC or id; a change that needs a new object fails the plan without `allowReplacement` | In-memory fake (`src/UniFi/Fake.ts`), the same rules |
-| Cloudflare | Alchemy's Tunnel, DNS Record, Ruleset, Access Application, Zone (lookup), in the `Edge` component; cloudflared next to Traefik | Cloudflare API with a token (`src/Cloudflare`) | None: tests use a fake of the API (`test/Cloudflare/Fake.ts`) |
+| UniFi | Network (with DHCP), FirewallZone, FirewallPolicy, FixedClient | Router API directly, its certificate pinned (no proxy in the path): Integration API with a key, fixed addresses through the classic API's login. Adopts existing objects by name, MAC or id; a change that needs a new object fails the plan without `allowReplacement` | In-memory fake (`src/providers/UniFi/Fake.ts`), the same rules |
+| Cloudflare | Alchemy's Tunnel, DNS Record, Ruleset, Access Application, Zone (lookup), in the `Edge` component; cloudflared next to Traefik | Cloudflare API with a token (`src/providers/Cloudflare`) | None: tests use a fake of the API (`test/providers/Cloudflare/Fake.ts`) |
 | OpenBao | Mounts, policies, auth roles | OpenBao API | `bao server -dev` container |
 | Forgejo | Users, repos, collaborators, tokens, runner registrations | Forgejo API | Forgejo container |
 
@@ -222,13 +227,13 @@ doctrine", "Typed Error Doctrine", "Provider Modes & Local Providers") and its D
 |---|---|
 | `images/dev-guest/` | Dockerfile of a dev guest: Alpine, OpenRC as PID 1, sshd, dockerd |
 | `images/check-pve/` | Dockerfile running QEMU with KVM, and the unattended Proxmox VE install |
-| `src/Stages/Dev.ts`, `src/Stages/Check.ts` | Bring a stage up and down; tests use them as fixtures |
-| `src/Owner.ts` | Names the process behind each stage container, network and temporary directory; removes a killed run's |
-| `src/Ssh/` | `CertificateAuthority` service and the SSH transport (OpenSSH client) |
-| `src/Proxmox/` | `Lxc` resource; live on `@distilled.cloud/proxmox`, local on a dev guest container |
-| `src/Host/` | `File`, `Package`, `Service`, `Command` resources over the SSH transport |
-| `src/Docker/` | Alchemy's Docker providers over the SSH transport, and `LoadedImage` |
-| `test/<Area>/*.test.ts` | Tests that create real guests and destroy them in `afterAll` |
+| `test/fixtures/DevGuests.ts`, `test/fixtures/ProxmoxVe.ts` | Bring a stage up and down; tests use them as fixtures |
+| `src/lib/Owner.ts` | Names the process behind each stage container, network and temporary directory; removes a killed run's |
+| `src/lib/Ssh/` | `CertificateAuthority` service and the SSH transport (OpenSSH client) |
+| `src/providers/Proxmox/` | `Lxc` (`LxcGuest` and `LxcRestart`); live on `@distilled.cloud/proxmox`, local on a dev guest container |
+| `src/providers/Host/` | `File`, `Package`, `Service`, `Command` resources over the SSH transport |
+| `src/providers/Docker/` | Alchemy's Docker providers over the SSH transport, and `LoadedImage` |
+| `test/<path>/*.test.ts` | Tests, mirroring `src/`, that create real guests and destroy them in `afterAll` |
 
 **Dev guest:** a privileged container on its own Docker network, `dns_search: ["."]`, no published ports. sshd
 accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), presents a host certificate
@@ -242,7 +247,7 @@ DNS, no ACME. The container downloads what the VM needs (the ISO, a pinned Alpin
 
 **Killed runs:** a stage's finalizers remove what it made, but Ctrl-C ends `bun test` without them. Every stage
 container, network and temporary directory names the process that made it, and the next stage to start removes those
-whose process is gone (`src/Owner.ts`).
+whose process is gone (`src/lib/Owner.ts`).
 
 **`CertificateAuthority`:** signs user keys (logins) and host keys. Local implementation: `ssh-keygen` with a CA
 key made per run in a temporary directory. OpenBao implementation (`makeOpenBao`): each signing goes to an SSH
@@ -264,7 +269,7 @@ same connection) under a reference of its own, and removes it with the resource.
 
 ## State
 
-`src/State/`: `State.bucket` is Alchemy's bucket store (`alchemy/State/BucketState`) over an S3-compatible bucket
+`src/lib/State/`: `State.bucket` is Alchemy's bucket store (`alchemy/State/BucketState`) over an S3-compatible bucket
 through `@distilled.cloud/s3`, every secret sealed with Alchemy's passphrase encryption (`ALCHEMY_STATE_PASSPHRASE`).
 The bucket comes from config: `STATE_BUCKET_ENDPOINT`, `STATE_BUCKET_NAME`, `STATE_BUCKET_ACCESS_KEY_ID`,
 `STATE_BUCKET_SECRET_ACCESS_KEY`, `STATE_BUCKET_REGION` (default `auto`), `STATE_BUCKET_PREFIX`. The store never
@@ -281,9 +286,9 @@ migration at a time, with no deploy of the stage running: Alchemy's lease does n
 Rollback reads the bucket, so it is for when R2 still answers but Cloudflare is failing otherwise, or before planned
 work on the bucket. If R2 is down entirely, there is nothing to copy from: deploying with `State.local` then needs a
 copy of the stage taken earlier. Forward makes local state the truth: it overwrites the bucket's copy of the stage
-with it, whatever the bucket holds. `test/State/Bucket.test.ts` runs all of this against RustFS in a container.
+with it, whatever the bucket holds. `test/lib/State/Bucket.test.ts` runs all of this against RustFS in a container.
 
-**Owner checks on R2 (phase 4)**, before the live stage uses it; the fixture `test/State/fixtures/stack.ts` (its
+**Owner checks on R2 (phase 4)**, before the live stage uses it; the fixture `test/lib/State/fixtures/stack.ts` (its
 header says how) deploys a stage of notes with the CLI:
 
 1. Conditional puts: PutObject with `If-None-Match: *` on an existing key answers 412; with `If-Match` at an old
