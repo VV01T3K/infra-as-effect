@@ -15,7 +15,7 @@ OpenBao v2.7.3, Technitium 15.6.2, the CrowdSec Traefik plugin v1.8.2, pve-conta
 5. Forgejo waits for Forgejo (up to 3 min, plus two requests) on every resource call, besides `Forgejo.Instance`, which exists to wait once.
 6. Upstream already does things we hand-roll: `DeployRetry.policy` for Distilled retries (UniFi turns retries off, Forgejo uses the 2-retry default), `Schedule` for Technitium's polling loop, `alchemy drift` for the hand-added WAF rules, and `Tunnel.Configuration` (which has `read`) for tunnel ingress.
 7. Real limits, confirmed in source or by running: tsrs and oxlint under Bun (no `setBlocking`; oxlint's own output is also cut at 64 KiB when piped, unfixed), Docker's SSH helper, no cross-engine image copy in Alchemy, the plugin's process-wide health flag and stream ticker, OpenBao's `/32` and role-write semantics, UniFi's missing fixed-IP call, no health wait in `Docker.Container`, the S4/S13 engine gaps.
-8. The reported Technitium NOTIFY race has no mitigation in the code; it is unverified here, and `admin/cluster/resync` exists to repair it.
+8. The Technitium NOTIFY race: reproduced and explained on 2026-12-06 as a Technitium bug; the cluster test waits it out, the provider can't; see R8.
 9. Nothing to delete outright. Kept as correct use: Proxmox `revert`, `src/Process.ts`, the `LxcRestart` step, the Proxmox local node, the restic and Samba host-side marks, Host.Service on OpenRC (scope, not a workaround).
 10. Structure: `alchemy.run.ts` is a smoke stack, not the composition root; `src/Stages` are test fixtures, not Alchemy stages; providers export `providers` as a value and pass credentials four different ways.
 
@@ -132,12 +132,12 @@ workaround (outside the four requested verdicts, listed so step 2 doesn't re-exa
 - **Works around:** `@distilled.cloud/forgejo` rc.23 sending only `Authorization: token …` (`credentials.ts:4-5`), with an empty token passed to satisfy it.
 - **Drop when:** Distilled takes basic auth, or the deploy logs in with a token (needs a bootstrap token first).
 
-### R8. The Technitium NOTIFY race (M, unverified, not mitigated)
+### R8. The Technitium NOTIFY race (M, REAL-LIMIT since 2026-12-06)
 
-- **Where:** nowhere: `src/Technitium/Cluster.ts` joins a node (`:466-522`) and returns; `Zone` and `Record` write on the primary right after (`src/Technitium/Primary.ts:46-98`).
-- **Works around:** nothing yet. What the code shows: a dependent write can follow a join immediately, because it waits only for the cluster resource. What is unverified: the reported race itself (a node that just joined misses a change made within about 150 ms and stays stale until the zone's 900 s SOA refresh).
-- **Evidence:** no mention of NOTIFY, SOA or resync in src or tests. `@distilled.cloud/technitium` rc.23 `services/admin.ts:1103-1115` (`resyncCluster`) shows only that a resync can be called. The race is from the brief; not reproduced here (the cluster test takes up to 15 min).
-- **Before any change:** reproduce the race. A readiness barrier after the join (the node lists the catalog zone and reports itself connected) needs evidence that it means replication is ready; a `resyncCluster` after the writes repairs stale state after the race, a mitigation. **Drop when:** Technitium queues NOTIFY for a node that is still joining, or the race does not reproduce.
+- **Where:** nowhere in our code. The cluster test's rebuilt-node step (`test/providers/Technitium/Cluster.test.ts`) failed in about half of full `bun run test` runs; it now waits 10 s before replacing the old node.
+- **Cause (verified 2026-12-06, [2026-12-06-technitium-lost-notify.md](2026-12-06-technitium-lost-notify.md)):** Technitium 15.6.2 resends an unanswered NOTIFY with the SOA from when it first sent it, and skips any other NOTIFY of that zone to the same host while one is in flight (`ApexZone.cs:397-414`). A NOTIFY that goes to a node while the node is being replaced at the same address blocks the NOTIFY for later writes; its resend reaches the new node with an old serial, and the node stays stale until the SOA refresh (900 s) with `syncFailed: false`. A write right after a join replicates fine; the audit's first suspect was wrong.
+- **Evidence:** Technitium's logs from two failing test runs, both nodes' serials from two more, and a two-container shell reproduction with no provider involved (in the note).
+- **Handling (owner's choice, 2026-12-06):** the provider can't see or cancel a NOTIFY in flight. The cluster test waits 10 s before it replaces the old node; after a real replacement or restart, check the node's zone serials against the primary's or resync its zones once. **Drop the wait when:** the note's reproduction script converges on a pinned Technitium in a run whose log shows the triggering interleaving.
 
 ### R9. Docker `LoadedImage` instead of Alchemy's image resources (M)
 

@@ -267,6 +267,8 @@ test.provider(
       yield* answers(returned, "www.app.test.invalid", ["192.0.2.11"]);
 
       // Rebuilt from nothing, it joins as a secondary with no other step.
+      // Technitium loses later NOTIFYs to a node replaced while one is in flight: docs/research/2026-12-06-technitium-lost-notify.md
+      yield* Effect.sleep("10 seconds");
       yield* nodes.remove(returned);
       const rebuilt = yield* nodes.start("ns1");
       yield* hasRoles([rebuilt], ["none"]);
