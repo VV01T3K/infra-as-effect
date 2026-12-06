@@ -54,8 +54,8 @@ export interface EdgeProps {
   readonly origin: string;
   readonly records?: ReadonlyArray<EdgeRecord>;
   /**
-   * The zone's custom WAF rules, all of them: a rule not listed here is removed when the rules next change, while a
-   * rule added by hand plans nothing until then. Copy the zone's rules here first.
+   * The zone's custom WAF rules, all of them: a deploy that changes them, or `alchemy drift --repair`, removes any rule
+   * not listed. Copy the zone's rules here first.
    */
   readonly firewall?: ReadonlyArray<FirewallRule>;
   readonly access?: ReadonlyArray<AccessRule>;
@@ -84,18 +84,16 @@ export const originProblem = (origin: string) =>
     ? undefined
     : `origin "${origin}" is neither an IPv4 address nor a DNS name ending in a dot`;
 
-/** The tunnel's ingress rules: each public route to the origin over HTTPS with its own name, then 404. */
+/** The tunnel's ingress rules: each public route to the origin over HTTPS with its own name. */
 const ingress = (
   routes: ReadonlyArray<Inventory.ResolvedRoute>,
   origin: string,
-): Array<Tunnel.Tunnel.IngressRule> => [
-  ...Arr.map(routes, (route) => ({
+): Array<Tunnel.IngressRule> =>
+  Arr.map(routes, (route) => ({
     hostname: route.hostName,
     service: `https://${origin}`,
     originRequest: { originServerName: route.hostName, httpHostHeader: route.hostName },
-  })),
-  { service: "http_status:404" },
-];
+  }));
 
 /** Where a proxied CNAME sends a name to the tunnel. */
 const tunnelTarget = (tunnelId: string) => `${tunnelId}.cfargotunnel.com`;
@@ -104,6 +102,9 @@ const tunnelTarget = (tunnelId: string) => `${tunnelId}.cfargotunnel.com`;
  * The lab's edge at Cloudflare: the tunnel with an ingress rule and a proxied CNAME per public route (anything else
  * gets 404), `records`, the WAF rules and Access. Each route is dialled over HTTPS with its own name as the TLS server
  * name. Fails with `InvalidEdge`, declaring nothing, when the origin or an Access rule can't work.
+ *
+ * A WAF rule or a tunnel route changed in the dashboard doesn't show in a plan: `alchemy drift` shows it, and
+ * `alchemy drift --repair` puts back what was deployed.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
 export const Edge = (id: string, props: EdgeProps) =>
@@ -127,7 +128,12 @@ export const Edge = (id: string, props: EdgeProps) =>
       const tunnel = yield* Tunnel.Tunnel("tunnel", {
         name: props.tunnel,
         configSrc: "cloudflare",
+      });
+      // The records point at the tunnel only once its ingress is in place.
+      const configuration = yield* Tunnel.Configuration("ingress", {
+        tunnelId: tunnel.tunnelId,
         ingress: ingress(routes, props.origin),
+        catchAllService: "http_status:404",
       });
 
       for (const route of routes) {
@@ -135,7 +141,7 @@ export const Edge = (id: string, props: EdgeProps) =>
           zoneId: zone.zoneId,
           name: route.hostName,
           type: "CNAME",
-          content: Output.map(tunnel.tunnelId, tunnelTarget),
+          content: Output.map(configuration.tunnelId, tunnelTarget),
           proxied: true,
         });
       }

@@ -36,14 +36,16 @@ const api = Layer.unwrap(
 );
 
 /**
- * Alchemy's tunnel, DNS record, ruleset, Access application and zone providers on `CloudflareConnection`, without
- * the rest of its Cloudflare package (some 300 providers, Docker, ACME and a login store).
+ * Alchemy's tunnel, tunnel configuration, DNS record, ruleset, Access application and zone providers on
+ * `CloudflareConnection`, without the rest of its Cloudflare package (some 300 providers, Docker, ACME and a login
+ * store).
  */
 export const providers = () =>
   Layer.effect(
     Providers,
     Provider.collection([
       Tunnel.Tunnel,
+      Tunnel.Configuration,
       Dns.Record,
       Ruleset.Ruleset,
       Access.Application,
@@ -53,6 +55,7 @@ export const providers = () =>
     Layer.provide(
       Layer.mergeAll(
         Tunnel.TunnelProvider(),
+        Tunnel.ConfigurationProvider(),
         Dns.RecordProvider(),
         Ruleset.RulesetProvider(),
         Access.ApplicationProvider(),

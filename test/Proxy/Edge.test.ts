@@ -3,13 +3,17 @@
 // Cloudflare.
 import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
+import * as Drift from "alchemy/Drift";
 import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Inventory from "../../src/Inventory.ts";
@@ -83,6 +87,26 @@ const actions = (plan: Plan.Plan) =>
 const recordsNamed = (fake: Fake.FakeCloudflare, name: string) =>
   Arr.filter([...fake.records.values()], (record) => record["name"] === name);
 
+/** What `alchemy drift` found in the scratch stack, or with `repair` what `--repair` did, by logical id. */
+const drift = (stack: Test.ScratchStack, repair = false) =>
+  (repair ? Drift.repair(stack) : Drift.detect(stack)).pipe(
+    Effect.map((result) =>
+      Record.fromEntries(
+        Arr.map(Record.values(result.resources), (row) => [row.logicalId, row.action] as const),
+      ),
+    ),
+    // oxlint-disable-next-line effecttsgo/strict-effect-provide -- drift reads the scratch's state, which the test body isn't given.
+    Effect.provide(stack.state),
+  );
+
+/** A change in the dashboard: a PUT to the API that goes past Alchemy. */
+const byHand = (fake: Fake.FakeCloudflare, path: string, body: unknown) =>
+  HttpClientRequest.put(`${fake.apiBaseUrl}${path}`).pipe(
+    HttpClientRequest.bodyJson(body),
+    Effect.flatMap(HttpClient.execute),
+    Effect.map((response) => expect(response.status).toBe(200)),
+  );
+
 test.provider(
   "routes the public routes through the tunnel, plans nothing the second time, adds a route in place, and removes it all",
   (stack) =>
@@ -143,11 +167,13 @@ test.provider(
       const again = yield* stack.plan(edge(routes));
       expect(Arr.dedupe(Record.values(actions(again)))).toEqual(["noop"]);
 
-      // A new public route: the tunnel changes in place (same id, same token) and gets a record.
+      // A new public route: the tunnel's ingress changes in place, the tunnel stays (same id, same token), and the
+      // route gets a record.
       const more: Routes = { ...routes, docs: { backend: "web", exposure: "public" } };
       const planned = yield* stack.plan(edge(more));
       expect(actions(planned)).toMatchObject({
-        tunnel: "update",
+        tunnel: "noop",
+        ingress: "update",
         "route-docs": "create",
         "route-blog": "noop",
       });
@@ -202,6 +228,79 @@ test.provider(
         (row) => row.logicalId === "tunnel",
       ).pipe(Option.isSome);
       expect(tunnelPlanned).toBe(true);
+    }),
+  { timeout: 60_000 },
+);
+
+test.provider(
+  "a WAF rule and a tunnel route added in the dashboard: the plan sees neither, drift shows both, and repair removes them",
+  (stack) =>
+    Effect.gen(function* () {
+      const fake = yield* fixture;
+      yield* stack.destroy();
+      const { tunnel } = yield* stack.deploy(edge(routes));
+      const zoneId = fake.zones.get("example.test")?.id;
+      const deployedRules = fake.rulesets.get(`${zoneId}/http_request_firewall_custom`)?.["rules"];
+      const deployedIngress = fake.configurations.get(tunnel.tunnelId)?.["config"];
+      expect(deployedRules).toMatchObject([
+        { description: "block the admin paths", action: "block" },
+      ]);
+      const inSync = {
+        tunnel: "unchanged",
+        ingress: "unchanged",
+        "route-blog": "unchanged",
+        "route-cruise": "unchanged",
+        "record-TXT-lab.example.test": "unchanged",
+        firewall: "unchanged",
+        "access-blog": "unchanged",
+      } as const;
+      const before = yield* drift(stack);
+      expect(before).toEqual(inSync);
+
+      yield* byHand(
+        fake,
+        `/zones/${zoneId}/rulesets/phases/http_request_firewall_custom/entrypoint`,
+        {
+          name: "infra-as-effect custom rules",
+          rules: [
+            ...Arr.filter(Arr.isArray(deployedRules) ? deployedRules : [], Predicate.isObject),
+            { description: "added by hand", expression: "true", action: "log", enabled: true },
+          ],
+        },
+      );
+      yield* byHand(
+        fake,
+        `/accounts/${fake.accountId}/cfd_tunnel/${tunnel.tunnelId}/configurations`,
+        {
+          config: {
+            ingress: [
+              { hostname: "extra.example.test", service: "http://10.99.0.9" },
+              { service: "http_status:404" },
+            ],
+          },
+        },
+      );
+
+      const plan = yield* stack.plan(edge(routes));
+      expect(Arr.dedupe(Record.values(actions(plan)))).toEqual(["noop"]);
+      const found = yield* drift(stack);
+      expect(found).toEqual({ ...inSync, ingress: "drifted", firewall: "drifted" });
+
+      const repaired = yield* drift(stack, true);
+      expect(repaired).toEqual({
+        ...inSync,
+        ingress: "repaired",
+        firewall: "repaired",
+      });
+      expect(fake.rulesets.get(`${zoneId}/http_request_firewall_custom`)?.["rules"]).toMatchObject([
+        { description: "block the admin paths", action: "block" },
+      ]);
+      expect(fake.configurations.get(tunnel.tunnelId)?.["config"]).toEqual(deployedIngress);
+      const after = yield* drift(stack);
+      expect(after).toEqual(inSync);
+
+      yield* stack.destroy();
+      expect(fake.unhandled).toEqual([]);
     }),
   { timeout: 60_000 },
 );
