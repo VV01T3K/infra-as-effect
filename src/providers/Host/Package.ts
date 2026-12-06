@@ -23,7 +23,7 @@ export interface PackageAttributes {
 }
 
 /**
- * A package installed on a host on its own, through its package manager (apk on Alpine). Removing the resource
+ * A package installed on a host on its own, through its package manager (apk on Alpine, apt on Debian). Removing the resource
  * uninstalls it unless another package depends on it. The host updates its packages itself; this only says which
  * are installed.
  *
@@ -75,7 +75,7 @@ export const PackageProvider = Provider.effect(
 
     return Package.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["host", "name"],
+      stables: ["name"],
 
       read: Effect.fn(function* ({ olds, output, previous }) {
         const identity = output ?? olds;
@@ -98,7 +98,7 @@ export const PackageProvider = Provider.effect(
         }
         const { attributes } = yield* observe(news.host, news.name);
         if (attributes === undefined || havePropsChanged(olds, news)) {
-          return { action: "update", stables: ["host", "name"] } as const;
+          return { action: "update", stables: ["name"] } as const;
         }
         return { action: "noop" } as const;
       }),

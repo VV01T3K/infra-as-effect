@@ -252,7 +252,7 @@ export const FileProvider = Provider.effect(
 
     return File.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["host", "path"],
+      stables: ["path"],
 
       read: Effect.fn(function* ({ olds, output, previous }) {
         const identity = output ?? olds;
@@ -277,7 +277,7 @@ export const FileProvider = Provider.effect(
         }
         const live = yield* observe(want.host, want.path);
         if (live === undefined || !sameFile(live, want) || havePropsChanged(olds, news)) {
-          return { action: "update", stables: ["host", "path"] } as const;
+          return { action: "update", stables: ["path"] } as const;
         }
         return { action: "noop" } as const;
       }),

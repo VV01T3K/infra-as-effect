@@ -1,6 +1,10 @@
+export * from "./Acl.ts";
+export * from "./ApiToken.ts";
 export * from "./Errors.ts";
 export { LocalNodeOptions } from "./Local.ts";
 export * from "./Lxc.ts";
 export * from "./LxcGuest.ts";
 export * from "./LxcRestart.ts";
 export * from "./Providers.ts";
+export * from "./Role.ts";
+export * from "./User.ts";

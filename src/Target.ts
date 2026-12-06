@@ -48,7 +48,7 @@ export const pinnedImage = (id: string, image: PinnedImage, target: Target) =>
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
 export const directory = (
   id: string,
-  target: Target,
+  target: Pick<Target, "host">,
   path: string,
   subdirectories: ReadonlyArray<string> = [],
 ) => {

@@ -137,9 +137,11 @@ Set by Forgejo and its runners (phase 3):
 
 | Provider | Resources | Live | Local (dev stage) |
 |---|---|---|---|
-| Proxmox | Lxc, Vm, template download | PVE API (`@distilled.cloud/proxmox`); adopts existing guests, never replaces without a flag | Dev-stage guest containers |
+| Proxmox | Lxc, Vm, template download; Role, User, Acl, ApiToken | PVE API (`@distilled.cloud/proxmox`); adopts existing guests, never replaces without a flag | Dev-stage guest containers |
 | Docker | Container, Network, Volume, Image | Each guest's Docker socket, over its SSH connection | Local Docker daemon |
-| Host | File, Package, Service, Command | SSH (below) | SSH to dev guests: one implementation |
+| Host | File, Package, Service, Command (apk and OpenRC, apt and systemd) | SSH (below) | SSH to dev guests (Alpine, Debian): one implementation |
+| Pdm | Remote | `proxmox-datacenter-manager-admin` over SSH | Debian dev guest |
+| Tailscale | Node | `tailscale` over SSH | Debian dev guest, logged in to a Headscale container |
 | UniFi | Network (with DHCP), FirewallZone, FirewallPolicy, FixedClient | Router API directly, its certificate pinned (no proxy in the path): Integration API with a key, fixed addresses through the classic API's login. Adopts existing objects by name, MAC or id; a change that needs a new object fails the plan without `allowReplacement` | In-memory fake (`src/providers/UniFi/Fake.ts`), the same rules |
 | Cloudflare | Alchemy's Tunnel, Tunnel Configuration, DNS Record, Ruleset, Access Application, Zone (lookup), in the `Edge` component; cloudflared next to Traefik | Cloudflare API with a token (`src/providers/Cloudflare`). WAF rules and tunnel routes changed in the dashboard show in `alchemy drift`, not in a plan; `alchemy drift --repair` puts them back | None: tests use a fake of the API (`test/providers/Cloudflare/Fake.ts`) |
 | OpenBao | Mounts, policies, auth roles | OpenBao API | `bao server -dev` container |

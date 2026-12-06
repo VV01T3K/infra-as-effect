@@ -5,20 +5,18 @@ import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Str from "effect/String";
-import { quote, SshClient } from "../../lib/Ssh/SshClient.ts";
-import {
-  InvalidHostProps,
-  ServiceNotFound,
-  ServiceStartFailed,
-  UnexpectedOutput,
-  UnsupportedHost,
-} from "./Errors.ts";
+import { SshClient } from "../../lib/Ssh/SshClient.ts";
+import { InvalidHostProps, ServiceNotFound, ServiceStartFailed } from "./Errors.ts";
+import * as InitSystem from "./InitSystem.ts";
 import type { Providers } from "./Providers.ts";
 
 export interface ServiceProps {
   /** SSH destination: the host's name or address, as its `@cert-authority` line names it. */
   host: string;
-  /** The service's name, as its init script is named. Changing it, or `host`, replaces the resource. */
+  /**
+   * The service's name: its OpenRC init script, or its systemd unit without `.service`. Changing it, or `host`,
+   * replaces the resource.
+   */
   name: string;
   /**
    * Whether it starts at boot.
@@ -45,8 +43,8 @@ export interface ServiceAttributes {
 }
 
 /**
- * A service on a host's init system (OpenRC on Alpine), enabled in the default runlevel and running unless
- * `enabled` and `running` say otherwise. Removing the resource stops and disables it; the init script stays.
+ * A service on a host's init system (OpenRC on Alpine, systemd on Debian), started at boot and running unless
+ * `enabled` and `running` say otherwise. Removing the resource stops and disables it; the init script or unit stays.
  *
  * A service enabled or running before its first deploy is taken over only when adopted.
  *
@@ -73,9 +71,6 @@ export const Service = Resource<Service>("Host.Service");
 
 /** Init script names: nothing a shell or a path would read. */
 const validName = /^[A-Za-z0-9][A-Za-z0-9._@+-]*$/;
-
-/** Exit code of the observe script on a host without OpenRC. */
-const noOpenRc = 101;
 
 const validate = (props: ServiceProps) =>
   validName.test(props.name)
@@ -109,61 +104,40 @@ export const ServiceProvider = Provider.effect(
   Effect.gen(function* () {
     const ssh = yield* SshClient;
 
-    /** The service as it is on the host; `exists` is false if it has no init script. */
+    /** The service as it is on the host; `exists` is false if it has no init script or unit. */
     const observe = Effect.fnUntraced(function* (host: string, name: string) {
-      const script = Arr.join(
-        [
-          `n=${quote(name)}`,
-          `command -v rc-service >/dev/null || exit ${noOpenRc}`,
-          `rc-service --exists "$n" || { echo missing; exit 0; }`,
-          `e=no; [ -e "/etc/runlevels/default/$n" ] && e=yes`,
-          `r=no; rc-service --quiet "$n" status && r=yes`,
-          `echo "$e $r"`,
-        ],
-        "\n",
-      );
-      const output = yield* ssh.exec(host, script);
-      if (output.exitCode === noOpenRc) {
-        return yield* UnsupportedHost.make({
-          host,
-          message: `${host} has no init system this provider drives (OpenRC)`,
-        });
-      }
-      const state = Str.trim(output.stdout);
-      if (output.exitCode !== 0) {
-        return yield* UnexpectedOutput.make({ host, command: script, output: output.stderr });
-      }
-      if (state === "missing") return { exists: false as const };
-      const match = /^(yes|no) (yes|no)$/.exec(state);
-      if (match === null) {
-        return yield* UnexpectedOutput.make({ host, command: script, output: output.stdout });
-      }
+      const init = yield* InitSystem.detect(ssh, host);
+      const live = yield* init.observe(name);
+      if (!live.exists) return { init, exists: false as const };
       const attributes: ServiceAttributes = {
         host,
         name,
-        enabled: match[1] === "yes",
-        running: match[2] === "yes",
+        enabled: live.enabled,
+        running: live.running,
       };
-      return { exists: true as const, attributes };
+      return { init, exists: true as const, attributes };
     });
 
     /** Starts the service, or restarts it if it runs; fails if the restart fails or it does not run afterwards. */
-    const restart = Effect.fnUntraced(function* (host: string, name: string) {
-      const output = yield* ssh.exec(host, `rc-service ${quote(name)} restart`);
-      const after = yield* observe(host, name);
+    const restart = Effect.fnUntraced(function* (
+      init: InitSystem.InitSystem,
+      host: string,
+      name: string,
+    ) {
+      const result = yield* init.restart(name);
+      const after = yield* init.observe(name);
       // A failed restart can leave the old process running, with the old configuration.
-      if (output.exitCode === 0 && after.exists && after.attributes.running)
-        return after.attributes;
+      if (result.exitCode === 0 && after.exists && after.running) return after;
       return yield* ServiceStartFailed.make({
         host,
         serviceName: name,
-        output: Str.trim(`${output.stdout}${output.stderr}`),
+        output: Str.trim(result.output),
       });
     });
 
     return Service.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["host", "name"],
+      stables: ["name"],
 
       read: Effect.fn(function* ({ olds, output, previous }) {
         const identity = output ?? olds;
@@ -196,7 +170,7 @@ export const ServiceProvider = Provider.effect(
           live.attributes.running !== want.running ||
           havePropsChanged(olds, news)
         ) {
-          return { action: "update", stables: ["host", "name"] } as const;
+          return { action: "update", stables: ["name"] } as const;
         }
         return { action: "noop" } as const;
       }),
@@ -206,18 +180,15 @@ export const ServiceProvider = Provider.effect(
         const { host, name } = news;
         const live = yield* observe(host, name);
         if (!live.exists) return yield* ServiceNotFound.make({ host, serviceName: name });
+        const { init } = live;
         const was = live.attributes;
         const want = desiredState(news);
 
-        if (want.enabled && !was.enabled)
-          yield* ssh.run(host, `rc-update add ${quote(name)} default`);
-        if (!want.enabled && was.enabled)
-          yield* ssh.run(host, `rc-update del ${quote(name)} default`);
-
+        if (want.enabled !== was.enabled) yield* init.enable(name, want.enabled);
         if (want.running && (!was.running || restartOnChanged(olds, news))) {
-          yield* restart(host, name);
+          yield* restart(init, host, name);
         }
-        if (!want.running && was.running) yield* ssh.run(host, `rc-service ${quote(name)} stop`);
+        if (!want.running && was.running) yield* init.stop(name);
 
         const attributes: ServiceAttributes = { host, name, ...want };
         return attributes;
@@ -227,8 +198,8 @@ export const ServiceProvider = Provider.effect(
         const { host, name } = output;
         const live = yield* observe(host, name);
         if (!live.exists) return;
-        if (live.attributes.running) yield* ssh.run(host, `rc-service ${quote(name)} stop`);
-        if (live.attributes.enabled) yield* ssh.run(host, `rc-update del ${quote(name)} default`);
+        if (live.attributes.running) yield* live.init.stop(name);
+        if (live.attributes.enabled) yield* live.init.enable(name, false);
       }),
     });
   }),

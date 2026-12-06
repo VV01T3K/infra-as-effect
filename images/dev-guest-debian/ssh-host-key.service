@@ -1,0 +1,12 @@
+# Makes the guest's own ed25519 host key at first boot (images/dev-guest-debian).
+[Unit]
+Description=SSH host key of this guest
+Before=ssh.service
+ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key
+
+[Install]
+WantedBy=multi-user.target

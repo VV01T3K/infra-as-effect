@@ -13,6 +13,16 @@ record the new reason here.
   `refs/heads/main` from the deploy runner's address, so a job on another branch is refused (400) and one on the
   check runner too (403).
 
+## Providers
+
+- **An attribute dependents wait on is not stable** (2026-12-06). Components order their steps through attributes:
+  a file names the package's `host`, so it is written after it; an ACL names its user's `userid`. Alchemy hands an
+  attribute a resource marks stable to its dependents as a plain value, with no edge to wait on: when a package and
+  the service after it both had to be put back in one deploy, the service started before the package was installed.
+  So `host` stays out of the Host, Pdm and Tailscale resources' `stables`, and `roleid` and `userid` out of
+  Proxmox's Role and User; a dependent of a resource that updates plans an update too, which changes nothing when
+  nothing differs.
+
 ## Proxy
 
 - **CrowdSec's bouncer runs in two modes** (phase 3). Public routes fail closed and LAN routes fail open, so an

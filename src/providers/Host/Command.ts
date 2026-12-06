@@ -72,7 +72,6 @@ export const CommandProvider = Provider.effect(
 
     return Command.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["host"],
 
       read: Effect.fn(function* ({ olds, output, previous }) {
         const host = output?.host ?? olds.host;
@@ -88,7 +87,7 @@ export const CommandProvider = Provider.effect(
         // Another check is other state: undo the old before bringing about the new, which may overlap it.
         if (olds.check !== news.check) return { action: "replace", deleteFirst: true } as const;
         if (!(yield* holds(news.host, news.check)) || havePropsChanged(olds, news)) {
-          return { action: "update", stables: ["host"] } as const;
+          return { action: "update", stables: [] } as const;
         }
         return { action: "noop" } as const;
       }),

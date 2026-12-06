@@ -1,10 +1,14 @@
 import * as ProviderLayer from "alchemy/Local/ProviderLayer";
 import * as Provider from "alchemy/Provider";
 import * as Layer from "effect/Layer";
+import { Acl, AclProvider } from "./Acl.ts";
+import { ApiToken, ApiTokenProvider } from "./ApiToken.ts";
 import { LiveNode } from "./Live.ts";
 import { LocalNode } from "./Local.ts";
 import { LxcGuest, LxcGuestProvider } from "./LxcGuest.ts";
 import { LxcRestart, LxcRestartProvider } from "./LxcRestart.ts";
+import { Role, RoleProvider } from "./Role.ts";
+import { User, UserProvider } from "./User.ts";
 
 export class Providers extends Provider.ProviderCollection<Providers>()("Proxmox") {}
 
@@ -16,14 +20,22 @@ const localRestart = LxcRestartProvider.pipe(Layer.provide(LocalNode));
 
 /**
  * Registers the Proxmox providers: `alchemy deploy` calls the Proxmox VE API with the stack's `Credentials`;
- * `alchemy dev` runs guests as dev-guest containers (`LocalNodeOptions`).
+ * `alchemy dev` runs guests as dev-guest containers (`LocalNodeOptions`). Role, User, Acl and ApiToken always call
+ * the API.
  */
 export const providers = () =>
-  Layer.effect(Providers, Provider.collection([LxcGuest, LxcRestart])).pipe(
+  Layer.effect(
+    Providers,
+    Provider.collection([LxcGuest, LxcRestart, Role, User, Acl, ApiToken]),
+  ).pipe(
     Layer.provide(
       Layer.mergeAll(
         ProviderLayer.dual(LxcGuest, { live: () => liveGuest, local: () => localGuest }),
         ProviderLayer.dual(LxcRestart, { live: () => liveRestart, local: () => localRestart }),
+        RoleProvider,
+        UserProvider,
+        AclProvider,
+        ApiTokenProvider,
       ),
     ),
   );
