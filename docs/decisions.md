@@ -21,3 +21,23 @@ record the new reason here.
   request, refuse when CrowdSec can't answer); LAN routes use `live` (let through when it can't, clean answers cached
   for `decisionCacheSeconds`). Only `none` never reads that shared cache, so a client let in on a LAN route is never
   let in on a public one from it. Drop when the plugin keeps stream state per middleware.
+
+## Forgejo
+
+- **Only `Forgejo.Instance` waits for Forgejo** (2026-12-06, owner; audit F2). Its `reconcile` polls the health
+  check, and again for each new container (`revision`). The other resources take a connection that depends on it and
+  fail at once when Forgejo doesn't answer, so a Forgejo that went down mid-deploy fails the deploy instead of holding
+  every resource for minutes. Plans and deletes don't wait either.
+
+## Tests
+
+- **Fixtures' containers and networks are owned by Alchemy state** (2026-12-06, owner; audit F4). Each fixture is a
+  named stack in the worktree's `.alchemy` (`test/fixtures/Stack.ts`); the next run of the same name destroys what a
+  killed run left, as Alchemy's own durable scratch stacks do. No label sweep and no lock: fixtures that may run at
+  once take names of their own. Docker names carry an id drawn once per checkout, so checkouts at one path that share
+  a Docker engine (CI jobs) differ. Only temporary directories still name their process (`src/lib/Owner.ts`).
+  Provider tests keep `test.provider`'s in-memory state: what they make is the subject, not a fixture. The local
+  Proxmox suite empties its own node, which no other run uses, before and after it runs.
+- **Tests inject faults from test code** (2026-12-06, owner; audit F1): a refusing wrapper around the local Proxmox
+  node (`Lxc.dev.test.ts`) and around the in-memory UniFi router (`test/providers/UniFi/Refusing.ts`), never a knob in
+  `src`.

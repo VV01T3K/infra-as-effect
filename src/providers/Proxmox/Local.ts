@@ -19,25 +19,20 @@ import * as Str from "effect/String";
 import * as Owner from "../../lib/Owner.ts";
 import * as Process from "../../lib/Process.ts";
 import { onlyBackupDiffers } from "./Config.ts";
-import { ProxmoxForbidden, ProxmoxRequestFailed } from "./Errors.ts";
+import { ProxmoxRequestFailed } from "./Errors.ts";
 import { type Guest, type GuestStatus, type Pending, ProxmoxNode } from "./Node.ts";
 
 export interface LocalNodeOptions {
   /** The Docker network guests join. `none` gives them no network. */
   readonly network: string;
-  /**
-   * Paths the emulated token has no privileges on (`/vms/200`), as a deeper Proxmox VE permission that replaces the
-   * inherited one. Read on every call.
-   */
-  readonly denied: Effect.Effect<ReadonlyArray<string>>;
 }
 
 export const LocalNodeOptions = Context.Reference<LocalNodeOptions>(
   "infra-as-effect/Proxmox/Local/LocalNodeOptions",
-  { defaultValue: () => ({ network: "none", denied: Effect.succeed([]) }) },
+  { defaultValue: () => ({ network: "none" }) },
 );
 
-/** Every privilege the emulated token has on a path it is not denied. */
+/** Every privilege the emulated token has. */
 export const allPrivileges: ReadonlySet<string> = new Set([
   "Datastore.Allocate",
   "Datastore.AllocateSpace",
@@ -197,9 +192,6 @@ export const LocalNode: Layer.Layer<
     const path = yield* Path.Path;
     const options = yield* LocalNodeOptions;
     const context = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
-    // What killed runs left: their finalizers never ran.
-    yield* Owner.sweep.pipe(Effect.orDie);
-    const owner = yield* Owner.labelValue.pipe(Effect.orDie);
     const directory = yield* fs
       .makeTempDirectoryScoped({ prefix: yield* Owner.prefix("iae-pve-local").pipe(Effect.orDie) })
       .pipe(Effect.orDie);
@@ -209,23 +201,6 @@ export const LocalNode: Layer.Layer<
 
     // Built once per provider, by ID: a concurrent build of another image changes nothing here.
     const image = yield* Effect.cached(docker(["build", "--quiet", imageDirectory]));
-
-    /** Fails as Proxmox VE does when the token is denied the guest's path. */
-    const checkAccess = (guest: Guest, operation: string) =>
-      options.denied.pipe(
-        Effect.flatMap((denied) => {
-          const guestPath = `/vms/${guest.vmid}`;
-          return denied.includes(guestPath) || denied.includes("/vms")
-            ? Effect.fail(
-                ProxmoxForbidden.make({
-                  node: guest.node,
-                  operation: `${operation} of guest ${guest.vmid}`,
-                  reason: `Permission check failed (${guestPath}, VM.Audit)`,
-                }),
-              )
-            : Effect.void;
-        }),
-      );
 
     /** The container's state, or `undefined` when there is no container for the guest. */
     const inspect = (guest: Guest) =>
@@ -317,16 +292,10 @@ export const LocalNode: Layer.Layer<
       });
 
     return ProxmoxNode.of({
-      privileges: (_node, privilegePath) =>
-        options.denied.pipe(
-          Effect.map((denied) =>
-            denied.includes(privilegePath) ? new Set<string>() : allPrivileges,
-          ),
-        ),
+      privileges: () => Effect.succeed(allPrivileges),
 
       config: (guest, { current }) =>
         Effect.gen(function* () {
-          yield* checkAccess(guest, "reading the configuration");
           if ((yield* inspect(guest)) === undefined) return undefined;
           const content = yield* readFile(guest);
           return current ? content.config : withPending(content);
@@ -334,7 +303,6 @@ export const LocalNode: Layer.Layer<
 
       pending: (guest) =>
         Effect.gen(function* () {
-          yield* checkAccess(guest, "reading the pending changes");
           const content = yield* readFile(guest);
           return Arr.map(Record.toEntries(content.pending), ([key, value]): Pending => ({
             key,
@@ -343,8 +311,7 @@ export const LocalNode: Layer.Layer<
           }));
         }),
 
-      status: (guest) =>
-        checkAccess(guest, "reading the status").pipe(Effect.andThen(status(guest))),
+      status,
 
       address: (guest) =>
         docker([
@@ -365,7 +332,6 @@ export const LocalNode: Layer.Layer<
 
       create: (guest, _template, config) =>
         Effect.gen(function* () {
-          yield* checkAccess(guest, "creating");
           const before = yield* inspect(guest);
           yield* before === undefined
             ? Effect.void
@@ -407,8 +373,6 @@ export const LocalNode: Layer.Layer<
             `${nodeLabel}=${guest.node}`,
             "--label",
             `${vmidLabel}=${guest.vmid}`,
-            "--label",
-            `${Owner.label}=${owner}`,
             "--network",
             options.network,
             "--dns-search",
@@ -416,6 +380,9 @@ export const LocalNode: Layer.Layer<
             // Docker's data inside the guest: overlayfs cannot hold it.
             "--mount",
             "type=volume,destination=/var/lib/docker",
+            // Stands in for the NAS pool (`tank`): a filesystem ID-mapped bind mounts work on.
+            "--mount",
+            "type=volume,destination=/tank",
             imageId,
           ]).pipe(Effect.mapError(failed(guest, `creating guest ${guest.vmid}`)));
           yield* writeFile(guest, { config: stored, pending: {} });
@@ -424,7 +391,6 @@ export const LocalNode: Layer.Layer<
 
       update: (guest, set, remove, revert) =>
         Effect.gen(function* () {
-          yield* checkAccess(guest, "changing the configuration");
           const state = yield* existing(guest);
           const content = yield* readFile(guest);
           let config: Record<string, string> = { ...content.config };
@@ -457,7 +423,6 @@ export const LocalNode: Layer.Layer<
 
       resize: (guest, disk, size) =>
         Effect.gen(function* () {
-          yield* checkAccess(guest, `resizing ${disk}`);
           const content = yield* readFile(guest);
           const value = content.config[disk];
           if (value === undefined) {
@@ -480,7 +445,6 @@ export const LocalNode: Layer.Layer<
 
       start: (guest) =>
         Effect.gen(function* () {
-          yield* checkAccess(guest, "starting");
           yield* docker(["start", containerName(guest)]).pipe(
             Effect.mapError(failed(guest, `starting guest ${guest.vmid}`)),
           );
@@ -490,7 +454,6 @@ export const LocalNode: Layer.Layer<
 
       reboot: (guest) =>
         Effect.gen(function* () {
-          yield* checkAccess(guest, "restarting");
           const content = yield* readFile(guest);
           const applied = applyPending(content);
           yield* writeFile(guest, { config: applied, pending: {} });
@@ -502,7 +465,6 @@ export const LocalNode: Layer.Layer<
 
       stop: (guest) =>
         Effect.gen(function* () {
-          yield* checkAccess(guest, "shutting down");
           const content = yield* readFile(guest);
           yield* docker(["stop", "--time", "30", containerName(guest)]).pipe(
             Effect.mapError(failed(guest, `shutting down guest ${guest.vmid}`)),
@@ -512,13 +474,11 @@ export const LocalNode: Layer.Layer<
         }),
 
       destroy: (guest) =>
-        checkAccess(guest, "deleting").pipe(
-          Effect.andThen(
-            docker(["rm", "--force", "--volumes", containerName(guest)]).pipe(
-              Effect.mapError(failed(guest, `deleting guest ${guest.vmid}`)),
-            ),
-          ),
-          Effect.asVoid,
+        docker(["rm", "--force", "--volumes", containerName(guest)]).pipe(
+          Effect.mapBoth({
+            onSuccess: () => undefined,
+            onFailure: failed(guest, `deleting guest ${guest.vmid}`),
+          }),
         ),
     });
   }),

@@ -3,12 +3,14 @@ import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
-import { type Connection, type Session, session } from "./Client.ts";
+import { type Connection, type Session, session, waitUntilReady } from "./Client.ts";
 import type { Providers } from "./Providers.ts";
 
 export interface InstanceProps {
   /** The Forgejo, and the administrator the deploy logs in as. */
   forgejo: Connection;
+  /** Changes when Forgejo is replaced, e.g. its container's id: the next deploy waits for the new one. */
+  revision?: string;
 }
 
 export interface InstanceAttributes {
@@ -24,7 +26,9 @@ export interface InstanceAttributes {
 
 /**
  * Forgejo, up: ready once it answers its health check and the administrator logs in. It makes and removes nothing.
- * What depends on Forgejo without this provider (OpenBao fetching its job-token keys) waits on it.
+ * The only wait for Forgejo: the other Forgejo resources fail at once when it doesn't answer, so give them a
+ * connection that depends on this resource. What depends on Forgejo without this provider (OpenBao fetching its
+ * job-token keys) waits on it too.
  *
  * @example
  * ```typescript
@@ -67,9 +71,11 @@ export const InstanceProvider = Provider.effect(
         return yield* session(olds.forgejo).pipe(Effect.flatMap(observe));
       }),
 
-      diff: Effect.fn(function* ({ news, output }) {
+      diff: Effect.fn(function* ({ news, olds, output }) {
         if (!isResolved(news)) return undefined;
-        if (output === undefined) return { action: "update" } as const;
+        if (output === undefined || news.revision !== olds.revision) {
+          return { action: "update" } as const;
+        }
         const now = yield* session(news.forgejo).pipe(Effect.flatMap(observe));
         return now.url === output.url && now.version === output.version
           ? ({ action: "noop" } as const)
@@ -77,6 +83,7 @@ export const InstanceProvider = Provider.effect(
       }),
 
       reconcile: Effect.fn(function* ({ news }) {
+        yield* waitUntilReady(news.forgejo);
         return yield* session(news.forgejo).pipe(Effect.flatMap(observe));
       }),
 

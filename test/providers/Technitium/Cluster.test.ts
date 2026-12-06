@@ -13,9 +13,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Technitium from "../../../src/providers/Technitium/index.ts";
+import { eventually } from "../../fixtures/Docker.ts";
 import * as Nodes from "./nodes.ts";
 
 const password = `test-${SecureRandom.uuidV4Unsafe()}`;
@@ -113,12 +113,6 @@ const actions = (plan: Plan.Plan) =>
     Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
   );
 
-/** Retries `effect` until it succeeds, for up to `seconds`. */
-const eventually = <A, E, R>(effect: Effect.Effect<A, E, R>, seconds = 60) =>
-  Effect.retry(effect, {
-    schedule: Schedule.spaced("1 second").pipe(Schedule.upTo({ duration: `${seconds} seconds` })),
-  });
-
 class Mismatch extends Schema.TaggedError<Mismatch, { readonly brand: unique symbol }>()(
   "Mismatch",
   {
@@ -215,7 +209,7 @@ test.provider(
               }),
           ),
         ),
-        180,
+        { within: "180 seconds" },
       );
 
       // Nothing changed: nothing to do.

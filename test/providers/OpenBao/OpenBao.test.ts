@@ -112,7 +112,7 @@ const makeIssuer = Effect.gen(function* () {
 
 const fixture = beforeAll(
   Effect.gen(function* () {
-    const stage = yield* OpenBaoStage.make();
+    const stage = yield* OpenBaoStage.make({ name: "openbao" });
     const current = yield* Ref.make(stage.deployToken);
     yield* Deferred.succeed(ready, { stage, current });
     const http = yield* HttpClient.HttpClient;
@@ -548,7 +548,7 @@ test.provider(
         user: { mount: `${p}-ssh-user`, role: "owner" },
         host: { mount: `${p}-ssh-host`, role: "hosts" },
       }).pipe(Effect.provideService(OpenBao.OpenBaoClient, bao));
-      const devStage = yield* Dev.make({ guests: 1 }).pipe(
+      const devStage = yield* Dev.make({ name: "openbao", guests: 1 }).pipe(
         Effect.provideService(CertificateAuthority, openBao),
       );
       const guest = yield* Effect.fromOption(Arr.get(devStage.guests, 0));

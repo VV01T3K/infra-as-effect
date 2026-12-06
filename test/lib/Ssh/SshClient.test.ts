@@ -20,7 +20,7 @@ const { test, beforeAll } = Test.make({ providers: Layer.empty });
 const fixture = beforeAll(
   Effect.gen(function* () {
     const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ guests: 1 }).pipe(
+    const stage = yield* Dev.make({ name: "ssh-client", guests: 1 }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
     const identity = yield* makeIdentity({ principals: ["root"], validity: "10 minutes" }).pipe(

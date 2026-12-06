@@ -19,7 +19,7 @@ import {
   ForgejoUnreachable,
 } from "./Errors.ts";
 
-/** How the resources reach Forgejo and log in: a prop of every resource, so each waits for the Forgejo it names. */
+/** How the resources reach Forgejo and log in: a prop of every resource, so each follows the Forgejo it names. */
 export interface Connection {
   /** Forgejo's address, its `ROOT_URL`: `https://<host>[:<port>]/`. */
   readonly url: string;
@@ -58,7 +58,7 @@ export interface Session {
   ) => Effect.Effect<A | undefined, ForgejoError>;
 }
 
-/** How long a new session waits for Forgejo to answer: a container just started migrates its database first. */
+/** How long `waitUntilReady` waits: a container just started migrates its database first. */
 const readyWithin = "3 minutes";
 
 const reasonOf = (error: Tagged) => {
@@ -68,9 +68,44 @@ const reasonOf = (error: Tagged) => {
 
 const origin = (url: string) => Str.replace(/\/+$/, "")(url);
 
+const init = (ca: string): BunFetchRequestInit => ({ tls: { ca } });
+
+/** Bun's fetch takes the CA to trust per request. */
+const trusting =
+  (connection: Connection) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    connection.ca === undefined
+      ? effect
+      : Effect.provideService(effect, FetchHttpClient.RequestInit, init(connection.ca));
+
+/** Waits until Forgejo at `connection.url` answers its health check with 200, up to `readyWithin`. */
+export const waitUntilReady = Effect.fnUntraced(function* (connection: Connection) {
+  const base = yield* HttpClient.HttpClient;
+  const url = origin(connection.url);
+  const waiting = (reason: string) =>
+    ForgejoUnreachable.make({ url, operation: "waiting for Forgejo", reason });
+  yield* base.get(`${url}/api/healthz`).pipe(
+    trusting(connection),
+    Effect.timeout("10 seconds"),
+    Effect.flatMap((response) =>
+      response.status === 200
+        ? Effect.void
+        : Effect.fail(waiting(`its health check answered HTTP ${response.status}`)),
+    ),
+    Effect.catchTags({
+      HttpClientError: (error) => Effect.fail(error.pipe(reasonOf, waiting)),
+      TimeoutError: () => Effect.fail(waiting("no answer in time")),
+    }),
+    Effect.retry({
+      schedule: Schedule.spaced("1 second").pipe(Schedule.upTo({ duration: readyWithin })),
+    }),
+  );
+});
+
 /**
- * Opens a session with Forgejo at `connection.url`: waits until it answers its health check, then checks that the
- * login is a site administrator (`ForgejoNotAdmin` otherwise; a wrong password is `ForgejoForbidden`).
+ * Opens a session with Forgejo at `connection.url` and checks that the login is a site administrator
+ * (`ForgejoNotAdmin` otherwise; a wrong password is `ForgejoForbidden`). It does not wait for Forgejo: a Forgejo that
+ * doesn't answer fails the call (`ForgejoUnreachable`). Waiting is `Instance`'s job.
  */
 export const session = Effect.fnUntraced(function* (connection: Connection) {
   const base = yield* HttpClient.HttpClient;
@@ -81,11 +116,7 @@ export const session = Effect.fnUntraced(function* (connection: Connection) {
     base,
     HttpClientRequest.setHeader("authorization", authorization),
   );
-  // Bun's fetch takes the CA to trust per request.
-  const init: BunFetchRequestInit | undefined =
-    connection.ca === undefined ? undefined : { tls: { ca: connection.ca } };
-  const tls = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    init === undefined ? effect : Effect.provideService(effect, FetchHttpClient.RequestInit, init);
+  const tls = trusting(connection);
   const credentials = Effect.succeed({
     token: Redacted.make(""),
     apiBaseUrl: Forgejo.normalizeBaseUrl(url),
@@ -121,44 +152,6 @@ export const session = Effect.fnUntraced(function* (connection: Connection) {
 
   const find = <A, E extends Tagged>(operation: string, effect: Call<A, E>) =>
     call(operation, effect).pipe(Effect.catchTag("ForgejoNotFound", () => Effect.undefined));
-
-  // Up: the health check answers 200. Only waiting for it to start; once it answers, every failure is the caller's.
-  yield* base.get(`${url}/api/healthz`).pipe(
-    tls,
-    Effect.timeout("10 seconds"),
-    Effect.flatMap((response) =>
-      response.status === 200
-        ? Effect.void
-        : Effect.fail(
-            ForgejoUnreachable.make({
-              url,
-              operation: "waiting for Forgejo",
-              reason: `its health check answered HTTP ${response.status}`,
-            }),
-          ),
-    ),
-    Effect.catchTags({
-      HttpClientError: (error) =>
-        Effect.fail(
-          ForgejoUnreachable.make({
-            url,
-            operation: "waiting for Forgejo",
-            reason: reasonOf(error),
-          }),
-        ),
-      TimeoutError: () =>
-        Effect.fail(
-          ForgejoUnreachable.make({
-            url,
-            operation: "waiting for Forgejo",
-            reason: "no answer in time",
-          }),
-        ),
-    }),
-    Effect.retry({
-      schedule: Schedule.spaced("1 second").pipe(Schedule.upTo({ duration: readyWithin })),
-    }),
-  );
 
   const me = yield* call("reading the login", User.userGetCurrent({}));
   if (me.is_admin !== true) {

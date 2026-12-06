@@ -17,7 +17,6 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Inventory from "../../src/Inventory.ts";
@@ -29,6 +28,7 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
 import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
+import { eventually } from "../fixtures/Docker.ts";
 
 /** How long LAN routes trust a clean answer from CrowdSec in this test. */
 const lanCacheSeconds = 10;
@@ -45,7 +45,35 @@ const whoami: PinnedImage = {
   name: "docker.io/traefik/whoami",
   tag: "v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44",
 };
+const coredns: PinnedImage = {
+  name: "docker.io/coredns/coredns",
+  tag: "1.12.1@sha256:e8c262566636e6bc340ece6473b0eed193cad045384401529721ddbe6463d31c",
+};
 const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;
+
+/**
+ * Cloudflare's edge as the guest's resolver answers it: two regions (cloudflared wants at least two) at an address
+ * with no route. cloudflared keeps retrying them, as when Cloudflare can't be reached; a lookup that fails instead
+ * makes it give up and exit. Every other name goes to the guest's own resolver.
+ */
+const edgeZone = Arr.join(
+  [
+    "argotunnel.com {",
+    "  template IN SRV {",
+    '    answer "{{ .Name }} 60 IN SRV 1 1 7844 region1.v2.argotunnel.com."',
+    '    answer "{{ .Name }} 60 IN SRV 1 1 7844 region2.v2.argotunnel.com."',
+    "  }",
+    "  template IN A {",
+    '    answer "{{ .Name }} 60 IN A 192.0.2.1"',
+    "  }",
+    "}",
+    ". {",
+    "  forward . 127.0.0.11",
+    "}",
+    "",
+  ],
+  "\n",
+);
 
 const login = Deferred.makeUnsafe<Options>();
 // The Docker contexts go to a config of the run's own, not this computer's ~/.docker.
@@ -73,10 +101,11 @@ const fixture = beforeAll(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ guests: 1 }).pipe(
+    const stage = yield* Dev.make({ name: "proxy", guests: 1 }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
+    yield* resolveEdge(guest);
     const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
@@ -101,6 +130,39 @@ const fixture = beforeAll(
   }),
   { timeout: 300_000 },
 );
+
+/** Makes `edgeZone` the guest's resolver: CoreDNS on the guest's own network, before anything the lab starts. */
+const resolveEdge = Effect.fnUntraced(function* (guest: Dev.Guest) {
+  yield* Process.run("docker", ["pull", "--quiet", ref(coredns)]);
+  const image = yield* Process.run("docker", [
+    "image",
+    "inspect",
+    "--format",
+    "{{.Id}}",
+    ref(coredns),
+  ]).pipe(Effect.map(Str.trim));
+  yield* Process.run("sh", [
+    "-c",
+    `docker save ${ref(coredns)} | docker exec --interactive ${guest.name} docker load --quiet`,
+  ]);
+  yield* Process.run(
+    "docker",
+    [
+      "exec",
+      "--interactive",
+      guest.name,
+      "sh",
+      "-c",
+      "mkdir -p /etc/edge-dns && cat > /etc/edge-dns/Corefile",
+    ],
+    { stdin: edgeZone },
+  );
+  yield* inGuest(
+    guest,
+    `docker run --detach --name edge-dns --network host --restart unless-stopped --volume /etc/edge-dns:/etc/coredns:ro ${image} -conf /etc/coredns/Corefile`,
+  );
+  yield* inGuest(guest, "printf 'nameserver 127.0.0.1\\n' > /etc/resolv.conf");
+});
 
 const bouncerKey = Redacted.make(`test-${SecureRandom.uuidV4Unsafe()}`);
 
@@ -230,12 +292,6 @@ class Unexpected extends Schema.TaggedError<Unexpected, { readonly brand: unique
   },
 ) {}
 
-/** Retries `effect` every half second for up to `seconds`. */
-const eventually = <A, E, R>(effect: Effect.Effect<A, E, R>, seconds = 60) =>
-  Effect.retry(effect, {
-    schedule: Schedule.spaced("500 millis").pipe(Schedule.upTo({ duration: `${seconds} seconds` })),
-  });
-
 interface Answer {
   readonly status: string;
   readonly body: string;
@@ -326,22 +382,22 @@ test.provider(
       const again = yield* stack.plan(lab(guest, pebbleCa, routes));
       expect(changes(again)).toEqual({});
 
-      // cloudflared runs, tries to reach Cloudflare and can't (the guest has no way out), and reaches its origin:
-      // Traefik at its fixed address, the route's name as the TLS server name, as the tunnel's routes dial it.
+      // cloudflared runs, tries to reach Cloudflare's edge and can't (the guest has no way out), and reaches its
+      // origin: Traefik at its fixed address, the route's name as the TLS server name, as the tunnel's routes dial it.
       const state = yield* inGuest(
         guest,
         `docker inspect --format '{{.State.Running}} {{.RestartCount}}' ${deployed.cloudflared}`,
       );
       expect(state).toBe("true 0");
-      const tried = yield* eventually(
+      // A failed dial of the edge address `edgeZone` gives: one line names both.
+      yield* eventually(
         inGuest(guest, `docker logs ${deployed.cloudflared} 2>&1`).pipe(
           Effect.filterOrFail(
-            (logs) => Str.includes("argotunnel.com")(logs),
-            () => Unexpected.make({ message: "cloudflared has not tried to reach Cloudflare yet" }),
+            (logs) => /ERR .*192\.0\.2\.1/.test(logs),
+            () => Unexpected.make({ message: "cloudflared has not failed to reach the edge yet" }),
           ),
         ),
       );
-      expect(tried).toMatch(/ERR|error/);
       /** Asks a public route from inside cloudflared's network, the name pointed at Traefik's address. */
       const throughConnector = (headers: ReadonlyArray<string>) =>
         inGuest(

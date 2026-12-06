@@ -101,7 +101,7 @@ const fixture = beforeAll(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ guests: 1 }).pipe(
+    const stage = yield* Dev.make({ name: "docker", guests: 1 }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));

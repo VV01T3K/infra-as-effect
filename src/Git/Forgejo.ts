@@ -294,17 +294,23 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
         start: true,
       });
 
-      // After the container: the resources' sessions wait until Forgejo answers.
-      const connection = Output.all(container.name, value("adminPassword")).pipe(
-        Output.map(([, password]): Connection => ({
-          url,
-          username: admin.username,
-          password,
-          ca: tls.ca,
-        })),
+      const login = (password: Redacted.Redacted): Connection => ({
+        url,
+        username: admin.username,
+        password,
+        ca: tls.ca,
+      });
+      // Waits for each new container until Forgejo answers.
+      const up = yield* Instance("up", {
+        forgejo: Output.all(container.name, value("adminPassword")).pipe(
+          Output.map(([, password]) => login(password)),
+        ),
+        revision: container.id,
+      });
+      // After `up`: the Forgejo resources fail at once when Forgejo doesn't answer, so they wait for it here.
+      const connection = Output.all(up.url, value("adminPassword")).pipe(
+        Output.map(([, password]) => login(password)),
       );
-      // Forgejo answering: what OpenBao's login for CI waits for before it fetches Forgejo's keys.
-      const up = yield* Instance("up", { forgejo: connection });
       return {
         container,
         data,

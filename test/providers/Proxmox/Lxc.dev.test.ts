@@ -1,11 +1,10 @@
 // Proxmox.Lxc local, in the dev stage: `alchemy dev` runs the same resources on dev-guest containers on this
 // computer's Docker. The guests have no network (`none`), search no domain and publish no ports.
 import * as Test from "@alchemy.run/test/Bun";
-import * as Proxmox from "@distilled.cloud/proxmox";
+import * as Provider from "alchemy/Provider";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Ref from "effect/Ref";
@@ -13,34 +12,85 @@ import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
 import { tags } from "../../../src/providers/Proxmox/Config.ts";
+import { ProxmoxForbidden } from "../../../src/providers/Proxmox/Errors.ts";
 import * as ProxmoxLxc from "../../../src/providers/Proxmox/index.ts";
-import {
-  containerName,
-  LocalNode,
-  LocalNodeOptions,
-} from "../../../src/providers/Proxmox/Local.ts";
-import { ProxmoxNode } from "../../../src/providers/Proxmox/Node.ts";
+import { containerName, LocalNode } from "../../../src/providers/Proxmox/Local.ts";
+import { LxcGuest, LxcGuestProvider } from "../../../src/providers/Proxmox/LxcGuest.ts";
+import { LxcRestart, LxcRestartProvider } from "../../../src/providers/Proxmox/LxcRestart.ts";
+import { type Guest, ProxmoxNode } from "../../../src/providers/Proxmox/Node.ts";
+import * as FixtureStack from "../../fixtures/Stack.ts";
 import { type Environment, scenarios } from "./scenarios.ts";
 
-// Container names carry the node: one per worktree and test process, so parallel runs never share a guest.
-const node = `dev${(Hash.string(import.meta.dirname) >>> 0).toString(16)}${process.pid.toString(16)}`;
+// Container names carry the node: one per checkout, so checkouts never share a guest.
+const nodeName = Effect.map(FixtureStack.worktree, (worktree) => `dev${worktree}`);
 
-/** Paths the local token is denied; the tests change it. */
+/** Paths the local token is denied, as a deeper Proxmox VE permission that replaces the inherited one. */
 const denied = Ref.makeUnsafe<ReadonlyArray<string>>([]);
 
-const { test, beforeAll, afterAll } = Test.make({
-  providers: ProxmoxLxc.providers().pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.succeed(LocalNodeOptions, { network: "none", denied: Ref.get(denied) }),
-        // The local providers never call Proxmox VE.
-        Layer.succeed(Proxmox.Credentials, Effect.die("the dev stage has no Proxmox VE")),
-      ),
-    ),
-  ),
-  dev: true,
-  sidecar: false,
-});
+/** Fails as Proxmox VE does when the token is denied the guest's path. */
+const check = (guest: Guest, operation: string) =>
+  Ref.get(denied).pipe(
+    Effect.flatMap((paths) => {
+      const guestPath = `/vms/${guest.vmid}`;
+      return paths.includes(guestPath) || paths.includes("/vms")
+        ? Effect.fail(
+            ProxmoxForbidden.make({
+              node: guest.node,
+              operation: `${operation} of guest ${guest.vmid}`,
+              reason: `Permission check failed (${guestPath}, VM.Audit)`,
+            }),
+          )
+        : Effect.void;
+    }),
+  );
+
+/** The local node, refusing calls on the guests of denied paths as Proxmox VE does. */
+const refusingNode = Layer.effect(
+  ProxmoxNode,
+  Effect.gen(function* () {
+    const local = yield* ProxmoxNode;
+    return ProxmoxNode.of({
+      privileges: (name, path) =>
+        Ref.get(denied).pipe(
+          Effect.flatMap((paths) =>
+            paths.includes(path) ? Effect.succeed(new Set<string>()) : local.privileges(name, path),
+          ),
+        ),
+      config: (guest, options) =>
+        check(guest, "reading the configuration").pipe(
+          Effect.andThen(local.config(guest, options)),
+        ),
+      pending: (guest) =>
+        check(guest, "reading the pending changes").pipe(Effect.andThen(local.pending(guest))),
+      status: (guest) =>
+        check(guest, "reading the status").pipe(Effect.andThen(local.status(guest))),
+      address: local.address,
+      create: (guest, template, config) =>
+        check(guest, "creating").pipe(Effect.andThen(local.create(guest, template, config))),
+      update: (guest, set, remove, revert) =>
+        check(guest, "changing the configuration").pipe(
+          Effect.andThen(local.update(guest, set, remove, revert)),
+        ),
+      resize: (guest, disk, size) =>
+        check(guest, `resizing ${disk}`).pipe(Effect.andThen(local.resize(guest, disk, size))),
+      start: (guest) => check(guest, "starting").pipe(Effect.andThen(local.start(guest))),
+      reboot: (guest) => check(guest, "restarting").pipe(Effect.andThen(local.reboot(guest))),
+      stop: (guest) => check(guest, "shutting down").pipe(Effect.andThen(local.stop(guest))),
+      destroy: (guest) => check(guest, "deleting").pipe(Effect.andThen(local.destroy(guest))),
+    });
+  }),
+).pipe(Layer.provide(LocalNode));
+
+// The local providers of `ProxmoxLxc.providers()`, on the refusing node.
+const providers = Layer.effect(
+  ProxmoxLxc.Providers,
+  Provider.collection([LxcGuest, LxcRestart]),
+).pipe(
+  Layer.provide(Layer.mergeAll(LxcGuestProvider, LxcRestartProvider)),
+  Layer.provide(refusingNode),
+);
+
+const { test, beforeAll, afterAll } = Test.make({ providers, sidecar: false });
 
 const Inspected = Schema.Struct({
   State: Schema.Struct({ Running: Schema.Boolean, Pid: Schema.Int }),
@@ -51,8 +101,24 @@ const ConfigFile = Schema.Struct({ config: Schema.Record(Schema.String, Schema.S
 
 const docker = (args: ReadonlyArray<string>) => Process.exec("docker", args);
 
+/** Every guest container of this worktree's node: what a failed or killed run left behind. */
+const removeGuests = Effect.gen(function* () {
+  const node = yield* nodeName;
+  const left = yield* docker([
+    "ps",
+    "--all",
+    "--quiet",
+    "--filter",
+    `label=infra-as-effect.proxmox.node=${node}`,
+  ]);
+  const ids = Arr.filter(Str.split(Str.trim(left.stdout), /\s+/), Str.isNonEmpty);
+  if (ids.length > 0) yield* docker(["rm", "--force", "--volumes", ...ids]);
+});
+
 const environment = beforeAll(
   Effect.gen(function* () {
+    yield* removeGuests;
+    const node = yield* nodeName;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const outside = yield* Layer.build(LocalNode).pipe(
       Effect.map((context) => Context.get(context, ProxmoxNode)),
@@ -98,20 +164,7 @@ const environment = beforeAll(
   { timeout: 300_000 },
 );
 
-// Whatever a failed test left behind: every guest container of this run's node.
-afterAll(
-  Effect.gen(function* () {
-    const left = yield* docker([
-      "ps",
-      "--all",
-      "--quiet",
-      "--filter",
-      `label=infra-as-effect.proxmox.node=${node}`,
-    ]);
-    const ids = Arr.filter(Str.split(Str.trim(left.stdout), /\s+/), Str.isNonEmpty);
-    if (ids.length > 0) yield* docker(["rm", "--force", "--volumes", ...ids]);
-  }),
-);
+afterAll(removeGuests);
 
 scenarios({
   test,

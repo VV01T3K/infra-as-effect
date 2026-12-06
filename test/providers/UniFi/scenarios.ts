@@ -14,6 +14,7 @@ import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as UniFi from "../../../src/providers/UniFi/index.ts";
 import type { ClientSpec, NetworkSpec } from "../../../src/providers/UniFi/Router.ts";
+import type { RefusingRouter } from "./Refusing.ts";
 
 type Harness = ReturnType<typeof Test.make>;
 
@@ -140,7 +141,7 @@ export const scenarios = ({
   timeout,
 }: {
   readonly test: Harness["test"];
-  readonly fake: Effect.Effect<UniFi.Fake.FakeRouter, unknown>;
+  readonly fake: Effect.Effect<RefusingRouter, unknown>;
   readonly timeout: number;
 }) => {
   test.provider(

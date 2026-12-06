@@ -1,24 +1,21 @@
 // Technitium servers on an internal network with no way out, searching no domain, serving HTTPS with a certificate
 // from a CA made for the run.
 import { Resolver } from "node:dns/promises";
+import * as Docker from "@alchemy.run/docker";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Function from "effect/Function";
-import * as Hash from "effect/Hash";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Path from "effect/Path";
-import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as Scope from "effect/Scope";
-import * as Str from "effect/String";
-import * as Owner from "../../../src/lib/Owner.ts";
 import * as Process from "../../../src/lib/Process.ts";
+import { addressOn, docker, eventually } from "../../fixtures/Docker.ts";
+import * as FixtureStack from "../../fixtures/Stack.ts";
 
 /** The version the lab runs (infra-as-script's `services/technitium/versions.yml`). */
 export const image = "docker.io/technitium/dns-server:15.6.2";
@@ -39,12 +36,7 @@ export class NodeFixtureError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("NodeFixtureError", { message: Schema.String }) {}
 
-const docker = (args: ReadonlyArray<string>) =>
-  Process.run("docker", args).pipe(Effect.map(Str.trim));
-
 const openssl = (args: ReadonlyArray<string>) => Process.run("openssl", args).pipe(Effect.asVoid);
-
-const hex = (n: number) => Str.padStart((n >>> 0).toString(16), 8, "0");
 
 /** Bun's fetch options that trust the run's CA, for any of its certificates (they name the nodes, not addresses). */
 export const requestInit = (ca: string): BunFetchRequestInit => ({
@@ -89,21 +81,28 @@ const post = (
     Effect.provideService(HttpClient.HttpClient, client),
   );
 
+/** Stops the server; its data stays. */
+const stop = (node: Node) => docker(["stop", "--time", "1", node.container]).pipe(Effect.asVoid);
+
+/** A server as the fixture stack declares it. */
+interface Server {
+  readonly name: string;
+  readonly container: string;
+  readonly certificate: string;
+}
+
 /**
  * Starts the network and the CA for the enclosing scope; `start` adds a server. Closing the scope removes every
- * server and the network; a killed run's are removed by the next run (`Owner.sweep`).
+ * server and the network; a killed run's are removed by the next run (the fixture stack, test/fixtures/Stack.ts).
  */
 export const make = Effect.fn("TechnitiumNodes.make")(function* (password: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const client = yield* HttpClient.HttpClient;
-  yield* Owner.sweep;
-  const run = yield* Random.nextIntBetween(0, 0xffffffff);
-  const prefix = `iae-tn-${hex(Hash.string(import.meta.dirname))}-${hex(run)}`;
-  const labels = ["--label", `${Owner.label}=${yield* Owner.labelValue}`];
-  const directory = yield* fs.makeTempDirectoryScoped({
-    prefix: yield* Owner.prefix("iae-technitium"),
-  });
+  const prefix = `iae-tn-${yield* FixtureStack.worktree}`;
+  const stack = yield* FixtureStack.make("technitium-nodes", Docker.providers());
+  // The stack's own: the servers mount their certificates from it.
+  const { directory } = stack;
   const file = (name: string) => path.join(directory, name);
   yield* openssl([
     "req",
@@ -124,28 +123,51 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
   ]);
   const ca = yield* fs.readFileString(file("ca.pem"));
 
-  const outer = yield* Scope.Scope;
-  const scope = yield* Scope.fork(outer, "sequential");
-  const network = yield* Effect.acquireRelease(
-    docker(["network", "create", "--internal", ...labels, prefix]).pipe(Effect.as(prefix)),
-    (name) => docker(["network", "rm", name]).pipe(Effect.orDie),
-  ).pipe(Scope.provide(scope));
-  const containers = yield* Ref.make<ReadonlyArray<string>>([]);
-  yield* Effect.acquireRelease(Effect.void, () =>
-    Effect.gen(function* () {
-      const all = yield* Ref.get(containers);
-      if (all.length > 0) yield* docker(["rm", "--force", "--volumes", ...all]);
-    }).pipe(Effect.orDie),
-  ).pipe(Scope.provide(scope));
+  const network = prefix;
+  const servers = yield* Ref.make<ReadonlyArray<Server>>([]);
+  /** Declares the network and every server in `servers`. */
+  const declare = Ref.get(servers).pipe(
+    Effect.flatMap((all) =>
+      stack.deploy(
+        Effect.gen(function* () {
+          const bridge = yield* Docker.Network("network", { name: network, internal: true });
+          yield* Effect.forEach(
+            all,
+            (server) =>
+              Docker.Container(server.container, {
+                name: server.container,
+                image,
+                hostname: server.name,
+                networks: [{ name: bridge.name }],
+                dnsSearch: ["."],
+                volumes: [
+                  {
+                    hostPath: server.certificate,
+                    containerPath: "/etc/dns-tls/node.pfx",
+                    readOnly: true,
+                  },
+                ],
+                environment: {
+                  DNS_SERVER_DOMAIN: server.name,
+                  DNS_SERVER_ADMIN_PASSWORD: password,
+                  DNS_SERVER_WEB_SERVICE_ENABLE_HTTPS: "true",
+                  DNS_SERVER_WEB_SERVICE_TLS_CERTIFICATE_PATH: "/etc/dns-tls/node.pfx",
+                  DNS_SERVER_WEB_SERVICE_TLS_CERTIFICATE_PASSWORD: "test",
+                },
+                stopTimeout: 0,
+                start: true,
+              }),
+            { concurrency: "unbounded" },
+          );
+        }),
+      ),
+    ),
+    Effect.asVoid,
+  );
+  yield* declare;
   const generation = yield* Ref.make(0);
 
-  const addressOf = (container: string) =>
-    docker([
-      "inspect",
-      "--format",
-      `{{(index .NetworkSettings.Networks "${network}").IPAddress}}`,
-      container,
-    ]);
+  const addressOf = (container: string) => addressOn(container, network);
 
   /** Logs in to the web service at `url`; the session token. */
   const login = (url: string) =>
@@ -159,12 +181,7 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
 
   /** Waits until the web service takes a login. */
   const answering = (url: string) =>
-    login(url).pipe(
-      Effect.retry({
-        schedule: Schedule.spaced("500 millis").pipe(Schedule.upTo({ duration: "90 seconds" })),
-      }),
-      Effect.asVoid,
-    );
+    login(url).pipe(eventually({ within: "90 seconds" }), Effect.asVoid);
 
   /** Starts server `name` on an empty volume: a new node, or one rebuilt. */
   const start = Effect.fnUntraced(function* (name: string) {
@@ -215,33 +232,11 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
       "pass:test",
     ]);
     yield* fs.chmod(file(`${container}.pfx`), 0o644);
-    yield* Ref.update(containers, Arr.append(container));
-    yield* docker([
-      "run",
-      "--detach",
-      ...labels,
-      "--name",
-      container,
-      "--hostname",
-      name,
-      "--network",
-      network,
-      "--dns-search",
-      ".",
-      "--volume",
-      `${file(`${container}.pfx`)}:/etc/dns-tls/node.pfx:ro`,
-      "--env",
-      `DNS_SERVER_DOMAIN=${name}`,
-      "--env",
-      `DNS_SERVER_ADMIN_PASSWORD=${password}`,
-      "--env",
-      "DNS_SERVER_WEB_SERVICE_ENABLE_HTTPS=true",
-      "--env",
-      "DNS_SERVER_WEB_SERVICE_TLS_CERTIFICATE_PATH=/etc/dns-tls/node.pfx",
-      "--env",
-      "DNS_SERVER_WEB_SERVICE_TLS_CERTIFICATE_PASSWORD=test",
-      image,
-    ]);
+    yield* Ref.update(
+      servers,
+      Arr.append({ name, container, certificate: file(`${container}.pfx`) }),
+    );
+    yield* declare;
     return yield* ready(name, container);
   });
 
@@ -252,21 +247,15 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
     return node;
   });
 
-  /** Stops the server; its volume stays. */
-  const stop = (node: Node) => docker(["stop", "--time", "1", node.container]).pipe(Effect.asVoid);
   /** Starts a stopped server again, with the configuration it had. Its address may change. */
   const restart = (node: Node) =>
     docker(["start", node.container]).pipe(Effect.andThen(ready(node.name, node.container)));
-  /** Removes the server and its volume, for good. */
+  /** Removes the server and its data, for good. */
   const remove = (node: Node) =>
-    docker(["rm", "--force", "--volumes", node.container]).pipe(
-      Effect.andThen(
-        Ref.update(
-          containers,
-          Arr.filter((name) => name !== node.container),
-        ),
-      ),
-    );
+    Ref.update(
+      servers,
+      Arr.filter((server) => server.container !== node.container),
+    ).pipe(Effect.andThen(declare), Effect.asVoid);
 
   /** Calls the web service of `node` directly, past the provider; the answer's `response`. */
   const api = (node: Node, endpoint: string, params: { readonly [key: string]: string } = {}) =>

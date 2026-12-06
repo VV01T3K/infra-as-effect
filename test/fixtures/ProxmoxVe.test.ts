@@ -18,7 +18,7 @@ const { test, beforeAll } = Test.make({ providers: Layer.empty });
 
 // The first run on a computer installs Proxmox VE into the shared cache, which takes minutes; later runs resume it
 // in seconds. The stage is removed when the file's scope closes, after its tests.
-const stage = beforeAll(Check.stage(), { timeout: 60 * 60_000 });
+const stage = beforeAll(Check.stage("check-stage-test"), { timeout: 60 * 60_000 });
 
 test(
   "the stage's token lists its node and finds the Alpine template in local storage",

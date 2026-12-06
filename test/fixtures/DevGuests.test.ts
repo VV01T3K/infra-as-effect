@@ -23,7 +23,7 @@ const fixture = beforeAll(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ guests: 2 }).pipe(
+    const stage = yield* Dev.make({ name: "dev-guests-test", guests: 2 }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
 
@@ -197,8 +197,12 @@ test(
       Stream.filter((line) => Str.startsWith("READY ")(line)),
       Stream.runHead,
     );
-    const network = Option.getOrElse(Option.map(ready, Str.slice(6)), () => "");
+    const [network = "", guest = ""] = Option.getOrElse(
+      Option.map(ready, (line) => Str.split(Str.slice(6)(line), " ")),
+      () => [],
+    );
     expect(network).toStartWith("iae-dev-");
+    expect(guest).toStartWith("iae-pve-");
     // The killed run's own: their names carry its pid (`Owner.prefix`). Other test files make theirs meanwhile.
     const own = `-p${child.pid}s`;
     const after = yield* temporaryDirectories;
@@ -207,16 +211,19 @@ test(
     // No finalizer runs.
     yield* child.kill({ killSignal: "SIGKILL" });
 
-    // The next stage starts and is torn down: what the killed run made is gone.
+    // The next stage of the same name starts, which takes the same names, and is torn down: what the killed run
+    // made is gone.
     yield* Effect.scoped(
-      Dev.make({ guests: 1 }).pipe(Effect.provideService(CertificateAuthority, ca)),
+      Dev.make({ name: "hold-dev-guests", guests: 1 }).pipe(
+        Effect.provideService(CertificateAuthority, ca),
+      ),
     );
     const containers = yield* Process.run("docker", [
       "ps",
       "--all",
       "--quiet",
       "--filter",
-      `name=^${network}-`,
+      `name=^${guest}$`,
     ]);
     const networks = yield* Process.run("docker", [
       "network",
@@ -234,40 +241,6 @@ test(
       left: Arr.intersection(now, made),
       processes: Str.trim(processes.stdout),
     }).toEqual({ containers: "", networks: "", left: [], processes: "" });
-  }),
-  { timeout: 300_000 },
-);
-
-test(
-  "a stage leaves alone what another computer's run made on the same Docker engine",
-  Effect.gen(function* () {
-    const { ca } = yield* fixture;
-    // Another computer's id and a pid that runs nowhere here.
-    const name = `iae-other-computer-${process.pid}`;
-    yield* Effect.acquireRelease(
-      Process.run("docker", [
-        "create",
-        "--name",
-        name,
-        "--label",
-        "infra-as-effect.owner=0123456789abcdef0123456789abcdef/p999999999s1",
-        "--dns-search",
-        ".",
-        "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
-      ]),
-      () => Process.run("docker", ["rm", "--force", name]).pipe(Effect.orDie),
-    );
-    yield* Effect.scoped(
-      Dev.make({ guests: 1 }).pipe(Effect.provideService(CertificateAuthority, ca)),
-    );
-    const left = yield* Process.run("docker", [
-      "ps",
-      "--all",
-      "--quiet",
-      "--filter",
-      `name=^${name}$`,
-    ]);
-    expect(Str.trim(left)).not.toBe("");
   }),
   { timeout: 300_000 },
 );

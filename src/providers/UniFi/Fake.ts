@@ -37,9 +37,6 @@ export interface FakeRouter {
   readonly zones: Table<ZoneSpec>;
   readonly policies: Table<PolicySpec>;
   readonly clients: Table<ClientSpec>;
-  /** From now on every call on `kind` is refused, reads included, as a key without the permission is. */
-  readonly deny: (kind: Kind) => void;
-  readonly allow: (kind: Kind) => void;
 }
 
 /** The built-in zones a new router has, by name. `Internal` holds the default network. */
@@ -71,7 +68,6 @@ export const make = (): FakeRouter => {
   const zones = new Map<string, Stored<ZoneSpec>>();
   const policies = new Map<string, Stored<PolicySpec>>();
   const clients = new Map<string, Stored<ClientSpec>>();
-  const denied = new Set<Kind>();
 
   const defaultNetwork: Stored<NetworkSpec> = {
     id: newId(),
@@ -122,8 +118,6 @@ export const make = (): FakeRouter => {
     store: Map<string, Stored<Spec>>,
     rules: Rules<Spec>,
   ): Table<Spec> => {
-    const refused = <A>(): Outcome<A> | undefined =>
-      denied.has(kind) ? refuse("Forbidden", `the key may not use ${kind}`) : undefined;
     const save = (spec: Spec, current: Stored<Spec> | undefined): Outcome<Stored<Spec>> => {
       const checked = rules.check(spec, current);
       if (!checked.ok) return checked;
@@ -137,18 +131,13 @@ export const make = (): FakeRouter => {
       return ok(stored);
     };
     return {
-      list: () => refused() ?? ok([...store.values()]),
-      create: (spec) => refused() ?? save(spec, undefined),
+      list: () => ok([...store.values()]),
+      create: (spec) => save(spec, undefined),
       update: (id, spec) => {
         const current = store.get(id);
-        return (
-          refused() ??
-          (current === undefined ? refuse("NotFound", `no ${kind} ${id}`) : save(spec, current))
-        );
+        return current === undefined ? refuse("NotFound", `no ${kind} ${id}`) : save(spec, current);
       },
       remove: (id) => {
-        const denial = refused<void>();
-        if (denial !== undefined) return denial;
         const current = store.get(id);
         if (current === undefined) return refuse("NotFound", `no ${kind} ${id}`);
         if (current.system) return refuse("BadRequest", `${kind} ${id} is built in`);
@@ -248,11 +237,5 @@ export const make = (): FakeRouter => {
     zones: zoneTable,
     policies: policyTable,
     clients: clientTable,
-    deny: (kind) => {
-      denied.add(kind);
-    },
-    allow: (kind) => {
-      denied.delete(kind);
-    },
   };
 };

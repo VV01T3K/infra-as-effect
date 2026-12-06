@@ -1,21 +1,18 @@
 // `bao server -dev` in a container on an internal network: the real API, in memory. No root token outlives `make`:
 // it writes the deploy policy and makes the tokens, then is revoked.
+import * as Docker from "@alchemy.run/docker";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Hash from "effect/Hash";
 import type * as HttpClient from "effect/http/HttpClient";
-import * as Path from "effect/Path";
-import * as Random from "effect/Random";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as Scope from "effect/Scope";
-import * as Str from "effect/String";
-import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { Credentials, OpenBaoClient } from "../../src/providers/OpenBao/Client.ts";
 import { deployPolicy } from "../../src/providers/OpenBao/Providers.ts";
+import { addressOn, eventually, hex } from "./Docker.ts";
+import * as FixtureStack from "./Stack.ts";
 
 export class OpenBaoStageError extends Schema.TaggedError<
   OpenBaoStageError,
@@ -30,7 +27,7 @@ export const image =
   "quay.io/openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9";
 
 export interface OpenBaoStage {
-  /** The container's name, unique to this run. */
+  /** The container's name, unique to the stage. */
   readonly name: string;
   /** The Docker network the server is on. */
   readonly network: string;
@@ -45,6 +42,8 @@ export interface OpenBaoStage {
 }
 
 export interface OpenBaoStageOptions {
+  /** The fixture stack's name (test/fixtures/Stack.ts): stages that may run at once need names of their own. */
+  readonly name: string;
   /**
    * Secrets to put in a kv-v2 engine at `kv` before the root token goes: by path in the engine (`services/backups`),
    * each its values by key. Without them, no engine is enabled.
@@ -52,80 +51,53 @@ export interface OpenBaoStageOptions {
   readonly secrets?: Readonly<Record<string, Readonly<Record<string, Redacted.Redacted>>>>;
 }
 
-/** Every container and network of a run carries this label, with the run's prefix as value. */
-const label = "infra-as-effect.openbao";
-
-const hex = (n: number) => Str.padStart((n >>> 0).toString(16), 8, "0");
-
-const docker = (args: ReadonlyArray<string>) =>
-  Process.run("docker", args).pipe(Effect.map(Str.trim));
-
 const Token = Schema.Struct({ auth: Schema.Struct({ client_token: Schema.String }) });
 
 /**
- * Starts an OpenBao dev server and returns it with a deploy token and a limited one. Closing the scope removes it;
- * after a killed run, the next run's `Owner.sweep` does.
+ * Starts an OpenBao dev server as the fixture stack `options.name` and returns it with a deploy token and a limited
+ * one. Closing the scope removes it; after a killed run, the next run of the same name does.
  */
 export const make = Effect.fn("OpenBao.make")(
-  function* (options: OpenBaoStageOptions = {}) {
-    const path = yield* Path.Path;
+  function* (options: OpenBaoStageOptions) {
     const http = yield* Effect.context<HttpClient.HttpClient>();
-    const root = path.resolve(import.meta.dirname, "../..");
-    const run = yield* Random.nextIntBetween(0, 0xffffffff);
-    const prefix = `iae-bao-${hex(Hash.string(root))}-${hex(run)}`;
-    const labels = [
-      "--label",
-      `${label}=${prefix}`,
-      "--label",
-      `${Owner.label}=${yield* Owner.labelValue}`,
-    ];
-    yield* Owner.sweep;
-
-    // Released in reverse order whatever the caller's scope does: the server before its network.
-    const outer = yield* Scope.Scope;
-    const scope = yield* Scope.fork(outer, "sequential");
-    const network = yield* Effect.acquireRelease(
-      docker(["network", "create", "--internal", ...labels, prefix]).pipe(Effect.as(prefix)),
-      (name) => docker(["network", "rm", name]).pipe(Effect.orDie),
-    ).pipe(Scope.provide(scope));
+    const prefix = `iae-bao-${yield* FixtureStack.worktree}-${hex(Hash.string(options.name))}`;
+    const network = prefix;
+    const name = `${prefix}-server`;
+    const stack = yield* FixtureStack.make(`openbao-${options.name}`, Docker.providers());
+    yield* stack.deploy(
+      Effect.gen(function* () {
+        const bridge = yield* Docker.Network("network", { name: network, internal: true });
+        return yield* Docker.Container("server", {
+          name,
+          image,
+          networks: [{ name: bridge.name }],
+          dnsSearch: ["."],
+          // The dev server prints its root token: nothing records the output.
+          logDriver: "none",
+          // The token arrives in memory, after the start: not in Docker's configuration, the server's arguments or a
+          // file on disk. The server reads and deletes it, and writes it nowhere (-dev-no-store-token).
+          tmpfs: [{ path: "/handoff", mode: 0o1777 }],
+          entrypoint: "sh",
+          command: [
+            "-c",
+            Arr.join(
+              [
+                "until [ -s /handoff/token ]; do sleep 0.1; done",
+                "read -r BAO_DEV_ROOT_TOKEN_ID < /handoff/token",
+                "rm /handoff/token",
+                "export BAO_DEV_ROOT_TOKEN_ID",
+                "exec bao server -dev -dev-listen-address=0.0.0.0:8200 -dev-no-store-token",
+              ],
+              "; ",
+            ),
+          ],
+          stopTimeout: 0,
+          start: true,
+        });
+      }),
+    );
 
     const rootToken = Redacted.make(Bun.randomUUIDv7());
-    const name = `${prefix}-server`;
-    yield* Effect.acquireRelease(
-      docker([
-        "run",
-        "--detach",
-        ...labels,
-        "--name",
-        name,
-        "--network",
-        network,
-        "--dns-search",
-        ".",
-        // The dev server prints its root token: nothing records the output.
-        "--log-driver",
-        "none",
-        // The token arrives in memory, after the start: not in Docker's configuration, the server's arguments or a
-        // file on disk. The server reads and deletes it, and writes it nowhere (-dev-no-store-token).
-        "--tmpfs",
-        "/handoff:mode=1777",
-        "--entrypoint",
-        "sh",
-        image,
-        "-c",
-        Arr.join(
-          [
-            "until [ -s /handoff/token ]; do sleep 0.1; done",
-            "read -r BAO_DEV_ROOT_TOKEN_ID < /handoff/token",
-            "rm /handoff/token",
-            "export BAO_DEV_ROOT_TOKEN_ID",
-            "exec bao server -dev -dev-listen-address=0.0.0.0:8200 -dev-no-store-token",
-          ],
-          "; ",
-        ),
-      ]),
-      () => docker(["rm", "--force", "--volumes", name]).pipe(Effect.orDie),
-    ).pipe(Scope.provide(scope));
     yield* Process.run(
       "docker",
       [
@@ -138,12 +110,7 @@ export const make = Effect.fn("OpenBao.make")(
       ],
       { stdin: Redacted.value(rootToken) },
     );
-    const ip = yield* docker([
-      "inspect",
-      "--format",
-      `{{(index .NetworkSettings.Networks "${network}").IPAddress}}`,
-      name,
-    ]);
+    const ip = yield* addressOn(name, network);
     const address = `http://${ip}:8200`;
 
     const setup = Effect.gen(function* () {
@@ -152,17 +119,13 @@ export const make = Effect.fn("OpenBao.make")(
         Effect.provideContext(http),
       );
       // Up: the token answers.
-      yield* bao
-        .request({
+      yield* eventually(
+        bao.request({
           method: "GET",
           path: "auth/token/lookup-self",
           operation: "waiting for the server",
-        })
-        .pipe(
-          Effect.retry({
-            schedule: Schedule.spaced("250 millis").pipe(Schedule.upTo({ duration: "60 seconds" })),
-          }),
-        );
+        }),
+      );
       yield* bao.write(
         "sys/policies/acl/deploy",
         "writing the deploy policy",
@@ -218,7 +181,7 @@ export const make = Effect.fn("OpenBao.make")(
     const stage: OpenBaoStage = { name, network, address, ...tokens };
     return stage;
   },
-  (effect, _options?: OpenBaoStageOptions) =>
+  (effect, _options: OpenBaoStageOptions) =>
     Effect.mapError(effect, (cause) =>
       Schema.is(OpenBaoStageError)(cause)
         ? cause

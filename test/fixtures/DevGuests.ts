@@ -1,17 +1,22 @@
-// Dev guests: privileged containers of images/dev-guest on an internal network, searching no domain and publishing no
-// ports, so nothing reaches the lab. This computer reaches them on the network's bridge.
+// Dev guests: the local Proxmox node's guests (privileged containers of images/dev-guest) on an internal network,
+// searching no domain and publishing no ports, so nothing reaches the lab. This computer reaches them on the
+// network's bridge.
+import * as os from "node:os";
+import * as Docker from "@alchemy.run/docker";
+import * as PveApi from "@distilled.cloud/proxmox";
+import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Hash from "effect/Hash";
-import * as Path from "effect/Path";
-import * as Random from "effect/Random";
-import * as Schedule from "effect/Schedule";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import * as Scope from "effect/Scope";
 import * as Str from "effect/String";
-import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
+import * as Proxmox from "../../src/providers/Proxmox/index.ts";
+import { containerName } from "../../src/providers/Proxmox/Local.ts";
+import { docker, eventually, hex } from "./Docker.ts";
+import * as FixtureStack from "./Stack.ts";
 
 export class DevStageError extends Schema.TaggedError<
   DevStageError,
@@ -22,7 +27,7 @@ export class DevStageError extends Schema.TaggedError<
 }) {}
 
 export interface Guest {
-  /** The container's name, unique to this run; also the guest's hostname. */
+  /** The container's name, unique to the stage; also the guest's hostname. */
   readonly name: string;
   /** The guest's address on the stage network, reachable from this computer. */
   readonly address: string;
@@ -36,22 +41,8 @@ export interface Stage {
   readonly knownHosts: string;
 }
 
-/** Every container and network of a run carries this label, with the run's prefix as value. */
-const label = "infra-as-effect.stage";
-
 /** How long a guest's host certificate stays valid. */
 const hostCertificateValidity = "1 day";
-
-const docker = (args: ReadonlyArray<string>, options?: { readonly stdin?: string }) =>
-  Process.run("docker", args, options).pipe(Effect.map(Str.trim));
-
-/** Retries `effect` every quarter second until it succeeds or a minute has passed. */
-const eventually = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.retry(effect, {
-    schedule: Schedule.spaced("250 millis").pipe(Schedule.upTo({ duration: "60 seconds" })),
-  });
-
-const hex = (n: number) => Str.padStart((n >>> 0).toString(16), 8, "0");
 
 /**
  * Installs `certificate` as the guest's host certificate and waits until sshd presents it.
@@ -107,71 +98,64 @@ export const bindMount = Effect.fn("Dev.bindMount")(function* (
 });
 
 /**
- * Starts `guests` dev guests (at least one), ready for SSH with the `CertificateAuthority`'s certificates, dockerd
- * running. Closing the scope removes them; after a killed run, the next run's `Owner.sweep` does.
+ * Starts `guests` dev guests (at least one) as the fixture stack `name` (test/fixtures/Stack.ts), ready for SSH with
+ * the `CertificateAuthority`'s certificates, dockerd running. Closing the scope removes them; after a killed run, the
+ * next run of the same name does. Stages that may run at once need names of their own.
  */
 export const make = Effect.fn("Dev.make")(
-  function* (options: { readonly guests: number }) {
-    const path = yield* Path.Path;
+  function* (options: { readonly name: string; readonly guests: number }) {
     const ca = yield* CertificateAuthority;
-    const root = path.resolve(import.meta.dirname, "../..");
+    const worktree = yield* FixtureStack.worktree;
+    const id = hex(Hash.string(options.name));
+    const network = `iae-dev-${worktree}-${id}`;
+    // In every guest's container name, with the vmid: unique per checkout and stage.
+    const node = `d${worktree}${id}`;
 
-    // Unique per worktree (its path) and per run, so parallel runs never share a name.
-    const run = yield* Random.nextIntBetween(0, 0xffffffff);
-    const prefix = `iae-dev-${hex(Hash.string(root))}-${hex(run)}`;
-    const labels = [
-      "--label",
-      `${label}=${prefix}`,
-      "--label",
-      `${Owner.label}=${yield* Owner.labelValue}`,
-    ];
-    // What killed runs left: their finalizers never ran.
-    yield* Owner.sweep;
+    const stack = yield* FixtureStack.make(
+      `dev-guests-${options.name}`,
+      Layer.mergeAll(
+        Docker.providers(),
+        Proxmox.providers().pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Proxmox.LocalNodeOptions, { network }),
+              // The local providers never call Proxmox VE.
+              Layer.succeed(PveApi.Credentials, Effect.die("the dev stage has no Proxmox VE")),
+            ),
+          ),
+        ),
+      ),
+    );
+    const deployed = yield* stack.deploy(
+      Effect.gen(function* () {
+        const bridge = yield* Docker.Network("network", { name: network, internal: true });
+        return yield* Effect.forEach(
+          Arr.makeBy(options.guests, (index) => index),
+          (index) => {
+            const vmid = 101 + index;
+            return Proxmox.Lxc(`guest-${index + 1}`, {
+              node,
+              vmid,
+              hostname: containerName({ node, vmid }),
+              template: "local:vztmpl/dev-guest",
+              // Every CPU and all memory: limits only a real guest has.
+              cores: os.availableParallelism(),
+              memory: Math.floor(os.totalmem() / 2 ** 20),
+              disk: 1,
+              // The bridge orders the guest after the network it joins (`LocalNodeOptions`).
+              network: { bridge: bridge.name, address: "dhcp" },
+            }).pipe(RemovalPolicy.destroy());
+          },
+          { concurrency: "unbounded" },
+        );
+      }),
+    );
 
-    // Run by ID, untagged: another worktree building a different image at the same time changes nothing here.
-    const image = yield* docker(["build", "--quiet", path.join(root, "images/dev-guest")]);
-
-    // Released in reverse order whatever the caller's scope does: the guests before the network they are on.
-    const outer = yield* Scope.Scope;
-    const scope = yield* Scope.fork(outer, "sequential");
-
-    const network = yield* Effect.acquireRelease(
-      docker(["network", "create", "--internal", ...labels, prefix]).pipe(Effect.as(prefix)),
-      (name) => docker(["network", "rm", name]).pipe(Effect.orDie),
-    ).pipe(Scope.provide(scope));
-
-    const start = Effect.fnUntraced(function* (index: number) {
-      const name = `${prefix}-${index + 1}`;
-      yield* Effect.acquireRelease(
-        docker([
-          "create",
-          "--privileged",
-          ...labels,
-          "--name",
-          name,
-          "--hostname",
-          name,
-          "--network",
-          network,
-          "--dns-search",
-          ".",
-          // Docker's data inside the guest: overlayfs cannot hold it.
-          "--mount",
-          "type=volume,destination=/var/lib/docker",
-          // Stands in for the NAS pool (`tank`): a filesystem that ID-mapped bind mounts work on (`bindMount`).
-          "--mount",
-          "type=volume,destination=/tank",
-          image,
-        ]),
-        () => docker(["rm", "--force", "--volumes", name]).pipe(Effect.orDie),
+    const ready = Effect.fnUntraced(function* (attributes: Proxmox.LxcAttributes) {
+      const name = containerName(attributes);
+      const address = yield* Effect.fromNullishOr(attributes.address).pipe(
+        Effect.mapError(() => DevStageError.make({ message: `${name} has no address` })),
       );
-      yield* docker(["start", name]);
-      const address = yield* docker([
-        "inspect",
-        "--format",
-        `{{(index .NetworkSettings.Networks "${network}").IPAddress}}`,
-        name,
-      ]);
       const guest: Guest = { name, address };
 
       // Booted: sshd has made its host key, dockerd answers.
@@ -191,11 +175,7 @@ export const make = Effect.fn("Dev.make")(
       return guest;
     });
 
-    const guests = yield* Effect.forEach(
-      Arr.makeBy(options.guests, (index) => index),
-      start,
-      { concurrency: "unbounded" },
-    ).pipe(Scope.provide(scope));
+    const guests = yield* Effect.forEach(deployed, ready, { concurrency: "unbounded" });
     const patterns = Arr.join(
       Arr.flatMap(guests, (guest) => [guest.name, guest.address]),
       ",",

@@ -21,7 +21,6 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Data from "../../src/Backups/Data.ts";
@@ -35,6 +34,7 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import type { PinnedImage, Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
+import { docker, eventually } from "../fixtures/Docker.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
 
 /** What jobs run in: a shell and curl. */
@@ -79,9 +79,6 @@ const { test, beforeAll } = Test.make({
     Layer.orDie,
   ),
 });
-
-const docker = (args: ReadonlyArray<string>) =>
-  Process.run("docker", args).pipe(Effect.map(Str.trim));
 
 const openssl = (args: ReadonlyArray<string>) => Process.run("openssl", args);
 
@@ -148,7 +145,10 @@ const fixture = beforeAll(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ guests: 3 }).pipe(
+    // Before the guests: the next run after a killed one then removes OpenBao, which is on the guests' network, before
+    // that network.
+    const bao = yield* OpenBaoStage.make({ name: "git-forgejo" });
+    const stage = yield* Dev.make({ name: "git-forgejo", guests: 3 }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
     const [forgejoGuest, checkGuest, deployGuest] = yield* Effect.fromOption(
@@ -164,8 +164,7 @@ const fixture = beforeAll(
     yield* Deferred.succeed(dockerConfig, config);
 
     // OpenBao on the guests' network too: it fetches Forgejo's keys there, and jobs log in there. Disconnected
-    // before the stages go, which remove the server and then the network.
-    const bao = yield* OpenBaoStage.make();
+    // before the stages go.
     yield* Effect.acquireRelease(docker(["network", "connect", stage.network, bao.name]), () =>
       docker(["network", "disconnect", stage.network, bao.name]).pipe(Effect.orDie),
     );
@@ -343,12 +342,6 @@ class Unexpected extends Schema.TaggedError<Unexpected, { readonly brand: unique
   { message: Schema.String },
 ) {}
 
-/** Retries `effect` every second for up to `seconds`. */
-const eventually = <A, E, R>(effect: Effect.Effect<A, E, R>, seconds = 120) =>
-  Effect.retry(effect, {
-    schedule: Schedule.spaced("1 second").pipe(Schedule.upTo({ duration: `${seconds} seconds` })),
-  });
-
 const parseJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 /**
@@ -425,7 +418,7 @@ const finishedRuns = (f: Fixture, password: Redacted.Redacted, count: number) =>
             }),
         ),
       ),
-      300,
+      { every: "1 second", within: "300 seconds" },
     );
     return yield* Effect.forEach(
       runs,

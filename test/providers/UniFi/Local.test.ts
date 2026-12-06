@@ -4,9 +4,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as UniFi from "../../../src/providers/UniFi/index.ts";
+import * as Refusing from "./Refusing.ts";
 import { scenarios } from "./scenarios.ts";
 
-const router = UniFi.Fake.make();
+const router = Refusing.make();
 
 const { test } = Test.make({
   providers: UniFi.providers().pipe(

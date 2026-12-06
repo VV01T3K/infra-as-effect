@@ -1,6 +1,7 @@
 // A real Proxmox VE API on this computer: installed once into a cached volume (images/check-pve), each run resumes its
 // memory snapshot on a throwaway overlay. Names resolve with public DNS, never this computer's (the lab's).
 import { fileURLToPath } from "node:url";
+import * as Docker from "@alchemy.run/docker";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Function from "effect/Function";
@@ -11,13 +12,13 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Option from "effect/Option";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import * as Random from "effect/Random";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
-import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
+import { docker, hex } from "./Docker.ts";
+import * as FixtureStack from "./Stack.ts";
 
 /** Keep the same as infra-as-script's `inventory/hosts.yml` (`proxmox_iso`). */
 export const proxmoxIso = {
@@ -60,19 +61,28 @@ const Info = Schema.Struct({
 
 const imageDirectory = fileURLToPath(new URL("../../images/check-pve", import.meta.url));
 const prefix = "infra-as-effect-check";
-/** On every container and volume the stage makes, to find (and prune) them: old caches are left behind. */
+/** On every volume the stage makes, to find (and prune) them: old caches are left behind. */
 const label = prefix;
 /** Shared by every run and worktree: downloaded ISOs, named by their SHA-256. */
 const isoVolume = `${prefix}-iso`;
-/** The same for every run in one worktree, different between worktrees. */
-const worktreeId = (Hash.string(imageDirectory) >>> 0).toString(16);
-/** Public resolvers only: this computer's resolver and search domain are the lab's. */
-const dnsFlags = ["--dns", "1.1.1.1", "--dns", "9.9.9.9", "--dns-search", "."];
+
+/** What the build and the stage's containers share: QEMU's device, and public resolvers only (this computer's
+ * resolver and search domain are the lab's). Removed at once: nothing in them is kept. */
+const machine = {
+  devices: [{ hostPath: "/dev/kvm", containerPath: "/dev/kvm" }],
+  dns: ["1.1.1.1", "9.9.9.9"],
+  dnsSearch: ["."],
+  stopTimeout: 0,
+} satisfies Partial<Docker.ContainerProps>;
+
+/** Container names for the stage `name`: unique per checkout and stage. */
+const containerPrefix = (name: string) =>
+  Effect.map(
+    FixtureStack.worktree,
+    (worktree) => `${prefix}-${worktree}-${hex(Hash.string(name))}`,
+  );
 
 const seconds = (since: number) => `${((performance.now() - since) / 1000).toFixed(1)} s`;
-
-const docker = (args: ReadonlyArray<string>) =>
-  Process.run("docker", args).pipe(Effect.map(Str.trim));
 
 /**
  * Makes sure the image's cache volume holds a complete install and memory snapshot: the first run on a computer
@@ -80,7 +90,7 @@ const docker = (args: ReadonlyArray<string>) =>
  * build` holds a lock in the volume). Returns the image and its cache volume.
  */
 const prepare = Effect.fn("Check.prepare")(
-  function* (runId: string) {
+  function* (stageName: string) {
     const since = performance.now();
     const image = yield* docker([
       "build",
@@ -107,28 +117,21 @@ const prepare = Effect.fn("Check.prepare")(
     yield* docker(["volume", "create", "--label", label, cacheVolume]);
     yield* docker(["volume", "create", "--label", label, isoVolume]);
 
-    // Created first, so the scope alone removes it; started attached, so the build's progress shows.
-    const name = `${prefix}-build-${worktreeId}-${runId}`;
-    yield* Effect.acquireRelease(
-      docker([
-        "create",
-        "--name",
+    // Created by the fixture stack, so the scope (or the next run) alone removes it; started attached, so the build's
+    // progress shows.
+    const name = `${yield* containerPrefix(stageName)}-build`;
+    const stack = yield* FixtureStack.make(`check-pve-build-${stageName}`, Docker.providers());
+    yield* stack.deploy(
+      Docker.Container("build", {
+        ...machine,
         name,
-        "--label",
-        label,
-        "--label",
-        `${Owner.label}=${yield* Owner.labelValue}`,
-        "--device",
-        "/dev/kvm",
-        ...dnsFlags,
-        "--volume",
-        `${cacheVolume}:/cache`,
-        "--volume",
-        `${isoVolume}:/iso`,
         image,
-        "build",
-      ]),
-      () => docker(["rm", "--force", name]).pipe(Effect.orDie),
+        command: ["build"],
+        volumes: [
+          { hostPath: cacheVolume, containerPath: "/cache" },
+          { hostPath: isoVolume, containerPath: "/iso" },
+        ],
+      }),
     );
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const build = yield* spawner.spawn(ChildProcess.make("docker", ["start", "--attach", name]));
@@ -145,9 +148,11 @@ const prepare = Effect.fn("Check.prepare")(
     return { image, cacheVolume };
   },
   Effect.scoped,
-  Effect.catchTag("PlatformError", (cause) =>
-    Effect.fail(CheckStageError.make({ message: `could not run docker: ${cause.message}` })),
-  ),
+  Effect.catchTags({
+    PlatformError: (cause) =>
+      Effect.fail(CheckStageError.make({ message: `could not run docker: ${cause.message}` })),
+    FixtureStackError: (cause) => Effect.fail(CheckStageError.make({ message: cause.message })),
+  }),
 );
 
 /**
@@ -168,44 +173,32 @@ export const requestInit = (
 });
 
 /**
- * Brings the check stage up for the enclosing scope: resumes the cached snapshot in a new container and waits until
- * the API answers the stage's token. Closing the scope removes the container and its overlay.
+ * Brings the check stage up for the enclosing scope as the fixture stack `name` (test/fixtures/Stack.ts): resumes the
+ * cached snapshot in a new container and waits until the API answers the stage's token. Closing the scope removes the
+ * container and its overlay; after a killed run, the next run of the same name does. Stages that may run at once need
+ * names of their own.
  */
-export const stage = Effect.fn("Check.stage")(function* () {
-  const runId = (yield* Random.nextIntBetween(0, 0xffff_ffff)).toString(16);
-  // What killed runs left: their finalizers never ran.
-  yield* Owner.sweep.pipe(
-    Effect.mapError((cause) =>
-      CheckStageError.make({ message: `could not remove what killed runs left: ${cause.message}` }),
-    ),
-  );
-  const { image, cacheVolume } = yield* prepare(runId);
+export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
+  const { image, cacheVolume } = yield* prepare(stageName);
 
   const since = performance.now();
-  const name = `${prefix}-${worktreeId}-${runId}`;
-  // Created first, so the scope alone removes it.
-  yield* Effect.acquireRelease(
-    docker([
-      "create",
-      "--name",
-      name,
-      "--label",
-      label,
-      "--label",
-      `${Owner.label}=${yield* Owner.labelValue}`,
-      "--device",
-      "/dev/kvm",
-      ...dnsFlags,
-      "--volume",
-      `${cacheVolume}:/cache:ro`,
-      "--publish",
-      "127.0.0.1::8006",
-      image,
-      "resume",
-    ]),
-    () => docker(["rm", "--force", name]).pipe(Effect.orDie),
+  const name = yield* containerPrefix(stageName);
+  const stack = yield* FixtureStack.make(`check-pve-${stageName}`, Docker.providers()).pipe(
+    Effect.mapError((cause) => CheckStageError.make({ message: cause.message })),
   );
-  yield* docker(["start", name]);
+  const container = yield* stack
+    .deploy(
+      Docker.Container("pve", {
+        ...machine,
+        name,
+        image,
+        command: ["resume"],
+        volumes: [{ hostPath: cacheVolume, containerPath: "/cache", readOnly: true }],
+        ports: [{ external: "127.0.0.1:", internal: 8006 }],
+        start: true,
+      }),
+    )
+    .pipe(Effect.mapError((cause) => CheckStageError.make({ message: cause.message })));
 
   const info = yield* docker(["exec", name, "cat", "/cache/info.json"]).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(Info))),
@@ -213,12 +206,9 @@ export const stage = Effect.fn("Check.stage")(function* () {
       Effect.fail(CheckStageError.make({ message: `unreadable stage info: ${cause.message}` })),
     ),
   );
-  const port = yield* docker([
-    "inspect",
-    "--format",
-    '{{(index (index .NetworkSettings.Ports "8006/tcp") 0).HostPort}}',
-    name,
-  ]);
+  const port = yield* Effect.fromNullishOr(container.ports["8006/tcp"]).pipe(
+    Effect.mapError(() => CheckStageError.make({ message: `${name} publishes no API port` })),
+  );
   const url = `https://127.0.0.1:${port}`;
 
   // QEMU accepts connections while the snapshot loads and they stall, so the API is asked only once `check-pve

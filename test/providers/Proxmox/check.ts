@@ -114,7 +114,7 @@ export const checkScenarios = (part: keyof typeof parts) => {
 
   const environment = beforeAll(
     Effect.gen(function* () {
-      const pve = yield* Check.stage();
+      const pve = yield* Check.stage(`lxc-check-${part}`);
       const root: Token = { tokenId: Redacted.make(pve.tokenId), tokenSecret: pve.tokenSecret };
       const http = yield* HttpClient.HttpClient;
       const stage = { pve, root, http, current: yield* Ref.make(root) };

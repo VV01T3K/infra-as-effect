@@ -15,10 +15,11 @@ import * as Str from "effect/String";
 import * as UniFi from "../../../src/providers/UniFi/index.ts";
 import { LiveRouter } from "../../../src/providers/UniFi/Live.ts";
 import { Router } from "../../../src/providers/UniFi/Router.ts";
+import * as Refusing from "./Refusing.ts";
 import { scenarios } from "./scenarios.ts";
 import * as Stub from "./Stub.ts";
 
-const router = UniFi.Fake.make();
+const router = Refusing.make();
 const connection = Deferred.makeUnsafe<UniFi.RouterConnection["Service"]>();
 
 const { test, beforeAll } = Test.make({

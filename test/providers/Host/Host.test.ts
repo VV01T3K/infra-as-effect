@@ -63,7 +63,7 @@ const asNobody = Test.make({
 const fixture = beforeAll(
   Effect.gen(function* () {
     const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ guests: 1 }).pipe(
+    const stage = yield* Dev.make({ name: "host", guests: 1 }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));

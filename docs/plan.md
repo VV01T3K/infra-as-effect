@@ -228,14 +228,15 @@ doctrine", "Typed Error Doctrine", "Provider Modes & Local Providers") and its D
 | `images/dev-guest/` | Dockerfile of a dev guest: Alpine, OpenRC as PID 1, sshd, dockerd |
 | `images/check-pve/` | Dockerfile running QEMU with KVM, and the unattended Proxmox VE install |
 | `test/fixtures/DevGuests.ts`, `test/fixtures/ProxmoxVe.ts` | Bring a stage up and down; tests use them as fixtures |
-| `src/lib/Owner.ts` | Names the process behind each stage container, network and temporary directory; removes a killed run's |
+| `test/fixtures/Stack.ts` | A fixture's containers and networks as an Alchemy stack in this worktree's state |
+| `src/lib/Owner.ts` | Names the process behind each temporary directory; removes a killed run's |
 | `src/lib/Ssh/` | `CertificateAuthority` service and the SSH transport (OpenSSH client) |
 | `src/providers/Proxmox/` | `Lxc` (`LxcGuest` and `LxcRestart`); live on `@distilled.cloud/proxmox`, local on a dev guest container |
 | `src/providers/Host/` | `File`, `Package`, `Service`, `Command` resources over the SSH transport |
 | `src/providers/Docker/` | Alchemy's Docker providers over the SSH transport, and `LoadedImage` |
 | `test/<path>/*.test.ts` | Tests, mirroring `src/`, that create real guests and destroy them in `afterAll` |
 
-**Dev guest:** a privileged container on its own Docker network, `dns_search: ["."]`, no published ports. sshd
+**Dev guest:** a guest of the local Proxmox node (`Proxmox.Lxc` in `alchemy dev`): a privileged container on its own Docker network, `dns_search: ["."]`, no published ports. sshd
 accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), presents a host certificate
 (`HostCertificate`), no passwords, no `authorized_keys`. dockerd runs inside, for the Docker-over-SSH tests.
 
@@ -245,9 +246,11 @@ publishes the API on a random localhost port. Nothing in it reaches the lab, or 
 have no way out, while building too (QEMU's user network with `restrict=on` only forwards the API's port in), no lab
 DNS, no ACME. The container downloads what the VM needs (the ISO, a pinned Alpine template) and hands it in.
 
-**Killed runs:** a stage's finalizers remove what it made, but Ctrl-C ends `bun test` without them. Every stage
-container, network and temporary directory names the process that made it, and the next stage to start removes those
-whose process is gone (`src/lib/Owner.ts`).
+**Killed runs:** a stage's finalizers remove what it made, but Ctrl-C ends `bun test` without them. A stage's
+containers and networks are Alchemy resources of a named fixture stack in this worktree's `.alchemy` state
+(`test/fixtures/Stack.ts`), so the next run of the same name destroys what a killed one left. Stages that may run at
+once take names of their own: the local state has no lease. Temporary directories name the process that made them,
+and the next stage to start removes those whose process is gone (`src/lib/Owner.ts`).
 
 **`CertificateAuthority`:** signs user keys (logins) and host keys. Local implementation: `ssh-keygen` with a CA
 key made per run in a temporary directory. OpenBao implementation (`makeOpenBao`): each signing goes to an SSH

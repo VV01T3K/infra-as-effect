@@ -29,6 +29,7 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
+import { docker } from "../fixtures/Docker.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
 
 const { Data, Restic } = Backups;
@@ -64,9 +65,6 @@ const { test, beforeAll } = Test.make({
   ),
 });
 
-const docker = (args: ReadonlyArray<string>, options?: { readonly stdin?: string }) =>
-  Process.run("docker", args, options).pipe(Effect.map(Str.trim));
-
 /** Runs `script` in the guest without SSH: what the tests observe does not go through the providers. */
 const inGuest = (guest: Dev.Guest, script: string) =>
   docker(["exec", guest.name, "sh", "-c", script]);
@@ -85,7 +83,7 @@ const fixture = beforeAll(
     const path = yield* Path.Path;
     const http = yield* HttpClient.HttpClient;
     const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ guests: 2 }).pipe(
+    const stage = yield* Dev.make({ name: "backups", guests: 2 }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
     const storage = yield* Effect.fromOption(Arr.get(stage.guests, 0));
@@ -121,6 +119,7 @@ const fixture = beforeAll(
 
     // The secrets, in OpenBao; the stack reads them with a token that may read only them.
     const bao = yield* OpenBaoStage.make({
+      name: "backups",
       secrets: {
         "services/backups": { restic_password: random() },
         "services/samba": { samba_wojtek_password: random() },

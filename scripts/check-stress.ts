@@ -11,9 +11,11 @@ import * as Check from "../test/fixtures/ProxmoxVe.ts";
 const [parallel = 4, rounds = 5] = Arr.map(process.argv.slice(2), Number);
 
 const round = (index: number) =>
-  Effect.forEach(Arr.range(1, parallel), () => Check.stage().pipe(Effect.scoped, Effect.result), {
-    concurrency: "unbounded",
-  }).pipe(
+  Effect.forEach(
+    Arr.range(1, parallel),
+    (slot) => Check.stage(`check-stress-${slot}`).pipe(Effect.scoped, Effect.result),
+    { concurrency: "unbounded" },
+  ).pipe(
     Effect.map(Arr.getFailures),
     Effect.tap((failures) =>
       Effect.forEach(failures, (error) => Console.log(`round ${index}:`, error), {
