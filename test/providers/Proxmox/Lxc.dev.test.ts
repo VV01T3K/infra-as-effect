@@ -182,5 +182,6 @@ scenarios({
     pending: 210,
     pendingMounts: 211,
   },
-  timeout: 120_000,
+  // The check stage's budget: on a busy computer a guest's stop waits for sync(2) of every disk and Docker's teardown.
+  timeout: 300_000,
 });

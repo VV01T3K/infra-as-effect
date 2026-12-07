@@ -55,10 +55,13 @@ const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;
  * Cloudflare's edge as the guest's resolver answers it: two regions (cloudflared wants at least two) at an address
  * with no route. cloudflared keeps retrying them, as when Cloudflare can't be reached; a lookup that fails instead
  * makes it give up and exit. Every other name goes to the guest's own resolver.
+ * On loopback only: Docker sends unknown names to this computer's DNS server from inside the guest, at an address
+ * (172.17.0.1) that can be the guest's own docker0, where CoreDNS would loop them back until the lookup times out.
  */
 const edgeZone = Arr.join(
   [
     "argotunnel.com {",
+    "  bind 127.0.0.1",
     "  template IN SRV {",
     '    answer "{{ .Name }} 60 IN SRV 1 1 7844 region1.v2.argotunnel.com."',
     '    answer "{{ .Name }} 60 IN SRV 1 1 7844 region2.v2.argotunnel.com."',
@@ -68,6 +71,7 @@ const edgeZone = Arr.join(
     "  }",
     "}",
     ". {",
+    "  bind 127.0.0.1",
     "  forward . 127.0.0.11",
     "}",
     "",
