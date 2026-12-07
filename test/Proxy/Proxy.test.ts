@@ -357,6 +357,29 @@ test.provider(
 
       const deployed = yield* stack.deploy(lab(guest, pebbleCa, routes));
 
+      // Each secret is a file in a folder only root may enter, mounted into its container, and in no environment.
+      const secretFiles = yield* inGuest(
+        guest,
+        "stat -c '%n %a %u:%g' /opt/*-secrets /opt/*-secrets/*",
+      );
+      expect(Str.split(secretFiles, "\n")).toEqual([
+        "/opt/cloudflared-secrets 700 0:0",
+        "/opt/crowdsec-secrets 700 0:0",
+        "/opt/traefik-secrets 700 0:0",
+        "/opt/cloudflared-secrets/token 444 0:0",
+        "/opt/crowdsec-secrets/bouncer_key_traefik 444 0:0",
+        "/opt/traefik-secrets/crowdsec-key 444 0:0",
+      ]);
+      const env = yield* inGuest(
+        guest,
+        "docker inspect --format '{{json .Config.Env}}' $(docker ps -aq)",
+      );
+      expect(env).toContain("TUNNEL_TOKEN_FILE=/run/secrets/token");
+      const inEnv = Record.filter({ bouncerKey, tunnelToken }, (secret) =>
+        Str.includes(Redacted.value(secret))(env),
+      );
+      expect(Record.keys(inEnv)).toEqual([]);
+
       // Pebble makes its root anew at each start; Traefik's container is the only client on Pebble's network.
       // Trusting it alone below proves the certificate is Pebble's.
       const root = yield* eventually(

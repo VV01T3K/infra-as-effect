@@ -582,9 +582,47 @@ test.provider(
         Schema.Struct({ data: Schema.Record(Schema.String, Schema.String) }),
       );
       expect(fromBao?.data["adminPassword"]).toBe(Redacted.value(password));
-      // Not in a file on the guest: only in the container's tmpfs.
+      // On the guest only in its secret file, in a folder only root may enter.
       const onDisk = yield* filesHolding(f.forgejoGuest, password);
-      expect(onDisk).toBe("");
+      expect(onDisk).toBe("/opt/forgejo-secrets/admin_password");
+      const secretFiles = yield* inGuest(
+        f.forgejoGuest,
+        "stat -c '%n %a %u:%g' /opt/forgejo-secrets /opt/forgejo-secrets/*",
+      );
+      expect(Str.split(secretFiles, "\n")).toEqual([
+        "/opt/forgejo-secrets 700 0:0",
+        ...Arr.map(
+          ["admin_password", "internal_token", "jwt_secret", "secret_key", "tls.key"],
+          (name) => `/opt/forgejo-secrets/${name} 444 0:0`,
+        ),
+      ]);
+      const runnerToken = yield* inGuest(
+        f.deployGuest,
+        "stat -c '%n %a %u:%g' /opt/forgejo-runner-secrets/token",
+      );
+      expect(runnerToken).toBe("/opt/forgejo-runner-secrets/token 444 0:0");
+      // No secret is in a container's environment. A PEM key's lines are escaped there one by one.
+      const env = yield* Effect.forEach(
+        [f.forgejoGuest, f.checkGuest, f.deployGuest],
+        (guest) =>
+          inGuest(guest, "docker inspect --format '{{json .Config.Env}}' $(docker ps -aq)"),
+        { concurrency: 1 },
+      ).pipe(Effect.map(Arr.join("\n")));
+      expect(env).toContain(`FORGEJO_ADMIN_USERNAME=${admin.username}`);
+      const inEnv = Record.filter(
+        {
+          ...Record.map(fromBao?.data ?? {}, (value) => Redacted.make(value)),
+          checkRunnerToken: deployed.checkRunnerToken,
+          deployRunnerToken: deployed.deployRunnerToken,
+          tlsKey: f.tls.key,
+        },
+        (secret) =>
+          Arr.some(
+            Str.split(Redacted.value(secret), "\n"),
+            (line) => line !== "" && !Str.startsWith("-----")(line) && Str.includes(line)(env),
+          ),
+      );
+      expect(Record.keys(inEnv)).toEqual([]);
 
       // Nothing changed: the second plan is empty.
       const again = yield* stack.plan(lab(f));

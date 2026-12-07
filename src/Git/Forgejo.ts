@@ -10,7 +10,7 @@ import type { Connection } from "../providers/Forgejo/Client.ts";
 import { Instance } from "../providers/Forgejo/Instance.ts";
 import * as Host from "../providers/Host/index.ts";
 import * as OpenBao from "../providers/OpenBao/index.ts";
-import { directory, type PinnedImage, pinnedImage, type Target } from "../Target.ts";
+import { directory, type PinnedImage, pinnedImage, secretFiles, type Target } from "../Target.ts";
 
 /** The rootless image. */
 export const forgejoImage: PinnedImage = {
@@ -22,8 +22,8 @@ export const forgejoImage: PinnedImage = {
 const internalPort = 3000;
 /** Its settings and start script on the target, mounted read only. */
 const configPath = "/etc/forgejo";
-/** The tmpfs its secrets are written to at start. */
-const secretsPath = "/run/forgejo";
+/** Its secret files (`secretFiles`). */
+const secretsPath = "/run/secrets";
 
 export interface ForgejoTls {
   /** Forgejo's certificate (PEM, with its intermediates), for the name in `url`. */
@@ -90,12 +90,12 @@ const parseUrl = (url: string) =>
     };
   });
 
-/** app.ini: every setting, nothing secret (those are in the tmpfs, by `file:` URIs). */
+/** app.ini: every setting, nothing secret (those are files, by `file:` URIs). */
 const renderSettings = (
   url: string,
   host: string,
 ) => `; Managed by infra-as-effect (src/Git/Forgejo.ts). Read only: a setting changed in the
-; web UI or by hand doesn't survive a restart. The secrets are not here: they come from OpenBao at start.
+; web UI or by hand doesn't survive a restart. The secrets are not here: they are files in ${secretsPath}.
 APP_NAME = Forgejo
 RUN_USER = git
 RUN_MODE = prod
@@ -165,19 +165,14 @@ ENABLED = true
 `;
 
 /**
- * Writes the secrets from the environment into the tmpfs, makes the administrator or sets its password, and starts
- * Forgejo without the secrets in its environment.
+ * Makes the administrator or sets its password (Forgejo's CLI takes it only as an argument), and starts Forgejo.
  */
 const startScript = `#!/bin/sh
-# Managed by infra-as-effect (src/Git/Forgejo.ts): Forgejo's start, its secrets from the environment.
+# Managed by infra-as-effect (src/Git/Forgejo.ts): Forgejo's start, the administrator's password from its file.
 set -eu
 umask 077
 config=${configPath}/app.ini
-printf '%s' "$FORGEJO_SECRET_KEY" > ${secretsPath}/secret_key
-printf '%s' "$FORGEJO_INTERNAL_TOKEN" > ${secretsPath}/internal_token
-printf '%s' "$FORGEJO_JWT_SECRET" > ${secretsPath}/jwt_secret
-printf '%s\\n' "$FORGEJO_TLS_KEY" > ${secretsPath}/tls.key
-unset FORGEJO_SECRET_KEY FORGEJO_INTERNAL_TOKEN FORGEJO_JWT_SECRET FORGEJO_TLS_KEY
+FORGEJO_ADMIN_PASSWORD=$(cat ${secretsPath}/admin_password)
 mkdir -p /var/lib/gitea/git /var/lib/gitea/custom /tmp/gitea
 forgejo --config "$config" migrate
 # The list's columns: ID, Username, Email, ...
@@ -246,32 +241,35 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
             Effect.fromOption(Record.get(values, key)).pipe(Effect.orDie),
           ),
         );
+      const files = yield* secretFiles("secret-files", target, `${path}-secrets`, {
+        secret_key: value("secretKey"),
+        internal_token: value("internalToken"),
+        jwt_secret: value("jwtSecret"),
+        admin_password: value("adminPassword"),
+        "tls.key": tls.key,
+      });
       const container = yield* Docker.Container("container", {
         context: target.context,
         image: loaded,
         entrypoint: "/usr/bin/dumb-init",
         command: ["--", `${configPath}/start.sh`],
         environment: {
-          FORGEJO_SECRET_KEY: value("secretKey"),
-          FORGEJO_INTERNAL_TOKEN: value("internalToken"),
-          FORGEJO_JWT_SECRET: value("jwtSecret"),
-          FORGEJO_ADMIN_PASSWORD: value("adminPassword"),
           FORGEJO_ADMIN_USERNAME: admin.username,
           FORGEJO_ADMIN_EMAIL: admin.email,
-          FORGEJO_TLS_KEY: tls.key,
         },
         networks: [{ name: network.name }],
         ports: [{ external: port, internal: internalPort }],
         volumes: [
           { hostPath: path, containerPath: configPath, readOnly: true },
           { hostPath: data.volume.name, containerPath: "/var/lib/gitea" },
+          ...files.volumes,
         ],
-        tmpfs: [{ path: secretsPath, size: "1m", mode: 0o1777 }],
         labels: {
           // Each is read at start only: a new one replaces the container.
           "infra-as-effect.settings-sha256": settings.sha256,
           "infra-as-effect.start-sha256": start.sha256,
           "infra-as-effect.certificate-sha256": certificate.sha256,
+          ...files.labels,
         },
         healthcheck: {
           // Its own certificate is for `url`'s name, not the loopback address.

@@ -13,9 +13,14 @@ record the new reason here.
 
 ## Access and secrets
 
-- **Services take their secrets as environment variables** (2026-12-05, owner). Docker keeps a container's
-  environment in its configuration on the guest (`config.v2.json`, root only), as for Traefik's and CrowdSec's
-  keys. Accepted: root can read the process's environment anyway, and nothing this repo writes holds a secret.
+- **Services take their secrets as files, never as environment variables** (2026-12-07, owner; replaces "as
+  environment variables" of 2026-12-05). Docker recommends files for secrets because they avoid accidental leaks:
+  an environment shows in `docker inspect`, passes to every child process and lands in debug dumps (Alchemy's run
+  log records each container's inspect, `Config.Env` included). Files don't protect against a compromised container
+  or root on the host: either can read them. Each secret is mounted read only at `/run/secrets/<name>`, Compose's
+  convention, from a folder on the target only root may enter (`secretFiles` in `src/Target.ts`), and the app is
+  pointed at it by its `*_FILE` variable or file option. An env file doesn't count: Docker turns it into the same
+  environment.
 - **The deploy runner takes jobs from any branch of its repository** (2026-12-05, owner; as infra-as-script's of
   2026-11-18). Forgejo can't limit a runner to a branch. OpenBao enforces the split: the deploy role allows only
   `refs/heads/main` from the deploy runner's address, so a job on another branch is refused (400) and one on the

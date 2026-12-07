@@ -3,7 +3,7 @@ import type { Input } from "alchemy/Input";
 import * as Namespace from "alchemy/Namespace";
 import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
-import { type PinnedImage, pinnedImage, type Target } from "../Target.ts";
+import { type PinnedImage, pinnedImage, secretFiles, type Target } from "../Target.ts";
 
 export const cloudflaredImage: PinnedImage = {
   name: "docker.io/cloudflare/cloudflared",
@@ -20,6 +20,11 @@ export interface CloudflaredProps {
   readonly address: string;
   /** @default cloudflaredImage */
   readonly image?: PinnedImage;
+  /**
+   * Its folder on the target: the token file (`secretFiles`).
+   * @default "/opt/cloudflared-secrets"
+   */
+  readonly secrets?: string;
 }
 
 /**
@@ -32,13 +37,21 @@ export const Cloudflared = (id: string, props: CloudflaredProps) =>
     id,
     Effect.gen(function* () {
       const { target } = props;
+      const secrets = yield* secretFiles(
+        "secrets",
+        target,
+        props.secrets ?? "/opt/cloudflared-secrets",
+        { token: props.token },
+      );
       const image = yield* pinnedImage("image", props.image ?? cloudflaredImage, target);
       const outbound = yield* Docker.Network("outbound", { context: target.context });
       const container = yield* Docker.Container("container", {
         context: target.context,
         image,
         command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:2000", "run"],
-        environment: { TUNNEL_TOKEN: props.token },
+        environment: { TUNNEL_TOKEN_FILE: "/run/secrets/token" },
+        volumes: secrets.volumes,
+        labels: secrets.labels,
         networks: [{ name: props.ingress, ipv4Address: props.address }, { name: outbound.name }],
         readOnlyRootFilesystem: true,
         capDrop: ["ALL"],

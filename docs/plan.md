@@ -111,7 +111,8 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
   built here (`images/<name>/`) and loaded the same way. No guest pulls from a registry.
 - Files live in one directory per component on the target (`directory`); a file a container reads at start only is
   in that container's labels by hash, so a change replaces it; a file it watches (Traefik's routes) is written in one
-  rename and restarts nothing.
+  rename and restarts nothing. Secrets are the exception (`secretFiles`): each component's are in a folder of their
+  own that only root may enter, and in its container's labels by revision, not hash.
 - Data (rule 7): a component makes a volume or a data directory only through `Data` (`src/Backups/Data.ts`), whose
   `backup` prop is required: `Data.backedUp` (a nightly restic job, with a dump first where the data isn't
   consistent while in use) or `Data.exempt(reason)`. Declaring data without deciding doesn't compile; oxlint forbids
@@ -129,8 +130,8 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
 
 Set by Forgejo and its runners (phase 3):
 
-- A service's own secrets are made in OpenBao (`OpenBao.GeneratedSecret`) and reach its container as environment
-  variables, which its start script moves into a tmpfs (docs/decisions.md).
+- A service's own secrets are made in OpenBao (`OpenBao.GeneratedSecret`) and reach its container as files, never
+  in its environment (docs/decisions.md).
 - What waits for a service without calling it through a provider (OpenBao fetching Forgejo's keys) depends on a
   resource that waits until the service answers (`Forgejo.Instance`), not on its container.
 - The CI split is OpenBao's to enforce (docs/decisions.md): a job token names no runner, so the deploy role binds the

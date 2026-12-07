@@ -9,19 +9,15 @@ import * as Schema from "effect/Schema";
 import type { Connection } from "../providers/Forgejo/Client.ts";
 import * as Forgejo from "../providers/Forgejo/index.ts";
 import * as Host from "../providers/Host/index.ts";
-import { directory, type PinnedImage, pinnedImage, type Target } from "../Target.ts";
+import { directory, type PinnedImage, pinnedImage, secretFiles, type Target } from "../Target.ts";
 
 export const runnerImage: PinnedImage = {
   name: "data.forgejo.org/forgejo/runner",
   tag: "13.2.2@sha256:a8543a45fe62bebef0534d5c223cf485d3294e6dd2e42a82dbcbfd40c54a6a22",
 };
 
-/** Its configuration, start script and Forgejo's CA on the target, mounted read only. */
+/** Its configuration and Forgejo's CA on the target, mounted read only. */
 const configPath = "/etc/forgejo-runner";
-/** The tmpfs its configuration, with the token, is written to at start. */
-const runtimePath = "/run/forgejo-runner";
-/** Stands for the token in the configuration on the target; the start script puts the token in its place. */
-const tokenPlaceholder = "@RUNNER_TOKEN@";
 
 export interface ForgejoRunnerProps {
   readonly target: Target;
@@ -82,7 +78,7 @@ const json = (value: unknown) =>
     Effect.orDie,
   );
 
-/** The runner's configuration, the token left out (`tokenPlaceholder`). */
+/** The runner's configuration, the token left out: it is a file (`secretFiles`). */
 const renderConfig = (options: {
   readonly url: string;
   readonly uuid: string;
@@ -97,7 +93,7 @@ const renderConfig = (options: {
         forgejo: {
           url: options.url,
           uuid: options.uuid,
-          token: tokenPlaceholder,
+          token_url: "file:///run/secrets/token",
           labels: Arr.map(options.labels, ([label, ref]) => `${label}:docker://${ref}`),
         },
       },
@@ -117,15 +113,6 @@ const renderConfig = (options: {
       options: "--dns-search=.",
     },
   });
-
-const startScript = `#!/bin/sh
-# Managed by infra-as-effect (src/Git/ForgejoRunner.ts): the runner's start, its token from the environment.
-set -eu
-umask 077
-sed "s|${tokenPlaceholder}|$RUNNER_TOKEN|" ${configPath}/config.json > ${runtimePath}/config.json
-unset RUNNER_TOKEN
-exec forgejo-runner daemon --config ${runtimePath}/config.json
-`;
 
 const validLabel = /^[A-Za-z0-9_.-]+$/;
 
@@ -179,11 +166,8 @@ export const ForgejoRunner = (id: string, props: ForgejoRunnerProps) =>
           ),
         ),
       });
-      const start = yield* Host.File("start", {
-        host: dir.host,
-        path: `${path}/start.sh`,
-        content: startScript,
-        mode: "0755",
+      const secrets = yield* secretFiles("secrets", target, `${path}-secrets`, {
+        token: registration.token,
       });
       const ca = yield* Host.File("forgejo-ca", {
         host: dir.host,
@@ -201,9 +185,8 @@ export const ForgejoRunner = (id: string, props: ForgejoRunnerProps) =>
         // Root in its container for the target's Docker socket: the jobs' containers are made there.
         user: "0:0",
         entrypoint: "/usr/bin/dumb-init",
-        command: ["--", `${configPath}/start.sh`],
+        command: ["--", "forgejo-runner", "daemon", "--config", `${configPath}/config.json`],
         environment: {
-          RUNNER_TOKEN: registration.token,
           // The system's CAs, and Forgejo's.
           SSL_CERT_DIR: `/etc/ssl/certs:${configPath}/trust`,
         },
@@ -211,9 +194,9 @@ export const ForgejoRunner = (id: string, props: ForgejoRunnerProps) =>
         volumes: [
           { hostPath: path, containerPath: configPath, readOnly: true },
           { hostPath: "/var/run/docker.sock", containerPath: "/var/run/docker.sock" },
+          ...secrets.volumes,
         ],
         tmpfs: [
-          { path: runtimePath, size: "1m", mode: 0o700 },
           // The image's working directory, which it declares a volume: the runner keeps nothing there (its
           // registration is in its configuration), and an anonymous volume would outlive the container.
           { path: "/data", size: "16m", mode: 0o700 },
@@ -221,7 +204,7 @@ export const ForgejoRunner = (id: string, props: ForgejoRunnerProps) =>
         labels: {
           // Each is read at start only: a new one replaces the container.
           "infra-as-effect.config-sha256": config.sha256,
-          "infra-as-effect.start-sha256": start.sha256,
+          ...secrets.labels,
           "infra-as-effect.forgejo-ca-sha256": ca.sha256,
         },
         restart: "unless-stopped",

@@ -13,7 +13,7 @@ import * as Data from "../Backups/Data.ts";
 import * as Inventory from "../Inventory.ts";
 import { LoadedImage } from "../providers/Docker/LoadedImage.ts";
 import * as Host from "../providers/Host/index.ts";
-import { directory, type PinnedImage, type Target } from "../Target.ts";
+import { directory, type PinnedImage, secretFiles, type Target } from "../Target.ts";
 import { Cloudflared } from "./Cloudflared.ts";
 import type { Bouncer } from "./CrowdSec.ts";
 
@@ -114,8 +114,7 @@ const bouncerMiddleware = (
           }),
       crowdsecLapiScheme: "http",
       crowdsecLapiHost: bouncer.lapi,
-      // Traefik fills it in from its environment, so the key is in no file.
-      crowdsecLapiKey: "{{ env `CROWDSEC_API_KEY` }}",
+      crowdsecLapiKeyFile: "/run/secrets/crowdsec-key",
       ...(connector === undefined
         ? {
             // No proxy in front: never take the client's address from a header (an empty list would trust
@@ -325,6 +324,10 @@ export const Traefik = (id: string, props: TraefikProps) =>
               content: acme.ca,
             });
 
+      const secrets = yield* secretFiles("secrets", target, `${path}-secrets`, {
+        "crowdsec-key": props.crowdsec.key,
+        ...(acme.dns.provider === "cloudflare" ? { "cloudflare-token": acme.dns.apiToken } : {}),
+      });
       const built = yield* Docker.Image("image", {
         // Without provenance, a build of the same files gets the same id: no new image at every plan.
         build: { context: imageDirectory, options: ["--provenance=false"] },
@@ -351,9 +354,9 @@ export const Traefik = (id: string, props: TraefikProps) =>
         context: target.context,
         image,
         environment: {
-          CROWDSEC_API_KEY: props.crowdsec.key,
+          // lego reads `<variable>_FILE` for each of its variables.
           ...(acme.dns.provider === "cloudflare"
-            ? { CF_DNS_API_TOKEN: acme.dns.apiToken }
+            ? { CF_DNS_API_TOKEN_FILE: "/run/secrets/cloudflare-token" }
             : { EXEC_PATH: `${configPath}/${acmeScript}` }),
           ...(acme.ca === undefined ? {} : { LEGO_CA_CERTIFICATES: `${configPath}/${acmeCa}` }),
         },
@@ -374,6 +377,7 @@ export const Traefik = (id: string, props: TraefikProps) =>
           // The folder, not single files: a file replaced by a rename is seen inside the container.
           { hostPath: path, containerPath: configPath, readOnly: true },
           { hostPath: certificates.volume.name, containerPath: "/acme" },
+          ...secrets.volumes,
         ],
         labels: {
           // Static settings are read at start only: new ones replace the container.
@@ -385,6 +389,7 @@ export const Traefik = (id: string, props: TraefikProps) =>
           // Read at start.
           ...(ca === undefined ? {} : { "infra-as-effect.acme-ca-sha256": ca.sha256 }),
           // CrowdSec reads this container's access log (CrowdSec.ts, its acquisition).
+          ...secrets.labels,
           "crowdsec.enable": "true",
           "crowdsec.labels.type": "traefik",
         },

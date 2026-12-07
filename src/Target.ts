@@ -4,6 +4,8 @@ import type { Input } from "alchemy/Input";
 import type * as Output from "alchemy/Output";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Record from "effect/Record";
+import type * as Redacted from "effect/Redacted";
 import { quote } from "./lib/Ssh/SshClient.ts";
 import { LoadedImage } from "./providers/Docker/LoadedImage.ts";
 import * as Host from "./providers/Host/index.ts";
@@ -65,3 +67,49 @@ export const directory = (
     undo: `rmdir ${quoted}`,
   });
 };
+
+/**
+ * Secrets for a container, never in its environment (docs/decisions.md): each a file in `path`, a folder on the target
+ * only root may enter, and mounted read only at `/run/secrets/<name>`, so any user in the container may read it.
+ * `path` must be outside every folder a container mounts. A file mounted alone keeps its old content when a deploy
+ * replaces it, so each file's revision is a label: a new one replaces the container.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
+export const secretFiles = (
+  id: string,
+  target: Pick<Target, "host">,
+  path: string,
+  secrets: Readonly<Record<string, Input<Redacted.Redacted>>>,
+) =>
+  Effect.gen(function* () {
+    const folder = yield* Host.Command(id, {
+      host: target.host,
+      run: `mkdir -p ${quote(path)} && chown 0:0 ${quote(path)} && chmod 0700 ${quote(path)}`,
+      check: `[ "$(stat -c '%a %u:%g' ${quote(path)} 2>/dev/null)" = "700 0:0" ]`,
+      undo: `rmdir ${quote(path)}`,
+    });
+    const files = yield* Effect.forEach(
+      Record.toEntries(secrets),
+      ([name, content]) =>
+        Host.File(`${id}-${name}`, {
+          host: folder.host,
+          path: `${path}/${name}`,
+          content,
+          mode: "0444",
+        }).pipe(Effect.map((file) => ({ name, file }))),
+      { concurrency: 1 },
+    );
+    return {
+      volumes: Arr.map(files, ({ name, file }) => ({
+        hostPath: file.path,
+        containerPath: `/run/secrets/${name}`,
+        readOnly: true,
+      })),
+      labels: Record.fromEntries(
+        Arr.map(files, ({ name, file }) => [
+          `infra-as-effect.secret-${name}-revision`,
+          file.revision,
+        ]),
+      ),
+    };
+  });

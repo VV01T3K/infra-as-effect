@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
 import * as Data from "../Backups/Data.ts";
 import * as Host from "../providers/Host/index.ts";
-import { directory, type PinnedImage, pinnedImage, type Target } from "../Target.ts";
+import { directory, type PinnedImage, pinnedImage, secretFiles, type Target } from "../Target.ts";
 
 export const image: PinnedImage = {
   name: "docker.io/crowdsecurity/crowdsec",
@@ -81,6 +81,10 @@ export const CrowdSec = (id: string, props: CrowdSecProps) =>
         content: acquisition,
       });
 
+      // The image's start registers a bouncer for each `/run/secrets/bouncer_key_<name>` (docker_start.sh).
+      const secrets = yield* secretFiles("secrets", target, `${path}-secrets`, {
+        [`bouncer_key_${bouncerName}`]: props.bouncerKey,
+      });
       const loaded = yield* pinnedImage("image", image, target);
       // Internal: Traefik reaches the local API here, and nothing else does.
       const network = yield* Docker.Network("network", { context: target.context, internal: true });
@@ -94,7 +98,7 @@ export const CrowdSec = (id: string, props: CrowdSecProps) =>
       const data = yield* Data.volume("data", {
         target,
         backup: Data.exempt(
-          "decisions expire within hours and the bouncer registers again from BOUNCER_KEY at start; with the agent, the hub's items install again",
+          "decisions expire within hours and the bouncer registers again from its key file at start; with the agent, the hub's items install again",
         ),
       });
       // The agent's way out: hub updates and the Central API.
@@ -106,15 +110,12 @@ export const CrowdSec = (id: string, props: CrowdSecProps) =>
         context: target.context,
         image: loaded,
         hostname: alias,
-        environment: {
-          [`BOUNCER_KEY_${bouncerName}`]: props.bouncerKey,
-          ...(offline
-            ? { DISABLE_ONLINE_API: "true", DISABLE_AGENT: "true" }
-            : {
-                COLLECTIONS:
-                  "crowdsecurity/traefik crowdsecurity/http-cve crowdsecurity/whitelist-good-actors",
-              }),
-        },
+        environment: offline
+          ? { DISABLE_ONLINE_API: "true", DISABLE_AGENT: "true" }
+          : {
+              COLLECTIONS:
+                "crowdsecurity/traefik crowdsecurity/http-cve crowdsecurity/whitelist-good-actors",
+            },
         networks: [
           { name: network.name, aliases: [alias] },
           ...(outbound === undefined ? [] : [{ name: outbound.name }]),
@@ -124,6 +125,7 @@ export const CrowdSec = (id: string, props: CrowdSecProps) =>
           { hostPath: data.volume.name, containerPath: "/var/lib/crowdsec/data" },
           // The repo's copy replaces the one in the volume.
           { hostPath: acquis.path, containerPath: "/etc/crowdsec/acquis.yaml", readOnly: true },
+          ...secrets.volumes,
           // The agent reads the containers' logs; without it nothing needs the engine.
           ...(offline
             ? []
@@ -136,7 +138,7 @@ export const CrowdSec = (id: string, props: CrowdSecProps) =>
               ]),
         ],
         // A single mounted file isn't replaced in a running container: a new one replaces the container.
-        labels: { "infra-as-effect.acquis-sha256": acquis.sha256 },
+        labels: { "infra-as-effect.acquis-sha256": acquis.sha256, ...secrets.labels },
         healthcheck: {
           cmd: ["CMD", "cscli", "lapi", "status"],
           interval: "15 seconds",
