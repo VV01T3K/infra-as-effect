@@ -23,6 +23,17 @@ record the new reason here.
 
 ## Providers
 
+- **Credentials from outside the stack come from a lazy `Credentials` service** (2026-12-06; audit). Cloudflare,
+  OpenBao, Technitium and UniFi each take a `Credentials` service whose value is an effect, run only when a call needs
+  it (`yield* yield* Credentials`), as Alchemy's packages and Distilled's SDKs (Proxmox) do: building the providers
+  never reads them, and a stack that never calls one (UniFi's local mode) gives it `Effect.die`. Forgejo's
+  administrator is made by the stack's own Forgejo, so it stays a prop of every Forgejo resource, which orders each
+  after the Forgejo it names.
+- **Distilled calls retry with Alchemy's `DeployRetry.policy`** (2026-12-06; audit U1), on every SDK that has a
+  `Retry` service (Cloudflare, Forgejo, UniFi). UniFi's leaves out a refused certificate pin, refused again on every
+  attempt, and never retries a create (owner): router objects carry no tags, so a create sent again after its answer
+  was lost would make a second object that the state never records. Proxmox's and Technitium's clients have no retry
+  service.
 - **An attribute dependents wait on is not stable** (2026-12-06). Components order their steps through attributes:
   a file names the package's `host`, so it is written after it; an ACL names its user's `userid`. Alchemy hands an
   attribute a resource marks stable to its dependents as a plain value, with no edge to wait on: when a package and
@@ -44,8 +55,8 @@ record the new reason here.
 
 - **Only `Forgejo.Instance` waits for Forgejo** (2026-12-06, owner; audit F2). Its `reconcile` polls the health
   check, and again for each new container (`revision`). The other resources take a connection that depends on it and
-  fail at once when Forgejo doesn't answer, so a Forgejo that went down mid-deploy fails the deploy instead of holding
-  every resource for minutes. Plans and deletes don't wait either.
+  fail when Forgejo doesn't answer, after only the client's deploy retries (some 20 seconds), so a Forgejo that went
+  down mid-deploy fails the deploy instead of holding every resource for minutes. Plans and deletes don't wait either.
 
 ## Tests
 

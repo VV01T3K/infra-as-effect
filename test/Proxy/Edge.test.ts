@@ -21,11 +21,11 @@ import * as Cloudflare from "../../src/providers/Cloudflare/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
 import * as Fake from "../providers/Cloudflare/Fake.ts";
 
-const connection = Deferred.makeUnsafe<Cloudflare.CloudflareConnection["Service"]>();
+const connection = Deferred.makeUnsafe<Cloudflare.Connection>();
 
 const { test, beforeAll } = Test.make({
   providers: Cloudflare.providers().pipe(
-    Layer.provide(Layer.effect(Cloudflare.CloudflareConnection, Deferred.await(connection))),
+    Layer.provide(Layer.succeed(Cloudflare.Credentials, Deferred.await(connection))),
   ),
 });
 

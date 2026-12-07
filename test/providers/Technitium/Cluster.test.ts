@@ -25,10 +25,10 @@ const { test, beforeAll } = Test.make({
   providers: Technitium.providers().pipe(
     Layer.provide(
       Layer.mergeAll(
-        Layer.succeed(Technitium.Login, {
-          username: Nodes.username,
-          password: Redacted.make(password),
-        }),
+        Layer.succeed(
+          Technitium.Credentials,
+          Effect.succeed({ username: Nodes.username, password: Redacted.make(password) }),
+        ),
         Layer.effect(
           FetchHttpClient.RequestInit,
           Effect.map(Deferred.await(ca), Nodes.requestInit),

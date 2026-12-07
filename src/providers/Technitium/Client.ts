@@ -1,6 +1,5 @@
 import * as Technitium from "@distilled.cloud/technitium";
 import * as User from "@distilled.cloud/technitium/user";
-import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
@@ -9,21 +8,13 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Str from "effect/String";
+import { Credentials } from "./Credentials.ts";
 import { NodeUnreachable, TechnitiumForbidden, TechnitiumRequestFailed } from "./Errors.ts";
-
-/**
- * The administrator the resources log in as, on every node. A new node must start with the same password
- * (`DNS_SERVER_ADMIN_PASSWORD`): joining replaces its users with the primary's.
- */
-export class Login extends Context.Service<
-  Login,
-  { readonly username: string; readonly password: Redacted.Redacted }
->()("infra-as-effect/providers/Technitium/Client/Login") {}
 
 export type NodeError = NodeUnreachable | TechnitiumForbidden | TechnitiumRequestFailed;
 
 /** What a call to a node needs from the stack. */
-export type Requirements = Login | HttpClient.HttpClient;
+export type Requirements = Credentials | HttpClient.HttpClient;
 
 /** How long a call may take before the node counts as not answering. */
 const callTimeout: Duration.Input = "30 seconds";
@@ -105,7 +96,7 @@ export interface Session {
  * loopback address: the session token travels in a header.
  */
 export const session = Effect.fnUntraced(function* (url: string) {
-  const login = yield* Login;
+  const login = yield* yield* Credentials;
   const context = yield* Effect.context<HttpClient.HttpClient>();
   const origin = yield* Technitium.normalizeApiUrl(url).pipe(
     Effect.mapError((error) =>

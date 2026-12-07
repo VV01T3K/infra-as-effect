@@ -1,6 +1,6 @@
 export * from "./Blocklists.ts";
-export { Login } from "./Client.ts";
 export * from "./Cluster.ts";
+export * from "./Credentials.ts";
 export * from "./Errors.ts";
 export * from "./Forwarders.ts";
 export * from "./Providers.ts";

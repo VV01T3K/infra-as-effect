@@ -67,6 +67,8 @@ export interface Stub {
   readonly requests: ReadonlyArray<string>;
   /** The ids of the policies the router has switched off (the in-memory router has no such setting). */
   readonly disabledPolicies: Set<string>;
+  /** Answers the next `count` Integration API requests with 503, as a router that is busy restarting. */
+  readonly unavailable: (count: number) => void;
 }
 
 const siteId = "88f7af54-98f8-306a-a1c7-c9349722b1f6";
@@ -383,6 +385,7 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
   const sessions = new Map<string, string>();
   const requests: Array<string> = [];
   const disabledPolicies = new Set<string>();
+  let unavailable = 0;
 
   const withZone = (network: Stored<NetworkSpec>) =>
     networkJson(network, zoneOfNetwork(router, network.id));
@@ -470,6 +473,10 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
     }
     if (request.headers.get("x-api-key") !== apiKey) {
       return integrationError(401, "Unauthorized", "invalid API key", path);
+    }
+    if (unavailable > 0) {
+      unavailable -= 1;
+      return integrationError(503, "ServiceUnavailable", "restarting", path);
     }
     const parts = Arr.filter(Str.split("/")(Str.slice(prefix.length)(path)), Str.isNonEmpty);
     if (parts.length === 1 && parts[0] === "sites") {
@@ -603,6 +610,9 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
     password,
     requests,
     disabledPolicies,
+    unavailable: (count) => {
+      unavailable = count;
+    },
   };
   return stub;
 });

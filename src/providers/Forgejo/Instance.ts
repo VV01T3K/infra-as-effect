@@ -26,9 +26,9 @@ export interface InstanceAttributes {
 
 /**
  * Forgejo, up: ready once it answers its health check and the administrator logs in. It makes and removes nothing.
- * The only wait for Forgejo: the other Forgejo resources fail at once when it doesn't answer, so give them a
- * connection that depends on this resource. What depends on Forgejo without this provider (OpenBao fetching its
- * job-token keys) waits on it too.
+ * The only wait for Forgejo: the other Forgejo resources fail when it doesn't answer (after the client's few
+ * retries), so give them a connection that depends on this resource. What depends on Forgejo without this provider
+ * (OpenBao fetching its job-token keys) waits on it too.
  *
  * @example
  * ```typescript

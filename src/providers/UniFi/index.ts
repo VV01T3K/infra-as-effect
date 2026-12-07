@@ -1,3 +1,4 @@
+export * from "./Credentials.ts";
 export * from "./Errors.ts";
 export * as Fake from "./Fake.ts";
 export * from "./FirewallPolicy.ts";
@@ -7,4 +8,3 @@ export { LocalRouterOptions } from "./Local.ts";
 export * from "./Network.ts";
 export { publicKeySha256 } from "./Pin.ts";
 export * from "./Providers.ts";
-export { RouterConnection } from "./Router.ts";

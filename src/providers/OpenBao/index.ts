@@ -1,5 +1,6 @@
 export * from "./AppRole.ts";
 export * from "./Client.ts";
+export * from "./Credentials.ts";
 export * from "./Errors.ts";
 export * from "./JwtAuth.ts";
 export * from "./JwtRole.ts";

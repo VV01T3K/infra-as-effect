@@ -25,7 +25,7 @@ const liveClient = live(FixedClientProvider);
 const localClient = local(FixedClientProvider);
 
 /**
- * Registers the UniFi providers: `alchemy deploy` calls the router at the stack's `RouterConnection`; `alchemy dev`
+ * Registers the UniFi providers: `alchemy deploy` calls the router the stack's `Credentials` name; `alchemy dev`
  * changes the in-memory router of `LocalRouterOptions`.
  */
 export const providers = () =>

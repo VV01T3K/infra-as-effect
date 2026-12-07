@@ -1,3 +1,5 @@
+import { Retry } from "@distilled.cloud/forgejo/Retry";
+import * as DeployRetry from "alchemy/DeployRetry";
 import * as Provider from "alchemy/Provider";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
@@ -27,4 +29,6 @@ export const providers = () =>
       ),
     ),
     Layer.provide(FetchHttpClient.layer),
+    // Merged: the calls run in the stack's context.
+    Layer.provideMerge(Layer.succeed(Retry, DeployRetry.policy)),
   );

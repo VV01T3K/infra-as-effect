@@ -1,6 +1,8 @@
 // Networks, zones and policies through the Integration API; clients through the classic API, since the Integration
 // API cannot set a fixed address. Both trust only the pinned certificate (Pin.ts).
 import * as Unifi from "@distilled.cloud/unifi";
+import { type Policy, Retry } from "@distilled.cloud/unifi/Retry";
+import * as DeployRetry from "alchemy/DeployRetry";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -16,6 +18,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
+import { Credentials } from "./Credentials.ts";
 import {
   RouterCertificateRefused,
   RouterConflict,
@@ -33,7 +36,6 @@ import {
   type NetworkSpec,
   type PolicySpec,
   Router,
-  RouterConnection,
   type Stored,
   type ZoneSpec,
 } from "./Router.ts";
@@ -48,6 +50,24 @@ const reasonOf = (error: unknown): string => {
   }
   return String(error);
 };
+
+/** Whether a call failed on the pin: Effect's HTTP client puts the TLS failure under its transport error. */
+const isRefusedPin = (error: unknown): boolean =>
+  HttpClientError.isHttpClientError(error) &&
+  error.reason instanceof HttpClientError.TransportError &&
+  isCertificateFailure(error.reason.cause);
+
+/**
+ * A call's retries: Alchemy's deploy retries, except a refused pin (refused again on every attempt), and none for a
+ * call that is not idempotent: a create sent again after its answer was lost would make a second object.
+ */
+const retryPolicy = (idempotent: boolean): Policy =>
+  idempotent
+    ? (lastError) => ({
+        ...DeployRetry.policy(lastError),
+        while: (error) => DeployRetry.isTransient(error) && !isRefusedPin(error),
+      })
+    : { while: () => false };
 
 /** Deleting what is gone already is done. */
 const ignoreNotFound = <A, E, R>(
@@ -470,57 +490,79 @@ const single = (
 
 // ---------------------------------------------------------------------------------------------------------------
 
-export const LiveRouter: Layer.Layer<Router, never, RouterConnection> = Layer.effect(
+export const LiveRouter: Layer.Layer<Router, never, Credentials> = Layer.effect(
   Router,
   Effect.gen(function* () {
-    const connection = yield* RouterConnection;
-    const url = Str.replace(/\/+$/, "")(connection.url);
-    const site = connection.site ?? "default";
-    const fetch = pinnedFetch(connection.certificate);
-    const console = Unifi.ConsoleLocation.local(url);
-    // The HTTP client and the API key, built once for every call.
-    const services = yield* Layer.build(
-      Layer.mergeAll(
-        FetchHttpClient.layer,
-        Unifi.fromApiKey({ apiKey: connection.apiKey, console }),
-      ),
-      // Refused only for an address that is no host: a mistake in the stack's code, not something to handle.
-    ).pipe(Effect.orDie);
-    const http = Context.get(services, HttpClient.HttpClient);
+    const credentials = yield* Credentials;
+    const scope = yield* Effect.scope;
+    // The connection, the HTTP client and the API key: made on the first call, then used by every call.
+    const connected = yield* Effect.cached(
+      Effect.gen(function* () {
+        const connection = yield* credentials;
+        const url = Str.replace(/\/+$/, "")(connection.url);
+        const services = yield* Layer.buildWithScope(
+          Layer.mergeAll(
+            FetchHttpClient.layer,
+            Unifi.fromApiKey({
+              apiKey: connection.apiKey,
+              console: Unifi.ConsoleLocation.local(url),
+            }),
+          ),
+          scope,
+          // Refused only for an address that is no host: a mistake in the stack's code, not something to handle.
+        ).pipe(Effect.orDie);
+        return {
+          url,
+          site: connection.site ?? "default",
+          login: connection.login,
+          fetch: pinnedFetch(connection.certificate),
+          services,
+          http: Context.get(services, HttpClient.HttpClient),
+        };
+      }),
+    );
 
-    /** Runs a call on the pinned connection, with the API key; its failure is one of the router's errors. */
+    /**
+     * Runs a call on the pinned connection, with the API key; its failure is one of the router's errors. A create
+     * (a POST) is not `idempotent`.
+     */
     const call = <A>(
       operation: string,
       effect: Effect.Effect<A, unknown, Unifi.ApiKey | Unifi.Console | HttpClient.HttpClient>,
+      options: { readonly idempotent: boolean } = { idempotent: true },
     ): Effect.Effect<A, RouterError> =>
-      effect.pipe(
-        Effect.timeout(callTimeout),
-        // A deploy plans again on failure: the client retrying a refused pin or a 4xx would only delay that.
-        Unifi.Retry.none,
-        Effect.provide(services),
-        Effect.provideService(FetchHttpClient.Fetch, fetch),
-        Effect.mapError(routerError(url, operation)),
+      Effect.flatMap(connected, ({ url, services, fetch }) =>
+        effect.pipe(
+          Effect.timeout(callTimeout),
+          Effect.provideService(Retry, retryPolicy(options.idempotent)),
+          Effect.provide(services),
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
+          Effect.mapError(routerError(url, operation)),
+        ),
       );
 
     /** The Integration API's id of the site; its classic name is `site`. */
     const siteId = yield* Effect.cached(
-      call("listing the sites", Unifi.getSiteOverviewPage.items({}).pipe(Stream.runCollect)).pipe(
-        Effect.flatMap((sites) =>
-          Option.match(
-            Arr.findFirst(sites, (item) => item.internalReference === site),
-            {
-              onNone: () =>
-                Effect.fail(
-                  RouterRequestFailed.make({
-                    operation: "listing the sites",
-                    reason: `no site ${site}`,
-                  }),
-                ),
-              onSome: (found) => Effect.succeed(found.id),
-            },
-          ),
-        ),
-      ),
+      Effect.gen(function* () {
+        const { site } = yield* connected;
+        const sites = yield* call(
+          "listing the sites",
+          Unifi.getSiteOverviewPage.items({}).pipe(Stream.runCollect),
+        );
+        return yield* Option.match(
+          Arr.findFirst(sites, (item) => item.internalReference === site),
+          {
+            onNone: () =>
+              Effect.fail(
+                RouterRequestFailed.make({
+                  operation: "listing the sites",
+                  reason: `no site ${site}`,
+                }),
+              ),
+            onSome: (found) => Effect.succeed(found.id),
+          },
+        );
+      }),
     );
 
     const gatewayDetails = (siteIdValue: string, networkId: string, name: string) =>
@@ -563,6 +605,7 @@ export const LiveRouter: Layer.Layer<Router, never, RouterConnection> = Layer.ef
           const created = yield* call(
             `creating network ${spec.name}`,
             Unifi.createNetwork({ siteId: id, body: networkBody(spec, undefined) }),
+            { idempotent: false },
           );
           return networkOf(created);
         }),
@@ -605,6 +648,7 @@ export const LiveRouter: Layer.Layer<Router, never, RouterConnection> = Layer.ef
               name: spec.name,
               networkIds: [...spec.networkIds],
             }),
+            { idempotent: false },
           );
           return zoneOf(created);
         }),
@@ -647,6 +691,7 @@ export const LiveRouter: Layer.Layer<Router, never, RouterConnection> = Layer.ef
           const created = yield* call(
             `creating firewall policy ${spec.name}`,
             Unifi.createFirewallPolicy({ siteId: id, ...policyBody(spec, undefined) }),
+            { idempotent: false },
           );
           return policyOf(created);
         }),
@@ -685,27 +730,30 @@ export const LiveRouter: Layer.Layer<Router, never, RouterConnection> = Layer.ef
       { readonly status: number; readonly body: unknown; readonly headers: Record<string, string> },
       RouterError
     > =>
-      http.execute(request).pipe(
-        Effect.flatMap((response) =>
-          response.json.pipe(
-            Effect.orElseSucceed((): unknown => undefined),
-            Effect.map((body) => ({ status: response.status, body, headers: response.headers })),
+      Effect.flatMap(connected, ({ url, http, fetch }) =>
+        http.execute(request).pipe(
+          Effect.flatMap((response) =>
+            response.json.pipe(
+              Effect.orElseSucceed((): unknown => undefined),
+              Effect.map((body) => ({ status: response.status, body, headers: response.headers })),
+            ),
           ),
+          Effect.timeout(callTimeout),
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
+          Effect.mapError(routerError(url, operation)),
         ),
-        Effect.timeout(callTimeout),
-        Effect.provideService(FetchHttpClient.Fetch, fetch),
-        Effect.mapError(routerError(url, operation)),
       );
 
     const session = yield* Effect.cached(
       Effect.gen(function* () {
         const operation = "logging in";
+        const { url, login } = yield* connected;
         const answer = yield* classic(
           operation,
           HttpClientRequest.post(`${url}/api/auth/login`).pipe(
             HttpClientRequest.bodyJsonUnsafe({
-              username: connection.login.username,
-              password: Redacted.value(connection.login.password),
+              username: login.username,
+              password: Redacted.value(login.password),
               remember: false,
             }),
           ),
@@ -735,6 +783,7 @@ export const LiveRouter: Layer.Layer<Router, never, RouterConnection> = Layer.ef
       body?: unknown,
     ) =>
       Effect.gen(function* () {
+        const { url, site } = yield* connected;
         const { cookie, csrf } = yield* session;
         const base = HttpClientRequest.make(method)(
           `${url}/proxy/network/api/s/${site}/${path}`,

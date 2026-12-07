@@ -124,7 +124,7 @@ const attributesOf = (props: ZoneProps): ZoneAttributes => ({ name: props.name, 
 export const ZoneProvider = Provider.effect(
   Zone,
   Effect.gen(function* () {
-    // Calls run with the Login and HTTP client the stack provides when it builds the providers.
+    // Calls run with the credentials and HTTP client the stack provides when it builds the providers.
     const context = yield* Effect.context<Requirements>();
     return Zone.Provider.of({
       list: () => Effect.succeed([]),

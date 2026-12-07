@@ -6,16 +6,16 @@ import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import type * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Str from "effect/String";
-import { Login, type NodeError, type Requirements, session, type Session } from "./Client.ts";
+import { type NodeError, type Requirements, session, type Session } from "./Client.ts";
+import { Credentials } from "./Credentials.ts";
 import {
   ClusterDomainImmutable,
   ClusterZoneExists,
@@ -119,7 +119,7 @@ export const ClusterOptions = Context.Reference<ClusterOptions>(
 );
 
 /** How often a deploy asks a node that does not answer again. */
-const readyPollMillis = 2_000;
+const readyPoll = "2 seconds";
 /** How long joining, promoting and leaving may take: the node talks to the primary meanwhile. */
 const clusterCallTimeout = "2 minutes";
 
@@ -388,46 +388,40 @@ const withSession = <A, E, R>(node: ClusterNode, use: (api: Session) => Effect.E
 export const ClusterProvider = Provider.effect(
   Cluster,
   Effect.gen(function* () {
-    // Calls run with the Login and HTTP client the stack provides when it builds the providers.
+    // Calls run with the credentials and HTTP client the stack provides when it builds the providers.
     const context = yield* Effect.context<Requirements>();
-    const readyTimeoutMillis = Duration.toMillis((yield* ClusterOptions).readyTimeout);
+    const { readyTimeout } = yield* ClusterOptions;
 
     /**
      * Observes the nodes until every one answers, or until only the primary does not and `promote` names another
      * node (then waiting is what `promote` says not to do), or until the wait is over.
      */
-    const observeWhenReady = Effect.fnUntraced(function* (
-      props: ClusterProps,
-      last: string | undefined,
-    ) {
-      const deadline = (yield* Clock.currentTimeMillis) + readyTimeoutMillis;
-      const attempt: Effect.Effect<
-        Assessment,
-        Effect.Error<ReturnType<typeof assess>> | NodeError | NodeNameMismatch,
-        Login | HttpClient.HttpClient
-      > = Effect.gen(function* () {
-        const assessment = yield* observeAll(props).pipe(
-          Effect.flatMap((observations) => assess(props, observations, last)),
-        );
-        // With `promote` set, the nodes being recovered are not waited for: only the one to promote.
-        const waitingFor = Arr.filter(
+    const observeWhenReady = (props: ClusterProps, last: string | undefined) => {
+      // With `promote` set, the nodes being recovered are not waited for: only the one to promote.
+      const waitingFor = (assessment: Assessment) =>
+        Arr.filter(
           assessment.unreachable,
           (observation) => props.promote === undefined || props.promote === observation.node.name,
         );
-        if (waitingFor.length === 0 || (yield* Clock.currentTimeMillis) >= deadline) {
-          return assessment;
-        }
-        yield* Effect.logInfo(
-          `waiting for ${Arr.join(
-            Arr.map(waitingFor, (observation) => observation.node.name),
-            ", ",
-          )} to answer`,
-        );
-        yield* Effect.sleep(readyPollMillis);
-        return yield* attempt;
-      });
-      return yield* attempt;
-    });
+      return observeAll(props).pipe(
+        Effect.flatMap((observations) => assess(props, observations, last)),
+        Effect.repeat({
+          schedule: Schedule.spaced(readyPoll).pipe(Schedule.upTo({ duration: readyTimeout })),
+          // Asked only while the wait is not over, so the log says what the next wait is for.
+          while: (assessment) => {
+            const nodes = waitingFor(assessment);
+            return nodes.length === 0
+              ? Effect.succeed(false)
+              : Effect.logInfo(
+                  `waiting for ${Arr.join(
+                    Arr.map(nodes, (observation) => observation.node.name),
+                    ", ",
+                  )} to answer`,
+                ).pipe(Effect.as(true));
+          },
+        }),
+      );
+    };
 
     /** The zones the primary's cluster serves: the domain's zone, the catalog, and every zone the catalog lists. */
     const clusterZones = Effect.fnUntraced(function* (props: ClusterProps, primary: Session) {
@@ -487,7 +481,7 @@ export const ClusterProvider = Provider.effect(
       yield* Effect.logInfo(`${node.name} joins the cluster of ${primary.node.name}`);
       yield* withSession(node, (api) =>
         Effect.gen(function* () {
-          const credentials = yield* Login;
+          const credentials = yield* yield* Credentials;
           yield* api.call(
             `joining the cluster of ${primary.node.name}`,
             Admin.initializeAndJoinCluster({

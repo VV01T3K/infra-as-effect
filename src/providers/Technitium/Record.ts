@@ -114,7 +114,7 @@ const observeRecord = Effect.fnUntraced(function* (api: Session, record: RecordA
 export const RecordProvider = Provider.effect(
   Record,
   Effect.gen(function* () {
-    // Calls run with the Login and HTTP client the stack provides when it builds the providers.
+    // Calls run with the credentials and HTTP client the stack provides when it builds the providers.
     const context = yield* Effect.context<Requirements>();
     return Record.Provider.of({
       list: () => Effect.succeed([]),

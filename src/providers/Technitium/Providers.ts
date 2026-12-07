@@ -8,7 +8,7 @@ import { Zone, ZoneProvider } from "./Zone.ts";
 
 export class Providers extends Provider.ProviderCollection<Providers>()("Technitium") {}
 
-/** Registers the Technitium providers. They call each node with the stack's `Login` and HTTP client. */
+/** Registers the Technitium providers. They call each node with the stack's `Credentials` and HTTP client. */
 export const providers = () =>
   Layer.effect(
     Providers,

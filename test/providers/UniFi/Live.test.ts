@@ -7,6 +7,7 @@ import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Record from "effect/Record";
@@ -20,13 +21,13 @@ import { scenarios } from "./scenarios.ts";
 import * as Stub from "./Stub.ts";
 
 const router = Refusing.make();
-const connection = Deferred.makeUnsafe<UniFi.RouterConnection["Service"]>();
+const connection = Deferred.makeUnsafe<UniFi.Connection>();
 
 const { test, beforeAll } = Test.make({
   providers: UniFi.providers().pipe(
     Layer.provide(
       Layer.mergeAll(
-        Layer.effect(UniFi.RouterConnection, Deferred.await(connection)),
+        Layer.succeed(UniFi.Credentials, Deferred.await(connection)),
         // The live providers reach the in-memory router only through the stub; this one is never used.
         Layer.succeed(UniFi.LocalRouterOptions, { router: UniFi.Fake.make() }),
       ),
@@ -34,7 +35,7 @@ const { test, beforeAll } = Test.make({
   ),
 });
 
-const connectionTo = (stub: Stub.Stub, certificate: string): UniFi.RouterConnection["Service"] => ({
+const connectionTo = (stub: Stub.Stub, certificate: string): UniFi.Connection => ({
   url: stub.url,
   certificate,
   apiKey: Redacted.make(stub.apiKey),
@@ -60,12 +61,12 @@ const actions = (plan: Plan.Plan) =>
 
 /** The live router over `connection`, for one call. */
 const withRouter = <A, E>(
-  service: UniFi.RouterConnection["Service"],
+  service: UniFi.Connection,
   use: (live: Router["Service"]) => Effect.Effect<A, E>,
 ) =>
   Effect.gen(function* () {
     const context = yield* Layer.build(
-      LiveRouter.pipe(Layer.provide(Layer.succeed(UniFi.RouterConnection, service))),
+      LiveRouter.pipe(Layer.provide(Layer.succeed(UniFi.Credentials, Effect.succeed(service)))),
     );
     return yield* use(Context.get(context, Router));
   }).pipe(Effect.scoped);
@@ -85,10 +86,13 @@ test(
     const impostorCertificate = yield* Stub.makeCertificate();
     yield* Effect.gen(function* () {
       const impostor = yield* Stub.serve(UniFi.Fake.make(), impostorCertificate);
-      const refused = yield* Effect.flip(
-        withRouter(connectionTo(impostor, certificate.certificate), (live) => live.networks.list),
-      );
+      const [took, refused] = yield* withRouter(
+        connectionTo(impostor, certificate.certificate),
+        (live) => live.networks.list,
+      ).pipe(Effect.flip, Effect.timed);
       expect(refused).toBeInstanceOf(UniFi.RouterCertificateRefused);
+      // Not retried: Alchemy's policy would back off for some 20 seconds first.
+      expect(took.pipe(Duration.toSeconds)).toBeLessThan(5);
       const login = yield* Effect.flip(
         withRouter(connectionTo(impostor, certificate.certificate), (live) => live.clients.list),
       );
@@ -114,6 +118,44 @@ test(
     expect(insecure).toBeInstanceOf(UniFi.RouterCertificateRefused);
     expect(String(insecure)).toContain("is not HTTPS");
     expect(stub.requests.length).toBe(before);
+  }),
+);
+
+test(
+  "retries a busy router as Alchemy's deploys do",
+  Effect.gen(function* () {
+    const { stub, certificate } = yield* fixture;
+    stub.unavailable(1);
+    const before = stub.requests.length;
+    const networks = yield* withRouter(
+      connectionTo(stub, certificate.certificate),
+      (live) => live.networks.list,
+    );
+    expect(networks.length).toBeGreaterThan(0);
+    // The site list was asked twice: answered 503, then asked again.
+    expect(stub.requests.slice(before, before + 2)).toEqual([
+      "GET /proxy/network/integration/v1/sites",
+      "GET /proxy/network/integration/v1/sites",
+    ]);
+  }),
+);
+
+test(
+  "never sends a create twice: a busy router fails it at once",
+  Effect.gen(function* () {
+    const { stub, certificate } = yield* fixture;
+    const before = stub.requests.length;
+    const refused = yield* withRouter(connectionTo(stub, certificate.certificate), (live) =>
+      Effect.gen(function* () {
+        // The site's id first, so the 503 lands on the create.
+        yield* live.zones.list;
+        stub.unavailable(1);
+        return yield* live.zones.create({ name: "Busy", networkIds: [] }).pipe(Effect.flip);
+      }),
+    );
+    expect(refused).toBeInstanceOf(UniFi.RouterRequestFailed);
+    const sent = Arr.filter(stub.requests.slice(before), Str.startsWith("POST "));
+    expect(sent).toHaveLength(1);
   }),
 );
 

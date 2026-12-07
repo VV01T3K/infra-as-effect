@@ -307,7 +307,8 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
         ),
         revision: container.id,
       });
-      // After `up`: the Forgejo resources fail at once when Forgejo doesn't answer, so they wait for it here.
+      // After `up`: the Forgejo resources fail when Forgejo doesn't answer (after the client's few retries), so they
+      // wait for it here.
       const connection = Output.all(up.url, value("adminPassword")).pipe(
         Output.map(([, password]) => login(password)),
       );

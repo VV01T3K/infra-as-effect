@@ -11,6 +11,7 @@ import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import { Credentials } from "./Credentials.ts";
 import {
   type OpenBaoError,
   OpenBaoForbidden,
@@ -18,18 +19,6 @@ import {
   OpenBaoRequestFailed,
   OpenBaoUnexpectedResponse,
 } from "./Errors.ts";
-
-export interface Connection {
-  /** OpenBao's address, as `https://<host>:8200` (`http://` only for a dev server). */
-  readonly address: string;
-  /** The token every call sends: a scoped login's, never a root token. Never written to state. */
-  readonly token: Redacted.Redacted;
-}
-
-/** The connection the next call uses. An effect, so a stack can log in, renew or switch tokens between calls. */
-export class Credentials extends Context.Service<Credentials, Effect.Effect<Connection>>()(
-  "infra-as-effect/providers/OpenBao/Client/Credentials",
-) {}
 
 export type Method = "GET" | "POST" | "PUT" | "DELETE";
 
