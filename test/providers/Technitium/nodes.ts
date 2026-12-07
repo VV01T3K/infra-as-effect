@@ -128,9 +128,13 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
   /** Declares the network and every server in `servers`. */
   const declare = Ref.get(servers).pipe(
     Effect.flatMap((all) =>
-      stack.deploy(
+      stack.deployOnSubnet((subnet) =>
         Effect.gen(function* () {
-          const bridge = yield* Docker.Network("network", { name: network, internal: true });
+          const bridge = yield* Docker.Network("network", {
+            name: network,
+            internal: true,
+            ipam: { config: [{ subnet }] },
+          });
           yield* Effect.forEach(
             all,
             (server) =>

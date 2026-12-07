@@ -52,7 +52,10 @@ record the new reason here.
 - **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
   a load of 25 on the development laptop; two at once swap and time out. Agents sharing a computer run at most one
   focused test file each while another check runs. No lock enforces it: a broken overlap only fails, and is re-run.
-
+- **Fixture networks take a /27 of 172.16.0.0/16** (2026-12-06). Docker's default pools hold about 30 networks on an
+  engine, in /16 and /20 blocks, and two runs' fixtures on one engine need more at once. 172.16.0.0/16 is outside
+  those pools and unused by the lab. A stack starts at a slot hashed from the checkout's id and its name and takes
+  the next one while Docker answers that another network holds it (`test/fixtures/Stack.ts`).
 - **Fixtures' containers and networks are owned by Alchemy state** (2026-12-06, owner; audit F4). Each fixture is a
   named stack in the worktree's `.alchemy` (`test/fixtures/Stack.ts`); the next run of the same name destroys what a
   killed run left, as Alchemy's own durable scratch stacks do. No label sweep and no lock: fixtures that may run at

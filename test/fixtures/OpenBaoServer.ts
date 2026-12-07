@@ -64,9 +64,13 @@ export const make = Effect.fn("OpenBao.make")(
     const network = prefix;
     const name = `${prefix}-server`;
     const stack = yield* FixtureStack.make(`openbao-${options.name}`, Docker.providers());
-    yield* stack.deploy(
+    yield* stack.deployOnSubnet((subnet) =>
       Effect.gen(function* () {
-        const bridge = yield* Docker.Network("network", { name: network, internal: true });
+        const bridge = yield* Docker.Network("network", {
+          name: network,
+          internal: true,
+          ipam: { config: [{ subnet }] },
+        });
         return yield* Docker.Container("server", {
           name,
           image,

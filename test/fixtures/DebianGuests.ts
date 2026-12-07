@@ -29,9 +29,13 @@ export const make = Effect.fn("Debian.make")(
     ]);
 
     const stack = yield* FixtureStack.make(`debian-guests-${options.name}`, Docker.providers());
-    const containers = yield* stack.deploy(
+    const containers = yield* stack.deployOnSubnet((subnet) =>
       Effect.gen(function* () {
-        const bridge = yield* Docker.Network("network", { name: prefix, internal: true });
+        const bridge = yield* Docker.Network("network", {
+          name: prefix,
+          internal: true,
+          ipam: { config: [{ subnet }] },
+        });
         return yield* Effect.forEach(
           Arr.makeBy(options.guests, (index) => index),
           (index) => {

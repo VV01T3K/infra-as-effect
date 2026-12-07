@@ -126,9 +126,13 @@ export const make = Effect.fn("Dev.make")(
         ),
       ),
     );
-    const deployed = yield* stack.deploy(
+    const deployed = yield* stack.deployOnSubnet((subnet) =>
       Effect.gen(function* () {
-        const bridge = yield* Docker.Network("network", { name: network, internal: true });
+        const bridge = yield* Docker.Network("network", {
+          name: network,
+          internal: true,
+          ipam: { config: [{ subnet }] },
+        });
         return yield* Effect.forEach(
           Arr.makeBy(options.guests, (index) => index),
           (index) => {

@@ -4,12 +4,17 @@
 // `scratchStack`), outside a test file.
 import { fileURLToPath } from "node:url";
 import * as Core from "@alchemy.run/test/Core";
+import type { Input } from "alchemy/Input";
 import type { StackServices } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Hash from "effect/Hash";
 import type * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Random from "effect/Random";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Str from "effect/String";
 import * as Owner from "../../src/lib/Owner.ts";
 import { hex } from "./Docker.ts";
 
@@ -42,6 +47,19 @@ export const worktree = Effect.gen(function* () {
     .pipe(Effect.catchReason("PlatformError", "AlreadyExists", () => Effect.void));
   return yield* fs.readLink(file);
 }).pipe(Effect.orDie);
+
+/**
+ * Fixture networks take a /27 of 172.16.0.0/16, outside Docker's default pools: those hold about 30 networks on an
+ * engine, fewer than two runs' fixtures need at once.
+ */
+const subnets = 2048;
+
+/** The `slot`th /27 of 172.16.0.0/16. */
+const subnetAt = (slot: number) => `172.16.${slot >> 3}.${(slot % 8) * 32}/27`;
+
+/** What Docker answers to a network whose subnet another network on the engine holds. */
+const overlaps = (error: FixtureStackError) =>
+  Str.includes("Pool overlaps with other one on this address space")(error.message);
 
 const failed = (name: string, step: string) => (cause: unknown) =>
   FixtureStackError.make({
@@ -90,9 +108,38 @@ export const make = Effect.fn("FixtureStack.make")(function* <ROut>(
   );
   // After this stack's containers, which may mount from a temporary directory.
   yield* Owner.sweep.pipe(Effect.mapError(failed(name, "removing what killed runs left")));
+  const deploy = <A, E>(resources: Effect.Effect<A, E, ROut | StackServices>) =>
+    run("deploying", stack.deploy(resources));
+  // Other checkouts on the engine take subnets too, so the first one free is taken, starting where this checkout's
+  // stack of this name starts; Docker refuses a subnet another network holds. Kept for the stack's later deploys.
+  const subnet = yield* Ref.make(Option.none<string>());
+  const first = (Hash.string(`${yield* worktree}/${name}`) >>> 0) % subnets;
+  const deployOnSubnet = <A, E>(
+    resources: (subnet: string) => Effect.Effect<A, E, ROut | StackServices>,
+  ) => {
+    const attempt = (tried: number): Effect.Effect<Input.Resolve<A>, FixtureStackError> => {
+      const candidate = subnetAt((first + tried) % subnets);
+      return deploy(resources(candidate)).pipe(
+        Effect.tap(() => Ref.set(subnet, Option.some(candidate))),
+        Effect.catchIf(
+          (error) => overlaps(error) && tried + 1 < subnets,
+          () => attempt(tried + 1),
+        ),
+      );
+    };
+    return Ref.get(subnet).pipe(
+      Effect.flatMap(
+        Option.match({ onSome: (kept) => deploy(resources(kept)), onNone: () => attempt(0) }),
+      ),
+    );
+  };
   return {
     directory,
-    deploy: <A, E>(resources: Effect.Effect<A, E, ROut | StackServices>) =>
-      run("deploying", stack.deploy(resources)),
+    deploy,
+    /**
+     * Deploys `resources`, giving their Docker network a subnet no other network on the engine holds: a /27 of
+     * 172.16.0.0/16, the same for every deploy of the stack.
+     */
+    deployOnSubnet,
   };
 });
