@@ -23,6 +23,17 @@ record the new reason here.
 
 ## Providers
 
+- **Docker engine hosts allow 64 SSH sessions per connection** (2026-12-07, owner). The Docker providers reach an
+  engine as Docker documents it, `DOCKER_HOST=ssh://`, over the `SshClient`'s ControlMaster connection; each dial of
+  the Docker CLI is one session on it, beside the client's own commands (at most 10). sshd's default `MaxSessions` of 10
+  refused sessions ("Session open refused by peer"): a plan reads every resource at once, so a host's Docker resources
+  each hold a session together. Measured on the Proxy test's guest with the limit lifted: 18 at once, one per Docker
+  resource on that engine (6 containers, 6 networks, 6 images). 64 leaves room for the client's 10 and 54 Docker
+  resources, three times that stack; a session costs a process on each end. The dev guest's `sshd_config` sets it, and
+  the lab's Docker engine guests need the same line before their first plan over SSH. Rejected: forwarding the engine's socket instead (relied on
+  undocumented `PermitOpen` behaviour), a limiter in the tests (the Docker CLI's sessions bypass our client, and deploys
+  would still fail), a second master connection for Docker (the Docker CLI alone held 15 sessions at once, past 10 on
+  any one connection).
 - **Credentials from outside the stack come from a lazy `Credentials` service** (2026-12-06; audit). Cloudflare,
   OpenBao, Technitium and UniFi each take a `Credentials` service whose value is an effect, run only when a call needs
   it (`yield* yield* Credentials`), as Alchemy's packages and Distilled's SDKs (Proxmox) do: building the providers

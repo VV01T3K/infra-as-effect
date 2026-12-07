@@ -16,3 +16,6 @@ Subsystem sftp internal-sftp
 # Tests refuse logins on purpose, all from this computer: sshd answers each one with its refusal instead of
 # turning the next attempts into connection resets.
 PerSourcePenalties no
+# Docker engine hosts carry more sessions on one connection than sshd's default 10: the Docker CLI (DOCKER_HOST=ssh://)
+# opens one per dial over the client's ControlMaster connection, beside the client's own commands (docs/decisions.md).
+MaxSessions 64

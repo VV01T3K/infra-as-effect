@@ -268,7 +268,8 @@ removal policy says destroy.
 
 **Docker over SSH:** Alchemy's `Docker.Context` with `host=ssh://root@<guest>`, using the SSH transport's
 certificate and `known_hosts`. The Docker CLI runs `ssh` from `PATH`, so the providers put a wrapper first on it
-that runs ssh with the transport's config; Docker's commands then share the transport's connection to the guest.
+that runs ssh with the transport's config; Docker's commands then share the transport's connection to the guest,
+so Docker engine hosts set sshd's `MaxSessions 64` (docs/decisions.md).
 Guests have no registry: `LoadedImage` copies an image from this computer (`docker save`, `docker load` over the
 same connection) under a reference of its own, and removes it with the resource.
 

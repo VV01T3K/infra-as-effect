@@ -76,7 +76,10 @@ export interface Output {
 /** How long a host may take to accept a new connection. */
 const connectTimeout = "10 seconds";
 
-/** Sessions one connection carries at once: sshd's default `MaxSessions`. A command past it would connect anew. */
+/**
+ * The client's own commands at once on one connection: OpenSSH's default `MaxSessions`. Docker
+ * engine hosts allow more, for the Docker CLI's sessions on the same connection (docs/decisions.md).
+ */
 const sessionsPerConnection = 10;
 
 /** ssh's exit code for its own failures; a remote command can exit with it too (ssh(1), "EXIT STATUS"). */
