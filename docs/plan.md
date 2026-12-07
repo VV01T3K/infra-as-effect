@@ -232,7 +232,7 @@ Tailscale SSH.
   Incus is dropped (owner, 2026-12-03): LXC-specific behaviour is tested on real Proxmox in the check stage, and
   nothing gets installed on the owner's laptop. Maybe later for CI only.
 - **check** (before every deploy, also in CI): Proxmox VE in a QEMU VM with KVM, run inside a Docker container
-  (no system QEMU), resumed from a memory snapshot on a throwaway overlay; includes a restore drill from real restic snapshots.
+  (no system QEMU), resumed from a memory snapshot on a throwaway overlay; includes a restore drill from restic snapshots the stage makes of seeded data.
 - **live**: the router, torus and kestrel.
 
 ## Open questions
@@ -263,14 +263,16 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
 3. **The whole lab, locally**: every platform service of the target architecture as a component; the UniFi provider
    (live, and a fake for local stages); OpenBao as the certificate authority and secret store; the Platform stack's
    live stage, for the public apps. Done when one command builds the whole lab from nothing in the check stage,
-   restores real restic snapshots into it, and the services answer.
+   restores restic snapshots of seeded data into it, and the services answer. Real snapshots wait for phase 4
+   (owner, 2026-12-07): reading them means touching the lab.
    Last step, a review before switch-over (owner, 2026-12-03): with the whole lab built, check what each component
    really costs (provider code, workarounds, test time, flakiness, Alchemy engine gaps such as S13/S4), whether the
    components kept on purpose (CrowdSec, PDM, two CI runners, the DNS cluster, apps-proxy) still earn their place,
    and whether the from-nothing build plus restore works without cycles and how long it takes. Not a new rethink:
    decisions are reopened only on that evidence. The owner answers the open questions here.
 4. **Switch over** (live, every step started by the owner and verified live), in order:
-   1. read-only plans against the live machines with adoption, compared with OpenTofu's;
+   1. read-only plans against the live machines with adoption, compared with OpenTofu's; a restore drill in the
+      check stage from a copy of the real restic snapshots on `tank`;
    2. the router by adoption (never destroyed);
    3. rebuild the guests side by side and restore their data; old guests stopped, not destroyed, until the owner's
       yes per guest (rule 7). Never destroyed: the `tank` pool's disks (the backups live there, and there is no
