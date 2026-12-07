@@ -27,6 +27,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@alchemy.run/docker@2.0.0-beta.88": "patches/@alchemy.run%2Fdocker@2.0.0-beta.88.patch",
+  },
   "packages": {
     "@alchemy.run/acme": ["@alchemy.run/acme@2.0.0-beta.88", "", { "dependencies": { "@distilled.cloud/acme": "1.0.0-rc.23" }, "peerDependencies": { "alchemy": "2.0.0-beta.88", "effect": "~4.2.0" } }, "sha512-NqGNJkHllcqmzM0+V8blNavAqOpmaYzO85dGZWXHVeRACSt7BcdtAisTArexTOhtGNWtq8WaWmpBP36SxNNUCA=="],
 

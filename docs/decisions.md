@@ -13,6 +13,12 @@ record the new reason here.
 
 ## Access and secrets
 
+- **Alchemy's Docker provider is patched to log environment names, not values** (2026-12-07, owner). Its run log
+  (`.alchemy/log`) records every deploy at Debug, and the provider logged each container inspect (`Config.Env`) and
+  put swarm `--env NAME=VALUE` arguments in its errors, so secrets passed as environment variables landed there.
+  `patches/@alchemy.run%2Fdocker@*.patch` (`bun patch`, applied on install) writes `NAME=<redacted>` instead
+  (`test/providers/Docker/Environment.test.ts`). An Alchemy upgrade makes the patch again; drop it once Alchemy
+  stops logging environment values.
 - **Services take their secrets as files, never as environment variables** (2026-12-07, owner; replaces "as
   environment variables" of 2026-12-05). Docker recommends files for secrets because they avoid accidental leaks:
   an environment shows in `docker inspect`, passes to every child process and lands in debug dumps (Alchemy's run

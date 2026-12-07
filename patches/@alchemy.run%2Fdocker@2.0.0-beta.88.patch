@@ -1,0 +1,139 @@
+diff --git a/src/Docker.ts b/src/Docker.ts
+index f7dee680f7524311f1cc31549665037975e82475..c404e2aca348e1941a8c4b75d36f4d0fa0224015 100644
+--- a/src/Docker.ts
++++ b/src/Docker.ts
+@@ -710,8 +710,10 @@ const makeDocker = (options: DockerOptions) =>
+     ) =>
+       Effect.gen(function* () {
+         const ambient = yield* DockerEnvironment;
++        // Redacted words reach the child unchanged; errors show `<redacted>`.
++        const words = args.map((arg, i) => (isEnvValue(args, i) ? Redacted.make(arg) : arg));
+         return yield* spawner.spawn(
+-          ChildProcess.make(bin, args, {
++          ChildProcess.make(bin, words, {
+             stdin: "ignore",
+             stdout: "pipe",
+             stderr: "pipe",
+@@ -725,15 +727,17 @@ const makeDocker = (options: DockerOptions) =>
+           Effect.all(
+             {
+               exitCode: child.exitCode,
++              // A command carrying environment values keeps its output out of
++              // the log: the CLI may echo a rejected argument.
+               stdout: child.stdout.pipe(
+                 Stream.decodeText,
+-                tap,
++                carriesEnv(args) ? (stream) => stream : tap,
+                 Stream.mkString,
+                 Effect.map((stdout) => stdout.trim()),
+               ),
+               stderr: child.stderr.pipe(
+                 Stream.decodeText,
+-                tap,
++                carriesEnv(args) ? (stream) => stream : tap,
+                 Stream.mkString,
+                 Effect.map((stderr) => stderr.trim()),
+               ),
+@@ -753,30 +757,31 @@ const makeDocker = (options: DockerOptions) =>
+         Effect.tap((result) => {
+           if (result.exitCode === 0) return Effect.void;
+           const stderr = result.stderr.replace(/^Error response from daemon: /, "");
++          // Nor in its error, quoted, escaped or not. Inspect output holds `Env`.
++          const shown = (text: string) => (carriesEnv(args) ? withheldOutput : text);
+           if (stderr.match(/not found|not known|no such/i)) {
+-            return systemError({ _tag: "NotFound", args, description: stderr });
++            return systemError({ _tag: "NotFound", args, description: shown(stderr) });
+           }
+           if (stderr.match(/already exists/i)) {
+-            return systemError({ _tag: "AlreadyExists", args, description: stderr });
++            return systemError({ _tag: "AlreadyExists", args, description: shown(stderr) });
+           }
+           return systemError({
+             _tag: "Unknown",
+             args,
+-            description: `Command exited with code ${result.exitCode}: ${failureOutput(
+-              stderr,
+-              result.stdout,
++            description: `Command exited with code ${result.exitCode}: ${shown(
++              failureOutput(stderr, isInspect(args) ? "" : result.stdout),
+             )}`,
+           });
+         }),
+         Effect.scoped,
+       );
+ 
++    // Inspect output holds `Env`: it is logged parsed, with the values redacted.
+     const runInspect = <T>(args: Array<string>) =>
+-      run(args).pipe(
+-        Effect.map((result) => {
+-          const [item] = JSON.parse(result.stdout) as T[];
+-          return item;
+-        }),
++      run(args, undefined, (stream) => stream).pipe(
++        Effect.map((result) => JSON.parse(result.stdout) as T[]),
++        Effect.tap((items) => Effect.logDebug(JSON.stringify(items, redactEnv, 4))),
++        Effect.map(([item]) => item as T),
+       );
+ 
+     // Merge `credentials` into the ambient auth config: the process's
+@@ -1243,6 +1248,49 @@ const failureOutput = (stderr: string, stdout: string) => {
+   return output.length > 0 ? output.join("\n") : "the command wrote no output.";
+ };
+ 
++// Patched in infra-as-effect (patches/): Alchemy's run log records every
++// record at Debug and every failure's cause, so environment values (container
++// inspect `Env`, swarm `--env KEY=VALUE` arguments and what the CLI echoes of
++// them) stay out of both, as `KEY=<redacted>`.
++const envFlags = new Set(["--env", "--env-add", "-e"]);
++const attachedEnvFlag = /^(?:--env|--env-add|-e)=/;
++
++/** Whether `args[index]` is a `KEY=VALUE` given to an environment flag, or `--env=KEY=VALUE`. */
++const isEnvValue = (args: ReadonlyArray<string>, index: number) =>
++  attachedEnvFlag.test(args[index]!)
++    ? args[index]!.replace(attachedEnvFlag, "").includes("=")
++    : envFlags.has(args[index - 1] ?? "") && args[index]!.includes("=");
++
++const inspectable = new Set(["container", "image", "volume", "network", "service", "context"]);
++
++/** Whether `args` run an inspect, `[--context X] [object] inspect …`, whose output holds `Env`. */
++const isInspect = (args: ReadonlyArray<string>) => {
++  const words = args[0] === "--context" ? args.slice(2) : args;
++  return words[0] === "inspect" || (inspectable.has(words[0] ?? "") && words[1] === "inspect");
++};
++
++/** Whether `args` hold an environment value. */
++const carriesEnv = (args: ReadonlyArray<string>) => args.some((_, i) => isEnvValue(args, i));
++
++const withheldOutput = "output withheld: the command carries environment values";
++
++const redactEntry = (entry: string) => {
++  const flag = attachedEnvFlag.exec(entry)?.[0] ?? "";
++  const rest = entry.slice(flag.length);
++  return `${flag}${rest.slice(0, rest.indexOf("="))}=<redacted>`;
++};
++
++const redactArgs = (args: ReadonlyArray<string>) =>
++  args.map((arg, i) => (isEnvValue(args, i) ? redactEntry(arg) : arg));
++
++/** `JSON.stringify` replacer: every `Env` list's values redacted. */
++const redactEnv = (key: string, value: unknown) =>
++  key === "Env" && Array.isArray(value)
++    ? value.map((entry) =>
++        typeof entry === "string" && entry.includes("=") ? redactEntry(entry) : entry,
++      )
++    : value;
++
+ /** Constructs a PlatformError from a command execution result. */
+ const systemError = (input: {
+   _tag: SystemErrorTag;
+@@ -1254,8 +1302,8 @@ const systemError = (input: {
+     new SystemError({
+       _tag: input._tag,
+       module: "Docker",
+-      method: input.args.slice(0, 2).join("."),
+-      pathOrDescriptor: input.args.join(" "),
++      method: redactArgs(input.args).slice(0, 2).join("."),
++      pathOrDescriptor: redactArgs(input.args).join(" "),
+       description: input.description,
+       cause: input.cause,
+     }),
