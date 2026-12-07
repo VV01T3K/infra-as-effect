@@ -15,8 +15,10 @@ its `docs/state.md` says what really runs, its `docs/decisions.md` why. Until cu
 - **No Ansible.** In-guest and host setup are Alchemy resources too (see "Host provider").
 - **Local only for now** (owner, 2026-12-02): everything is built and tested against local stages; nothing in
   this repo touches a lab machine until the owner starts the live phases.
-- **Arcane goes away** (owner). Research Cruise gets its own small Alchemy stack in its own repository, deploying
-  to mantis through the Docker provider. Still one owner per thing: that repository owns the app.
+- **Arcane goes away** (owner). The owner's public apps deploy with Alchemy from their own repositories, which say
+  nothing about the lab: an app's stack declares only the app and reads where it goes from the Platform stack at
+  deploy time (owner, 2026-12-06; see "Public apps"). Still one owner per thing: the app's repository owns the app,
+  this one where it runs.
 - **PDM stays**, set up by the Host provider.
 - **Guests stay normal, managed machines**, updating themselves as today. Not immutable/rebuilt-on-change.
 - **Every guest runs an SSH server** (owner; replaces "Guests run no SSH server" in infra-as-script's `decisions.md`): certificates
@@ -41,7 +43,7 @@ These exist only because of the current tools:
 | Python in guests, Ansible's `pct exec` connection | Host provider over SSH |
 | `ops/scripts/ci-apply.sh` allow-list, typing `destroy <n>` | A typed plan policy: resource kinds that are never replaced or destroyed without an explicit flag |
 | ansible-lint, OpenTofu formatting, rendering templates with fake secrets | `tsc` and tests against the dev stage |
-| Arcane | Research Cruise's own stack |
+| Arcane | Each app's own stack, onto the Platform ("Public apps") |
 
 Kept, because they are real needs: Traefik with CrowdSec, OpenBao, Forgejo and its runners, Technitium on two
 guests, Samba, restic backups, smartd and disk alerts, PDM, Renovate, Trivy, Discord alerts, the YubiKeys.
@@ -147,6 +149,63 @@ Set by Forgejo and its runners (phase 3):
 | OpenBao | Mounts, policies, auth roles | OpenBao API | `bao server -dev` container |
 | Forgejo | Users, repos, collaborators, tokens, runner registrations | Forgejo API | Forgejo container |
 
+### Public apps
+
+The owner's public apps deploy with Alchemy from their own repositories, which must not show anything about the lab
+(owner, 2026-12-06). Proved locally in `test/Platform/`; nothing of it runs live yet.
+
+- **The Platform stack** (`Platform`, its handle in `src/Platform/Contract.ts`): per stage, its output is what an app
+  needs: the Docker endpoint (`host=ssh://…`), the network the apps proxy finds apps on, the base domain (an app is
+  `<name>.<domain>`), the scheme visitors use, the settings of every app's Traefik router (as Docker labels take
+  them) and where the apps' secrets are in OpenBao (a kv-v2 path; an app's are at `<path>/<name>`). The values stay
+  here and in the private state store, readable to whoever holds its keys, like the rest of the lab's state (only
+  secrets are sealed with the passphrase); the app's own state holds what it derives from them. The live stage, with
+  mantis's apps-proxy and zoltan's names, comes with the whole lab; `test/Platform/platform.ts` is a stage on this
+  computer (a network and a Traefik routing by labels, as apps-proxy does).
+- **An app's `alchemy.run.ts`** declares only the app: `Platform.app(id, { name, image, port, environment, secrets,
+  volumes })` and `state: Platform.state` (`test/Platform/app/alchemy.run.ts` is a stand-in). The stage decides:
+  at `local`, `dev` or `alchemy dev`'s `dev_<user>` it runs on this computer's Docker, published on 127.0.0.1, its
+  secrets from environment variables of the same names, and never references the Platform. At any other stage it
+  takes `yield* Platform`: the container goes to the Platform's endpoint, joins its network with route labels, and
+  gets its secrets from OpenBao. A stage without a Platform fails the plan, since deploying there is a mistake.
+- **Access comes from where the deploy runs**, never from the app's repository: the state store (`STATE_BUCKET_*`,
+  `ALCHEMY_STATE_PASSPHRASE`; without them `.alchemy` on this computer), the OpenBao token that reads the secrets
+  (`BAO_TOKEN`), and the SSH certificate and `@cert-authority` line the Docker CLI's `ssh` uses for the endpoint.
+- **The contract** (`src/Platform/Contract.ts`) imports nothing of the lab, only the state store
+  (`test/Platform/Contract.test.ts` checks it), so a public repository can use it as a package. How it is published
+  (Forgejo's package registry, or a copy) is decided when the first app uses it.
+
+What Alchemy 2.0.0-beta.88 does here, from its source:
+
+- `yield* Platform` and `Output.stackRef` read the output record that `apply` persisted
+  (`alchemy/src/Apply.ts`, "Persist the stack's evaluated outputs") with `state.getOutput` from the deploying
+  stack's own store (`alchemy/src/Output.ts`, `isStackRefExpr` in `evaluate`): the app needs the same store as the
+  Platform, and the deploy environment's passphrase to open it.
+- A missing record fails the plan with `InvalidReferenceError` (same place), so a reference can't be optional: the
+  app chooses local Docker by its stage, before any reference. Every plan reads the record again.
+- The secrets are read with `Output.mapEffect` on the reference's `secrets`, in the plan and again in apply, once
+  per deploy (`runEffectExpr` in `alchemy/src/Output.ts`).
+- The Docker endpoint is a prop of each Docker resource (`context`), so a `Docker.Context` made from the Platform's
+  output carries the app's resources there; the providers need no settings per app.
+
+Not settled yet:
+
+- Reading the Platform's output takes the write lease of the Platform stack at that stage in Alchemy's bucket store,
+  for as long as the deploy's store is open (`alchemy/src/State/BucketState.ts`, `getOutput` is `guarded` like a
+  write). So with the bucket, two app deploys at one stage, or an app and the Platform, can't run at once: the
+  second fails at once with the lock error. Deploys of apps are serial until Alchemy reads outputs without the lease
+  (an upstream change); `.alchemy` has no lease, so local stages don't show it.
+- The state store has no access per stack: whatever deploys an app can read the lab's state (sealed with the same
+  passphrase). App deploys therefore run only where the lab's do (the deploy runner, from `main`). A store of their
+  own, with the Platform writing its output there too, is the way out if that is too wide.
+- zoltan's Traefik lists each public name (Target architecture, "Proxy"): a new app is also a line in the inventory
+  here.
+- App volumes are kept when the app goes (the policy `retain` unless the deploy says `destroy`), but nothing backs
+  them up yet (rule 7): the Platform's output can carry what the backups need when the first app with data comes.
+- The endpoint pulls the app's image from its registry, unlike components, whose images are loaded over SSH.
+- Only the local endpoint is tested; the endpoint over SSH is the Docker provider's, tested in
+  `test/providers/Docker`.
+
 ### Host provider
 
 One transport for every machine and guest: SSH, both sides certified by OpenBao's SSH engine
@@ -201,8 +260,8 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
    decisions are inputs, not constraints. Done when this plan describes the target architecture, each change from
    the legacy one with its reason, and the owner has decided every open choice.
 3. **The whole lab, locally**: every platform service of the target architecture as a component; the UniFi provider
-   (live, and a fake for local stages); OpenBao as the certificate authority and secret store; Research Cruise's
-   own stack in its repository. Done when one command builds the whole lab from nothing in the check stage,
+   (live, and a fake for local stages); OpenBao as the certificate authority and secret store; the Platform stack's
+   live stage, for the public apps. Done when one command builds the whole lab from nothing in the check stage,
    restores real restic snapshots into it, and the services answer.
    Last step, a review before switch-over (owner, 2026-12-03): with the whole lab built, check what each component
    really costs (provider code, workarounds, test time, flakiness, Alchemy engine gaps such as S13/S4), whether the
@@ -215,7 +274,7 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
    3. rebuild the guests side by side and restore their data; old guests stopped, not destroyed, until the owner's
       yes per guest (rule 7). Never destroyed: the `tank` pool's disks (the backups live there, and there is no
       off-site copy) and the router. Before trusting the NAS, torus's bad memory stick is replaced;
-   4. Research Cruise deploys from its own repository; Arcane removed;
+   4. the public apps deploy from their own repositories onto the Platform; Arcane removed;
    5. retire infra-as-script: move its still-true docs (state, decisions, recovery) here, then archive it.
 
 ## Phase 1 design
