@@ -3,6 +3,14 @@
 What was decided and why. Newest first within each section. Change one only with the owner's agreement, and
 record the new reason here.
 
+## Repository
+
+- **GitHub gets a private mirror; a public package later** (2026-12-07, owner). Forgejo stays the source, its CI and
+  its runners. From phase 4 Forgejo pushes a private mirror to GitHub, as infra-as-script's is. A public repository,
+  if any, holds only the generic providers (Proxmox, Technitium, UniFi, OpenBao, Forgejo) as a package, started with
+  fresh history and scanned with gitleaks before the first push, never this repository's history: its stacks name
+  the lab's hosts, addresses and layout.
+
 ## Access and secrets
 
 - **Services take their secrets as environment variables** (2026-12-05, owner). Docker keeps a container's
@@ -40,6 +48,10 @@ record the new reason here.
   every resource for minutes. Plans and deletes don't wait either.
 
 ## Tests
+
+- **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
+  a load of 25 on the development laptop; two at once swap and time out. Agents sharing a computer run at most one
+  focused test file each while another check runs. No lock enforces it: a broken overlap only fails, and is re-run.
 
 - **Fixtures' containers and networks are owned by Alchemy state** (2026-12-06, owner; audit F4). Each fixture is a
   named stack in the worktree's `.alchemy` (`test/fixtures/Stack.ts`); the next run of the same name destroys what a
