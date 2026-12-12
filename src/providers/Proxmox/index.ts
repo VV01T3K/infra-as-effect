@@ -5,6 +5,7 @@ export { LocalNodeOptions } from "./Local.ts";
 export * from "./Lxc.ts";
 export * from "./LxcGuest.ts";
 export * from "./LxcRestart.ts";
+export * from "./LxcSsh.ts";
 export * from "./Providers.ts";
 export * from "./Role.ts";
 export * from "./User.ts";

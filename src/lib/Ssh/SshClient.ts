@@ -65,6 +65,16 @@ export interface Options {
   readonly knownHosts: string;
   /** The user every command runs as. */
   readonly user: string;
+  /**
+   * Hosts reached somewhere else than at their name, each still trusted by its name (`HostKeyAlias`): a check stage's
+   * Proxmox machine behind a forwarded port.
+   */
+  readonly aliases?: Readonly<Record<string, { readonly hostName: string; readonly port: number }>>;
+  /**
+   * The host every other host is reached through (`ProxyJump`): the check stage's Proxmox machine, whose guests this
+   * computer has no route to.
+   */
+  readonly jump?: string;
 }
 
 export interface Output {
@@ -85,12 +95,33 @@ const sessionsPerConnection = 10;
 /** ssh's exit code for its own failures; a remote command can exit with it too (ssh(1), "EXIT STATUS"). */
 const sshFailed = 255;
 
-/** An ssh_config file applying `options` to every host; each value quoted as one argument. */
-const configFile = (options: Record<string, string>): string =>
+/** ssh_config lines setting `options`; each value quoted as one argument. */
+const configLines = (options: Record<string, string>, indent = ""): string =>
   Arr.join(
-    Arr.map(Record.toEntries(options), ([key, value]) => `${key} "${value}"\n`),
+    Arr.map(Record.toEntries(options), ([key, value]) => `${indent}${key} "${value}"\n`),
     "",
   );
+
+/** A host name ssh_config can match: no pattern characters, spaces or quotes. */
+const plainHost = /^[A-Za-z0-9._:-]+$/;
+
+/** `Host` blocks for `options.aliases` and `options.jump`, after the options for every host. */
+const hostBlocks = (options: Pick<Options, "aliases" | "jump">): string => {
+  const aliases = Record.toEntries(options.aliases ?? {});
+  const blocks = Arr.map(
+    aliases,
+    ([name, alias]) =>
+      `Host ${name}\n${configLines(
+        { HostName: alias.hostName, Port: `${alias.port}`, HostKeyAlias: name },
+        "\t",
+      )}`,
+  );
+  const jump =
+    options.jump === undefined
+      ? []
+      : [`Host * !${options.jump}\n${configLines({ ProxyJump: options.jump }, "\t")}`];
+  return Arr.join([...blocks, ...jump], "");
+};
 
 /** Quotes `value` as one word for a POSIX shell. */
 export const quote = (value: string): string => `'${Str.replaceAll("'", `'\\''`)(value)}'`;
@@ -137,9 +168,19 @@ export class SshClient extends Context.Service<
       const control = path.join(directory, "control");
       yield* fs.makeDirectory(control);
       const config = path.join(directory, "config");
+      const named = [
+        ...Record.keys(options.aliases ?? {}),
+        ...(options.jump === undefined ? [] : [options.jump]),
+      ];
+      const unplain = Arr.filter(named, (name) => !plainHost.test(name));
+      if (Arr.isArrayNonEmpty(unplain)) {
+        return yield* SshClientError.make({
+          message: `not host names ssh_config can match: ${Arr.join(unplain, ", ")}`,
+        });
+      }
       yield* fs.writeFileString(
         config,
-        configFile({
+        configLines({
           IdentityFile: options.identity.key,
           CertificateFile: options.identity.certificate,
           IdentitiesOnly: "yes",
@@ -158,7 +199,7 @@ export class SshClient extends Context.Service<
           ControlMaster: "auto",
           ControlPersist: "yes",
           User: options.user,
-        }),
+        }) + hostBlocks(options),
       );
       const common = ["-F", config];
 

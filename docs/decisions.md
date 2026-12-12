@@ -62,7 +62,8 @@ record the new reason here.
   the service after it both had to be put back in one deploy, the service started before the package was installed.
   So `host` stays out of the Host, Pdm and Tailscale resources' `stables`, and `roleid` and `userid` out of
   Proxmox's Role and User; a dependent of a resource that updates plans an update too, which changes nothing when
-  nothing differs.
+  nothing differs. A whole resource handed on as a prop reaches its dependent as its stable attributes too (2026-12-07):
+  `Guests.lxc` maps it (`Output.map(Output.of(guest), …)`) so the SSH setup waits for the guest's update.
 
 ## Proxy
 
@@ -85,6 +86,16 @@ record the new reason here.
 - **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
   a load of 25 on the development laptop; two at once swap and time out. Agents sharing a computer run at most one
   focused test file each while another check runs. No lock enforces it: a broken overlap only fails, and is re-run.
+- **The check stage hosts guests as the lab does, with no way out** (2026-12-07; phase 3 step 9). Its templates
+  carry the packages the lab's guests install, in their package caches, downloaded when the image is built (as the
+  dev guest images do), so the VM keeps `restrict=on`. The node's SSH takes a key made at build time, used only to
+  make it trust the run's `CertificateAuthority`; guests are reached through the node (`ProxyJump`) and their ports
+  through ports of the stage container (QEMU's `hostfwd_add`). The stage container has a network of its own outside
+  Docker's pools: QEMU hands a forwarded connection on from this computer's address on that network, and a guest's
+  Docker engine holds the default pools, so an answer to 172.17.0.1 stayed in the guest. `trust` waits for chrony:
+  the resumed clock lags the snapshot's age until it steps (230 s seen), and certificates signed now are not valid
+  yet. Rejected: letting the VM out to Alpine's and Debian's mirrors (the stage's one promise), a proxy in the
+  container for forwarded ports (another process per port).
 - **Fixture networks take a /27 of 172.16.0.0/16** (2026-12-06). Docker's default pools hold about 30 networks on an
   engine, in /16 and /20 blocks, and two runs' fixtures on one engine need more at once. 172.16.0.0/16 is outside
   those pools and unused by the lab. A stack starts at a slot hashed from the checkout's id and its name and takes

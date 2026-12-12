@@ -13,17 +13,25 @@ echo "refclock PHC /dev/ptp0 poll 2" >/etc/chrony/conf.d/ptp-kvm.conf
 sed -i 's/^makestep .*/makestep 1 -1/' /etc/chrony/chrony.conf
 systemctl restart chrony
 
-# The Alpine template in local storage, from the disc `check-pve build` attached: the VM has no way out.
+# The templates in local storage, from the disc `check-pve build` attached: the VM has no way out.
 mkdir -p /mnt/template
 mount -o ro /dev/disk/by-label/CHECK-PVE-TEMPLATE /mnt/template
-template=$(basename /mnt/template/*.tar.xz)
-cp "/mnt/template/$template" /var/lib/vz/template/cache/
+template=$(basename /mnt/template/alpine-*.tar.xz)
+debian=$(basename /mnt/template/debian-*.tar.zst)
+cp "/mnt/template/$template" "/mnt/template/$debian" /var/lib/vz/template/cache/
 umount /mnt/template
+
+# The stage's way in for root: `check-pve build` made the key and keeps it in its cache. Each run brings its own SSH CA
+# in with it (test/fixtures/ProxmoxVe.ts).
+install -d -m 0700 /root/.ssh
+echo "@NODE_KEY@" >>/root/.ssh/authorized_keys
 
 fingerprint=$(openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256 | cut -d= -f2)
 
 echo "CHECK-PVE-NODE $(hostname)"
 echo "CHECK-PVE-FINGERPRINT $fingerprint"
 echo "CHECK-PVE-TEMPLATE local:vztmpl/$template"
+echo "CHECK-PVE-DEBIAN-TEMPLATE local:vztmpl/$debian"
+echo "CHECK-PVE-HOST-KEY $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
 echo "CHECK-PVE-CA $(base64 -w 0 /etc/pve/pve-root-ca.pem)"
 echo CHECK-PVE-DONE

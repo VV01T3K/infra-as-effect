@@ -295,7 +295,8 @@ doctrine", "Typed Error Doctrine", "Provider Modes & Local Providers") and its D
 | `test/fixtures/Stack.ts` | A fixture's containers and networks as an Alchemy stack in this worktree's state |
 | `src/lib/Owner.ts` | Names the process behind each temporary directory; removes a killed run's |
 | `src/lib/Ssh/` | `CertificateAuthority` service and the SSH transport (OpenSSH client) |
-| `src/providers/Proxmox/` | `Lxc` (`LxcGuest` and `LxcRestart`); live on `@distilled.cloud/proxmox`, local on a dev guest container |
+| `src/providers/Proxmox/` | `Lxc` (`LxcGuest` and `LxcRestart`); live on `@distilled.cloud/proxmox`, local on a dev guest container; `LxcSsh` sets a guest's sshd up through its machine (`pct exec`) |
+| `src/Guests/` | A guest as the lab makes one (`Lxc` and `LxcSsh`), a Docker host in an Alpine guest, and a target on it |
 | `src/providers/Host/` | `File`, `Package`, `Service`, `Command` resources over the SSH transport |
 | `src/providers/Docker/` | Alchemy's Docker providers over the SSH transport, and `LoadedImage` |
 | `test/<path>/*.test.ts` | Tests, mirroring `src/`, that create real guests and destroy them in `afterAll` |
@@ -307,8 +308,11 @@ accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), pre
 **Check stage:** Proxmox VE 9.3 (the ISO and SHA-256 infra-as-script's `inventory/hosts.yml` pins), installed
 unattended once into a cached volume; a memory snapshot after boot; each run resumes it on a throwaway overlay and
 publishes the API on a random localhost port. Nothing in it reaches the lab, or anything else: the VM and its guests
-have no way out, while building too (QEMU's user network with `restrict=on` only forwards the API's port in), no lab
-DNS, no ACME. The container downloads what the VM needs (the ISO, a pinned Alpine template) and hands it in.
+have no way out, while building too (QEMU's user network with `restrict=on` only forwards ports in), no lab DNS, no
+ACME. The image downloads what the VM needs (the ISO, pinned Alpine and Debian templates, each carrying the packages
+the lab's guests install in its package cache) and the container hands it in. The node's SSH takes a key made at
+build time; each run makes the node trust its `CertificateAuthority` (`trust`), and reaches the guests through the
+node (`ProxyJump`) and their ports through ports of the stage container (`forward`, QEMU's `hostfwd_add`).
 
 **Killed runs:** a stage's finalizers remove what it made, but Ctrl-C ends `bun test` without them. A stage's
 containers and networks are Alchemy resources of a named fixture stack in this worktree's `.alchemy` state

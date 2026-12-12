@@ -3,37 +3,40 @@
 #   return at once; concurrent runs wait for the one building it (flock).
 # check-pve resume: resume that snapshot on a throwaway overlay; the cache, mounted read-only, is never written.
 #   Prints CHECK-PVE-RESUMED once the VM runs, then stays in the foreground until the VM stops.
-# The VM, and every guest in it, has no way out, while building too: QEMU's user network only forwards the API's
-#   port in. What the VM needs from the internet (the Alpine template) this container downloads and hands it.
+# check-pve forward ADDRESS PORT [tcp|udp]: forwards a free port of this container to PORT at ADDRESS in the VM's
+#   network (the node, 10.0.2.15, or a guest), and prints it. Only while `resume` runs.
+# The VM, and every guest in it, has no way out, while building too: QEMU's user network only forwards ports in (the
+#   API's, the node's SSH, and what `forward` adds). What the VM needs from the internet (the guests' templates, with
+#   the packages the lab installs) the image downloads and this container hands in.
 #
-# /cache: the install (pve.qcow2), the memory snapshot (state), what the stage returns (info.json), and `ready`
-#   once all three are complete. One volume per image, shared by every run and worktree.
-# /iso: downloads (ISOs, templates), named by their checksum. One volume shared by every image.
+# /cache: the install (pve.qcow2), the memory snapshot (state), what the stage returns (info.json), the key the node's
+#   root takes (node-key), and `ready` once all are complete. One volume per image, shared by every run and worktree.
+# /iso: downloaded ISOs, named by their checksum. One volume shared by every image.
 set -euo pipefail
 
 share=/usr/local/share/check-pve
 # shellcheck source=/dev/null
 . "$share/iso.env"
 qmp_socket=/run/check-pve-qmp.sock
-# The stage's Alpine template, from Proxmox's index (http://download.proxmox.com/images/aplinfo-pve-9.dat).
-template_file=alpine-3.24-default_20261105_amd64.tar.xz
-template_sha512=5f2ab800b1cf9b9eed768b0cd4b4c395d5bc00a7eda7a185c89111067a25e7ce28d86ffb6d1b3f3181d43d9935e708c713f6b3937f39a5f2839cb56214889c8b
+# The ports `forward` hands out, and the lock that keeps two from taking the same one.
+ports=/run/check-pve-ports
 
 log() { echo "check-pve: $*" >&2; }
 
-# The VM. The install, the first boot and every resume use the same machine, so the snapshot fits it. `restrict=on`
-# cuts the VM off from this container and everything past it; the forwarded API port still comes in.
+# The VM. The install, the first boot and every resume use the same machine, so the snapshot fits it: its size is the
+# whole lab's (test/Lab), memory QEMU takes only as the VM touches it. `restrict=on` cuts the VM off from this
+# container and everything past it; forwarded ports still come in.
 qemu() {
   local disk=$1 serial=$2 forward=$3
   shift 3
   rm -f "$qmp_socket"
   qemu-system-x86_64 \
-    -machine q35,accel=kvm -cpu host -smp 2 -m 2048 \
+    -machine q35,accel=kvm -cpu host -smp 4 -m 8192 \
     -display none -serial "file:$serial" \
     -qmp "unix:$qmp_socket,server=on,wait=off" \
     -drive "if=none,id=disk0,file=$disk,format=qcow2,cache=unsafe" \
     -device virtio-blk-pci,drive=disk0 \
-    -netdev "user,id=net0,net=10.0.2.0/24,restrict=on,hostfwd=tcp:$forward:8006-:8006" \
+    -netdev "user,id=net0,net=10.0.2.0/24,restrict=on,hostfwd=tcp:$forward:8006-:8006,hostfwd=tcp:$forward:22-:22" \
     -device virtio-net-pci,netdev=net0,mac=52:54:00:c4:ec:01 \
     "$@"
 }
@@ -83,21 +86,6 @@ fetch_iso() {
   echo "$iso"
 }
 
-# Downloads the template once into /iso; prints its path.
-fetch_template() {
-  local file=/iso/$template_sha512.tar.xz
-  exec 8>/iso/.lock
-  flock 8
-  if [[ ! -f $file ]]; then
-    log "downloading $template_file"
-    curl -fsSL --retry 3 -o "$file.part" "http://download.proxmox.com/images/system/$template_file"
-    echo "$template_sha512  $file.part" | sha512sum -c --quiet
-    mv "$file.part" "$file"
-  fi
-  exec 8>&-
-  echo "$file"
-}
-
 # Waits for QEMU (pid $1) to exit within $2 seconds; on timeout saves a screenshot next to the logs and fails.
 wait_for_exit() {
   local pid=$1 deadline=$((SECONDS + $2))
@@ -120,7 +108,7 @@ build() {
     log "cache is ready"
     return 0
   fi
-  rm -rf /cache/work /cache/pve.qcow2 /cache/state /cache/info.json
+  rm -rf /cache/work /cache/pve.qcow2 /cache/state /cache/info.json /cache/node-key
   mkdir -p /cache/work
   local work=/cache/work started=$SECONDS
 
@@ -133,19 +121,19 @@ build() {
   answer=$(<"$share/answer.toml")
   # Shell built-ins only, so the password is in no process's arguments.
   printf '%s\n' "${answer//@ROOT_PASSWORD@/$password}" >"$work/answer.toml"
+  # The key the node's root takes, for the stage to bring the run's SSH CA in: kept in the cache, nowhere else.
+  ssh-keygen -q -t ed25519 -N "" -C check-pve -f "$work/node-key"
+  local first_boot
+  first_boot=$(<"$share/first-boot.sh")
+  printf '%s\n' "${first_boot//@NODE_KEY@/$(<"$work/node-key.pub")}" >"$work/first-boot.sh"
   proxmox-auto-install-assistant validate-answer "$work/answer.toml"
   proxmox-auto-install-assistant prepare-iso "$iso" --fetch-from iso --answer-file "$work/answer.toml" \
-    --on-first-boot "$share/first-boot.sh" --output "$work/auto.iso"
-  rm "$work/answer.toml"
-  qemu-img create -q -f qcow2 "$work/pve.qcow2" 32G
+    --on-first-boot "$work/first-boot.sh" --output "$work/auto.iso"
+  rm "$work/answer.toml" "$work/first-boot.sh" "$work/node-key.pub"
+  qemu-img create -q -f qcow2 "$work/pve.qcow2" 64G
 
-  # The template, on a disc the first boot copies it from.
-  local template
-  template=$(fetch_template)
-  mkdir "$work/template"
-  ln -s "$template" "$work/template/$template_file"
-  xorriso -as mkisofs -quiet -follow-links -V CHECK-PVE-TEMPLATE -o "$work/template.iso" "$work/template"
-  rm -r "$work/template"
+  # The templates, on a disc the first boot copies them from.
+  xorriso -as mkisofs -quiet -V CHECK-PVE-TEMPLATE -o "$work/template.iso" "$share/templates"
 
   log "installing Proxmox VE"
   qemu "$work/pve.qcow2" "$work/install-serial.log" 127.0.0.1 \
@@ -182,9 +170,11 @@ build() {
   value() { tr -d '\r' <"$work/serial.log" | sed -n "s/^CHECK-PVE-$1 //p" | tail -n 1; }
   # The token on stdin, so it is in no process's arguments.
   jq --arg node "$(value NODE)" --arg fingerprint "$(value FINGERPRINT)" \
-    --arg template "$(value TEMPLATE)" --arg ca "$(value CA | base64 -d)" \
+    --arg template "$(value TEMPLATE)" --arg debian "$(value DEBIAN-TEMPLATE)" --arg ca "$(value CA | base64 -d)" \
+    --arg hostKey "$(value HOST-KEY)" \
     '{node: $node, tokenId: .["full-tokenid"], tokenSecret: .value, fingerprint: $fingerprint,
-      certificateAuthority: $ca, template: $template}' <<<"$token" >"$work/info.json"
+      certificateAuthority: $ca, template: $template, debianTemplate: $debian, hostKey: $hostKey}' \
+    <<<"$token" >"$work/info.json"
 
   log "booted in $((SECONDS - started)) s; saving the memory snapshot"
   wait_for_socket
@@ -201,7 +191,7 @@ build() {
   wait "$pid" || true
 
   rm "$work/template.iso"
-  mv "$work/pve.qcow2" "$work/state" "$work/info.json" /cache/
+  mv "$work/pve.qcow2" "$work/state" "$work/info.json" "$work/node-key" /cache/
   touch /cache/ready
   log "cache ready in $((SECONDS - started)) s"
 }
@@ -262,11 +252,37 @@ resume() {
   wait "$pid"
 }
 
+forward() {
+  local address=$1 port=$2 protocol=${3:-tcp}
+  [[ $address =~ ^10\.0\.2\.[0-9]{1,3}$ && $port =~ ^[1-9][0-9]{0,4}$ && $protocol =~ ^(tcp|udp)$ ]] &&
+    ((port <= 65535)) || {
+    log "usage: check-pve forward 10.0.2.N PORT [tcp|udp]"
+    return 2
+  }
+  exec 7>>"$ports.lock"
+  flock 7
+  local next reply
+  next=$(cat "$ports" 2>/dev/null || echo 10000)
+  echo $((next + 1)) >"$ports"
+  reply=$(qmp_return "$(jq -nc --arg c "hostfwd_add net0 $protocol::$next-$address:$port" \
+    '{execute: "human-monitor-command", arguments: {"command-line": $c}}')") || return 1
+  # The human monitor answers a refused command with its message, and an accepted one with nothing.
+  if [[ $(jq -r '.return' <<<"$reply") != "" ]]; then
+    log "QEMU refused forwarding $next to $address:$port: $(jq -r '.return' <<<"$reply")"
+    return 1
+  fi
+  echo "$next"
+}
+
 case "${1:-}" in
   build) build ;;
   resume) resume ;;
+  forward)
+    shift
+    forward "$@"
+    ;;
   *)
-    echo "usage: check-pve build|resume" >&2
+    echo "usage: check-pve build|resume|forward ADDRESS PORT [tcp|udp]" >&2
     exit 2
     ;;
 esac

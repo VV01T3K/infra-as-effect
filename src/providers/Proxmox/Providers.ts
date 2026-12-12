@@ -7,6 +7,7 @@ import { LiveNode } from "./Live.ts";
 import { LocalNode } from "./Local.ts";
 import { LxcGuest, LxcGuestProvider } from "./LxcGuest.ts";
 import { LxcRestart, LxcRestartProvider } from "./LxcRestart.ts";
+import { LxcSsh, LxcSshProvider } from "./LxcSsh.ts";
 import { Role, RoleProvider } from "./Role.ts";
 import { User, UserProvider } from "./User.ts";
 
@@ -39,3 +40,12 @@ export const providers = () =>
       ),
     ),
   );
+
+export class SshProviders extends Provider.ProviderCollection<SshProviders>()("ProxmoxSsh") {}
+
+/**
+ * Registers `LxcSsh`, which sets guests up through their Proxmox machine's SSH: it takes the stack's `SshClient` and
+ * `CertificateAuthority`, which the API resources above don't need.
+ */
+export const sshProviders = () =>
+  Layer.effect(SshProviders, Provider.collection([LxcSsh])).pipe(Layer.provide(LxcSshProvider));

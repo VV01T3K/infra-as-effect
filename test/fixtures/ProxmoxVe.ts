@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import * as Docker from "@alchemy.run/docker";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Function from "effect/Function";
 import * as Hash from "effect/Hash";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -16,7 +17,10 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
+import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
+import type { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
+import type { Options as SshOptions } from "../../src/lib/Ssh/SshClient.ts";
 import { docker, hex } from "./Docker.ts";
 import * as FixtureStack from "./Stack.ts";
 
@@ -40,6 +44,31 @@ export interface CheckStage {
   readonly certificateAuthority: string;
   /** The Alpine LXC template in local storage, as a volume ID (`local:vztmpl/alpine-…`). */
   readonly template: string;
+  /** The Debian LXC template, likewise (`local:vztmpl/debian-…`). */
+  readonly debianTemplate: string;
+  /** The node's address in the VM's network, which its guests share (10.0.2.0/24). */
+  readonly nodeAddress: string;
+  /** The stage container's address, which this computer reaches the node's SSH and every `forward` at. */
+  readonly address: string;
+  /**
+   * Forwards a port of the stage container to `port` at `address` in the VM's network (a guest's), and returns
+   * where this computer reaches it, `<container address>:<port>`.
+   */
+  readonly forward: (
+    address: string,
+    port: number,
+    protocol?: "tcp" | "udp",
+  ) => Effect.Effect<string, CheckStageError>;
+  /**
+   * Makes the node take the `CertificateAuthority`'s user certificates for root and present a host certificate from it
+   * for its name, as a lab machine already does; returns how an `SshClient` reaches it and, through it, its guests.
+   */
+  readonly trust: (
+    ca: CertificateAuthority["Service"],
+  ) => Effect.Effect<
+    Pick<SshOptions, "aliases" | "jump"> & { readonly knownHosts: string },
+    CheckStageError
+  >;
 }
 
 export class CheckStageError extends Schema.TaggedError<
@@ -57,7 +86,13 @@ const Info = Schema.Struct({
   fingerprint: Schema.String,
   certificateAuthority: Schema.String,
   template: Schema.String,
+  debianTemplate: Schema.String,
+  /** The node's ed25519 host key, `ssh-ed25519 AAAA…`. */
+  hostKey: Schema.String,
 });
+
+/** QEMU's user network gives the VM this address (images/check-pve/answer.toml). */
+const nodeAddress = "10.0.2.15";
 
 const imageDirectory = fileURLToPath(new URL("../../images/check-pve", import.meta.url));
 const prefix = "infra-as-effect-check";
@@ -186,16 +221,23 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   const stack = yield* FixtureStack.make(`check-pve-${stageName}`, Docker.providers()).pipe(
     Effect.mapError((cause) => CheckStageError.make({ message: cause.message })),
   );
+  // On a network of its own, outside Docker's address pools: QEMU hands a forwarded connection on from this computer's
+  // address on it, and a guest's Docker engine takes the default pools' addresses for its own networks, so an
+  // answer to an address in them would stay in the guest.
   const container = yield* stack
-    .deploy(
-      Docker.Container("pve", {
-        ...machine,
-        name,
-        image,
-        command: ["resume"],
-        volumes: [{ hostPath: cacheVolume, containerPath: "/cache", readOnly: true }],
-        ports: [{ external: "127.0.0.1:", internal: 8006 }],
-        start: true,
+    .deployOnSubnet((subnet) =>
+      Effect.gen(function* () {
+        const network = yield* Docker.Network("network", { name, ipam: { config: [{ subnet }] } });
+        return yield* Docker.Container("pve", {
+          ...machine,
+          name,
+          image,
+          command: ["resume"],
+          networks: [{ name: network.name }],
+          volumes: [{ hostPath: cacheVolume, containerPath: "/cache", readOnly: true }],
+          ports: [{ external: "127.0.0.1:", internal: 8006 }],
+          start: true,
+        });
       }),
     )
     .pipe(Effect.mapError((cause) => CheckStageError.make({ message: cause.message })));
@@ -249,5 +291,99 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
     Effect.provideService(FetchHttpClient.RequestInit, requestInit(info)),
   );
   yield* Effect.logInfo(`check stage: ${url} answered ${seconds(since)} after resuming`);
-  return { ...info, url, tokenSecret: Redacted.make(info.tokenSecret) } satisfies CheckStage;
+
+  const address = yield* docker([
+    "inspect",
+    "--format",
+    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+    name,
+  ]).pipe(Effect.mapError((cause) => CheckStageError.make({ message: cause.message })));
+  const processes = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
+  const forward = (to: string, toPort: number, protocol: "tcp" | "udp" = "tcp") =>
+    docker(["exec", name, "check-pve", "forward", to, `${toPort}`, protocol]).pipe(
+      Effect.mapBoth({
+        onSuccess: (local) => `${address}:${local}`,
+        onFailure: (cause) =>
+          CheckStageError.make({ message: `forwarding ${to}:${toPort}: ${cause.message}` }),
+      }),
+      Effect.provide(processes),
+    );
+  const fs = yield* FileSystem.FileSystem;
+  const keyDirectory = yield* fs
+    .makeTempDirectoryScoped({ prefix: yield* Owner.prefix("iae-check-node") })
+    .pipe(Effect.mapError((cause) => CheckStageError.make({ message: cause.message })));
+  const nodeKey = `${keyDirectory}/node-key`;
+  const knownHosts = `${keyDirectory}/known_hosts`;
+  yield* docker(["exec", name, "cat", "/cache/node-key"]).pipe(
+    Effect.flatMap((key) => fs.writeFileString(nodeKey, `${key}\n`, { mode: 0o600 })),
+    Effect.andThen(fs.writeFileString(knownHosts, `${address} ${info.hostKey}\n`)),
+    Effect.mapError((cause) =>
+      CheckStageError.make({ message: `the node's key: ${cause.message}` }),
+    ),
+  );
+  const trust = Effect.fnUntraced(
+    function* (ca: CertificateAuthority["Service"]) {
+      const certificate = yield* ca.signHostKey({
+        publicKey: info.hostKey,
+        principals: [info.node, nodeAddress],
+        validity: "1 day",
+      });
+      // Before the node's own settings, which sshd reads after the drop-ins: the first value of a setting wins.
+      const script = `set -e
+cat > /etc/ssh/infra-as-effect-check-user-ca.pub <<'EOF'
+${ca.userCaPublicKey}
+EOF
+cat > /etc/ssh/ssh_host_ed25519_key-cert.pub <<'EOF'
+${certificate}
+EOF
+cat > /etc/ssh/sshd_config.d/00-infra-as-effect-check.conf <<'EOF'
+TrustedUserCAKeys /etc/ssh/infra-as-effect-check-user-ca.pub
+HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
+MaxSessions 64
+EOF
+systemctl reload ssh
+# The resumed clock is where the snapshot stopped it until chrony steps it (first-boot.sh): certificates made now are
+# not valid yet before that.
+chronyc waitsync 60 0.1 0 1 >/dev/null
+`;
+      yield* Process.run(
+        "ssh",
+        [
+          "-F",
+          "/dev/null",
+          "-i",
+          nodeKey,
+          "-o",
+          "IdentitiesOnly=yes",
+          "-o",
+          "BatchMode=yes",
+          "-o",
+          `UserKnownHostsFile=${knownHosts}`,
+          "-o",
+          "StrictHostKeyChecking=yes",
+          `root@${address}`,
+          "sh -s",
+        ],
+        { stdin: script },
+      );
+      return {
+        knownHosts: `@cert-authority ${info.node},${nodeAddress},10.0.2.* ${ca.hostCaPublicKey}`,
+        aliases: { [info.node]: { hostName: address, port: 22 } },
+        jump: info.node,
+      };
+    },
+    Effect.mapError((cause) =>
+      CheckStageError.make({ message: `trusting the run's CA on the node: ${cause.message}` }),
+    ),
+    Effect.provide(processes),
+  );
+  return {
+    ...info,
+    url,
+    tokenSecret: Redacted.make(info.tokenSecret),
+    nodeAddress,
+    address,
+    forward,
+    trust,
+  } satisfies CheckStage;
 });
