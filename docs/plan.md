@@ -265,13 +265,18 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
    live stage, for the public apps. Done when one command builds the whole lab from nothing in the check stage,
    restores restic snapshots of seeded data into it, and the services answer. Real snapshots wait for phase 4
    (owner, 2026-12-07): reading them means touching the lab.
+   Before the review, update everything to its latest release (owner, 2026-12-13): npm packages (Alchemy, Effect,
+   the distilled clients, tooling), Bun, container images, the Proxmox VE install, and whatever else is pinned. Read
+   each release's notes for what helps: a fixed engine gap, a workaround or patch that can go (e.g. the Alchemy log
+   patch), a new resource that replaces our own code. The whole lab is built and drilled again on the new versions.
    Last step, a review before switch-over (owner, 2026-12-03): with the whole lab built, check what each component
    really costs (provider code, workarounds, test time, flakiness, Alchemy engine gaps such as S13/S4), whether the
    components kept on purpose (CrowdSec, PDM, two CI runners, the DNS cluster, apps-proxy) still earn their place,
    and whether the from-nothing build plus restore works without cycles and how long it takes. Not a new rethink:
    decisions are reopened only on that evidence. The owner answers the open questions here.
 4. **Switch over** (live, every step started by the owner and verified live), in order:
-   1. read-only plans against the live machines with adoption, compared with OpenTofu's; a restore drill in the
+   1. if releases came out since the update before the review, update again and rerun the check-stage build and drill;
+      read-only plans against the live machines with adoption, compared with OpenTofu's; a restore drill in the
       check stage from a copy of the real restic snapshots on `tank`;
    2. the router by adoption (never destroyed);
    3. rebuild the guests side by side and restore their data; old guests stopped, not destroyed, until the owner's
