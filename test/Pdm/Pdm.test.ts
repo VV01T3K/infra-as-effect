@@ -79,14 +79,8 @@ const fixture = beforeAll(
     );
     yield* Deferred.succeed(pveReady, pve);
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    // The check stage's container, by the port it publishes, on the guest's network beside it.
-    const port = Str.split(pve.url, ":").at(-1) ?? "";
-    const containers = yield* docker(["ps", "--format", "{{.Names}} {{.Ports}}"]);
-    const pveContainer = yield* Effect.fromOption(
-      Arr.findFirst(Str.split(containers, "\n"), (line) =>
-        Str.includes(`127.0.0.1:${port}->8006/tcp`)(line),
-      ).pipe(Option.flatMap((line) => Arr.head(Str.split(line, " ")))),
-    );
+    // The check stage's container, on the guest's network beside it.
+    const pveContainer = pve.container;
     yield* Effect.acquireRelease(docker(["network", "connect", stage.network, pveContainer]), () =>
       docker(["network", "disconnect", stage.network, pveContainer]).pipe(Effect.orDie),
     );

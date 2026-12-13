@@ -58,6 +58,8 @@ export interface TraefikTunnel {
   readonly proxy: string;
   /** cloudflared's address on it. */
   readonly connector: string;
+  /** Where cloudflared dials Cloudflare's edge (`CloudflaredProps.edge`). */
+  readonly edge?: ReadonlyArray<string>;
   /** @default cloudflaredImage */
   readonly image?: PinnedImage;
 }
@@ -414,6 +416,7 @@ export const Traefik = (id: string, props: TraefikProps) =>
               token: tunnel.token,
               ingress: ingress.name,
               address: tunnel.connector,
+              ...(tunnel.edge === undefined ? {} : { edge: tunnel.edge }),
               ...(tunnel.image === undefined ? {} : { image: tunnel.image }),
             });
 

@@ -33,7 +33,7 @@ export const proxmoxIso = {
 
 /** A running check stage. */
 export interface CheckStage {
-  /** The API's origin, `https://127.0.0.1:<port>`. */
+  /** The API's origin, `https://<container address>:8006`. */
   readonly url: string;
   readonly node: string;
   /** `root@pam!check`, without privilege separation. */
@@ -47,8 +47,12 @@ export interface CheckStage {
   readonly template: string;
   /** The Debian LXC template, likewise (`local:vztmpl/debian-…`). */
   readonly debianTemplate: string;
+  /** The node's SSH host key (`ssh-ed25519 AAAA…`), as a writer to its restic repository pins it. */
+  readonly hostKey: string;
   /** The node's address in the VM's network, which its guests share (10.0.2.0/24). */
   readonly nodeAddress: string;
+  /** The stage container's name: its cgroup holds the VM, so its memory is the stage's. */
+  readonly container: string;
   /** The stage container's address, which this computer reaches the node's SSH and every `forward` at. */
   readonly address: string;
   /**
@@ -228,7 +232,7 @@ export const requestInit = (
 ): BunFetchRequestInit => ({
   tls: {
     ca: stage.certificateAuthority,
-    // The certificate names pve.check.invalid, not 127.0.0.1: the fingerprint stands in for the name.
+    // The certificate names pve.check.invalid, not the address: the fingerprint stands in for the name.
     checkServerIdentity: (_host, certificate) =>
       certificate.fingerprint256 === stage.fingerprint
         ? undefined
@@ -253,7 +257,7 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   // On a network of its own, outside Docker's address pools: QEMU hands a forwarded connection on from this computer's
   // address on it, and a guest's Docker engine takes the default pools' addresses for its own networks, so an
   // answer to an address in them would stay in the guest.
-  const container = yield* stack
+  yield* stack
     .deployOnSubnet((subnet) =>
       Effect.gen(function* () {
         const network = yield* Docker.Network("network", {
@@ -267,7 +271,6 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
           command: ["resume"],
           networks: [{ name: network.name }],
           volumes: [{ hostPath: cacheVolume, containerPath: "/cache", readOnly: true }],
-          ports: [{ external: "127.0.0.1:", internal: 8006 }],
           start: true,
         });
       }),
@@ -280,10 +283,16 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
       Effect.fail(CheckStageError.make({ message: `unreadable stage info: ${cause.message}` })),
     ),
   );
-  const port = yield* Effect.fromNullishOr(container.ports["8006/tcp"]).pipe(
-    Effect.mapError(() => CheckStageError.make({ message: `${name} publishes no API port` })),
-  );
-  const url = `https://127.0.0.1:${port}`;
+
+  // The API at the container's own address, as the node's SSH and every forward: Docker's port proxy resets some
+  // connections when a deploy opens dozens at once.
+  const address = yield* docker([
+    "inspect",
+    "--format",
+    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+    name,
+  ]).pipe(Effect.mapError((cause) => CheckStageError.make({ message: cause.message })));
+  const url = `https://${address}:8006`;
 
   // QEMU accepts connections while the snapshot loads and they stall, so the API is asked only once `check-pve
   // resume` says the VM runs. The snapshot was taken with the API answering, so it answers at once.
@@ -327,12 +336,6 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   );
   yield* Effect.logInfo(`check stage: ${url} answered ${seconds(since)} after resuming`);
 
-  const address = yield* docker([
-    "inspect",
-    "--format",
-    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
-    name,
-  ]).pipe(Effect.mapError((cause) => CheckStageError.make({ message: cause.message })));
   const processes = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
   const forward = (to: string, toPort: number, protocol: "tcp" | "udp" = "tcp") =>
     docker(["exec", name, "check-pve", "forward", to, `${toPort}`, protocol]).pipe(
@@ -417,6 +420,7 @@ chronyc waitsync 60 0.1 0 1 >/dev/null
     url,
     tokenSecret: Redacted.make(info.tokenSecret),
     nodeAddress,
+    container: name,
     address,
     forward,
     trust,

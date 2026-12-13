@@ -145,8 +145,9 @@ export const JwtAuthProvider = Provider.effect(
         const want = yield* desiredAuth(news);
         if (want.mount !== (output?.mount ?? olds.mount)) return { action: "replace" } as const;
         const found = yield* observe(want.mount);
-        return found === undefined ||
-          found.accessor !== output?.accessor ||
+        // Gone since the last deploy: enabled again. Nothing is stable, so roles on it wait for the method.
+        if (found === undefined) return { action: "update", stables: [] } as const;
+        return found.accessor !== output?.accessor ||
           // The method is written without one (table.ensure): one set by hand shows in the plan.
           found.description !== "" ||
           found.config === undefined ||

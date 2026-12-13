@@ -27,10 +27,12 @@ import { policy, Tailscale } from "../../src/Tailscale/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
 import type * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
+import {
+  config as headscaleConfig,
+  derpMap,
+  image as headscaleImage,
+} from "../fixtures/Headscale.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
-
-const headscaleImage =
-  "headscale/headscale:v0.29.8@sha256:f549a444481d7ab0ad8b506a7ee43cadb00001a20fbaec34b56f8ccb136735e0";
 
 const tag = "tag:interloper";
 /** A second tag, for a node that changes its tags. */
@@ -49,51 +51,6 @@ const { test, beforeAll } = Test.make({
     TailscaleProvider.providers().pipe(Layer.provide(ssh)),
   ),
 });
-
-const headscaleConfig = `server_url: https://headscale
-listen_addr: 0.0.0.0:443
-metrics_listen_addr: 127.0.0.1:9090
-grpc_listen_addr: 127.0.0.1:50443
-tls_cert_path: /etc/headscale/tls.crt
-tls_key_path: /etc/headscale/tls.key
-noise:
-  private_key_path: /var/lib/headscale/noise_private.key
-prefixes:
-  v4: 100.64.0.0/10
-  v6: fd7a:115c:a1e0::/48
-  allocation: sequential
-# Headscale needs a relay to name; this one answers nothing, and the stage's nodes need none.
-derp:
-  server:
-    enabled: false
-  urls: []
-  paths: [/etc/headscale/derp.yaml]
-  auto_update_enabled: false
-database:
-  type: sqlite
-  sqlite:
-    path: /var/lib/headscale/db.sqlite
-dns:
-  magic_dns: false
-  base_domain: tailnet.invalid
-  override_local_dns: false
-policy:
-  mode: file
-  path: /etc/headscale/policy.json
-unix_socket: /var/run/headscale/headscale.sock
-unix_socket_permission: "0770"
-`;
-
-const derpMap = `regions:
-  900:
-    regionid: 900
-    regioncode: none
-    regionname: Answers nothing
-    nodes:
-      - name: 900a
-        regionid: 900
-        hostname: derp.invalid
-`;
 
 const fixture = beforeAll(
   Effect.gen(function* () {
@@ -119,7 +76,10 @@ openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -
 chmod 644 tls.key
 mkdir headscale && mv tls.crt tls.key headscale/`,
     ]);
-    yield* fs.writeFileString(path.join(dir, "headscale/config.yaml"), headscaleConfig);
+    yield* fs.writeFileString(
+      path.join(dir, "headscale/config.yaml"),
+      headscaleConfig({ serverUrl: "https://headscale" }),
+    );
     yield* fs.writeFileString(path.join(dir, "headscale/derp.yaml"), derpMap);
     const rendered = policy({ tag, owners: ["owner@"], routes, exitNode: true });
     const policyJson = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({

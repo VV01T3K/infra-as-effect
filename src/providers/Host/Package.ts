@@ -20,6 +20,8 @@ export interface PackageAttributes {
   name: string;
   /** The package manager that installed it. */
   manager: PackageManager.PackageManager["name"];
+  /** Installed on its own before the stack took it over: removing the resource leaves it installed, as it was. */
+  found?: boolean;
 }
 
 /**
@@ -27,7 +29,9 @@ export interface PackageAttributes {
  * uninstalls it unless another package depends on it. The host updates its packages itself; this only says which
  * are installed.
  *
- * A package installed before its first deploy is taken over only when adopted.
+ * A package installed before its first deploy is taken over only when adopted, and stays when the resource goes. One
+ * installed only as another's dependency is marked as installed on its own, without fetching anything, and as a
+ * dependency again when the resource goes.
  *
  * @example
  * ```typescript
@@ -86,7 +90,9 @@ export const PackageProvider = Provider.effect(
           (previous !== undefined &&
             previous.host === attributes.host &&
             previous.name === attributes.name);
-        return ours ? attributes : Unowned(attributes);
+        // Not ours: someone installed it, and it stays theirs to remove even once adopted.
+        if (!ours) return Unowned({ ...attributes, found: true });
+        return output?.found === true ? { ...attributes, found: true } : attributes;
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
@@ -103,20 +109,27 @@ export const PackageProvider = Provider.effect(
         return { action: "noop" } as const;
       }),
 
-      reconcile: Effect.fn(function* ({ news }) {
+      reconcile: Effect.fn(function* ({ news, output }) {
         yield* validate(news);
         const { manager, attributes } = yield* observe(news.host, news.name);
-        if (attributes !== undefined) return attributes;
+        // Already there: ours from before, or found on the host when the resource was made (adopted).
+        if (attributes !== undefined) {
+          return (output?.found ?? output === undefined)
+            ? { ...attributes, found: true }
+            : attributes;
+        }
         yield* manager.install(news.name);
         const installed: PackageAttributes = {
           host: news.host,
           name: news.name,
           manager: manager.name,
         };
-        return installed;
+        // Found once, it stays found: marked as a dependency since, it was put back, not installed by the stack.
+        return output?.found === true ? { ...installed, found: true } : installed;
       }),
 
       delete: Effect.fn(function* ({ output }) {
+        if (output.found === true) return;
         const { manager, attributes } = yield* observe(output.host, output.name);
         if (attributes === undefined) return;
         yield* manager.remove(output.name);

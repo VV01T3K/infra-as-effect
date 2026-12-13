@@ -77,10 +77,15 @@ const failed = (name: string, step: string) => (cause: unknown) =>
 export const make = Effect.fn("FixtureStack.make")(function* <ROut>(
   name: string,
   providers: Layer.Layer<ROut, never, StackServices>,
+  /**
+   * `durable: false` keeps the state in memory, for a stack whose resources all live in a stage made again for each
+   * run (test/fixtures/ProxmoxVe.ts): what a killed run made is gone with its stage, and nothing is left to destroy.
+   */
+  options: { readonly durable?: boolean } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const directory = `${dotAlchemy}/fixtures/${name}`;
-  const options: Core.MakeOptions<ROut> = {
+  const made: Core.MakeOptions<ROut> = {
     providers,
     // Local providers (`ProviderLayer.dual`), as `alchemy dev` runs them.
     dev: true,
@@ -88,9 +93,12 @@ export const make = Effect.fn("FixtureStack.make")(function* <ROut>(
     dotAlchemy,
     stage: "fixtures",
   };
-  const stack = Core.scratchStack(options, name, "fixtures");
+  const stack =
+    options.durable === false
+      ? Core.scratchStack(made, name)
+      : Core.scratchStack(made, name, "fixtures");
   const run = <A>(step: string, effect: Core.TestEffect<A>) =>
-    Core.toEffect(effect, options).pipe(Effect.mapError(failed(name, step)));
+    Core.toEffect(effect, made).pipe(Effect.mapError(failed(name, step)));
   // The directory goes only once no container mounts from it: Docker makes a missing bind source again, as root.
   const reset = fs
     .remove(directory, { recursive: true, force: true })

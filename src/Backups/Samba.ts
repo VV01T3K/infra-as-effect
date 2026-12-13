@@ -29,7 +29,7 @@ export interface Share<User extends string> {
 
 export interface SambaProps<User extends string, ShareName extends string> {
   /** The guest that runs Samba. */
-  readonly guest: Target;
+  readonly guest: Pick<Target, "host">;
   /** The machine whose dataset the guest bind-mounts, as SSH names it: where the share folders are made. */
   readonly node: string;
   /**

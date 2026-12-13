@@ -22,6 +22,7 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
 import type * as Dev from "../fixtures/DevGuests.ts";
 import { docker } from "../fixtures/Docker.ts";
+import * as Webhook from "../fixtures/Webhook.ts";
 
 const login = Deferred.makeUnsafe<Options>();
 
@@ -35,27 +36,7 @@ const { test, beforeAll } = Test.make({
   ),
 });
 
-const hooks = "/tmp/webhook-requests";
-const webhook = "http://127.0.0.1:8099/api/webhooks/1/test-token";
-
-/** Answers 204 to every request and appends `<path> <body>` to `hooks`, one line each. */
-const fakeWebhook = `use IO::Socket::INET;
-my $server = IO::Socket::INET->new(LocalAddr => "127.0.0.1:8099", Listen => 5, ReuseAddr => 1) or die $!;
-while (my $client = $server->accept) {
-  my ($path, $length) = ("", 0);
-  while (my $line = <$client>) {
-    $path = $1 if $line =~ m{^POST (\\S+)};
-    $length = $1 if $line =~ /^Content-Length: (\\d+)/i;
-    last if $line eq "\\r\\n";
-  }
-  read($client, my $body, $length);
-  open(my $log, ">>", "${hooks}") or die $!;
-  print $log "$path $body\\n";
-  close $log;
-  print $client "HTTP/1.1 204 No Content\\r\\nConnection: close\\r\\n\\r\\n";
-  close $client;
-}
-`;
+const { hooks, webhook, fakeWebhook } = Webhook;
 
 const fixture = beforeAll(
   Effect.gen(function* () {

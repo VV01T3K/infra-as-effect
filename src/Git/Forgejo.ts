@@ -1,4 +1,5 @@
 import * as Docker from "@alchemy.run/docker";
+import type { Input } from "alchemy/Input";
 import * as Namespace from "alchemy/Namespace";
 import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
@@ -6,6 +7,8 @@ import * as Record from "effect/Record";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Data from "../Backups/Data.ts";
+import type * as Restic from "../Backups/Restic.ts";
+import { quote } from "../lib/Ssh/SshClient.ts";
 import type { Connection } from "../providers/Forgejo/Client.ts";
 import { Instance } from "../providers/Forgejo/Instance.ts";
 import * as Host from "../providers/Host/index.ts";
@@ -42,21 +45,51 @@ export interface ForgejoProps {
    */
   readonly url: string;
   readonly tls: ForgejoTls;
-  /** The kv-v2 engine and path in OpenBao its secrets are kept at, e.g. `{ mount: "kv", path: "services/forgejo" }`. */
-  readonly secrets: { readonly mount: string; readonly path: string };
+  /**
+   * The kv-v2 engine and path in OpenBao its secrets are kept at, e.g. `{ mount: kv.path, path: "services/forgejo" }`:
+   * the engine's own output, so the secrets wait for it.
+   */
+  readonly secrets: { readonly mount: Input<string>; readonly path: string };
   /**
    * The site administrator the deploy logs in as, its password from OpenBao. An account nobody adds a second factor
    * to: Forgejo then refuses its password on the API. The owner's own account is another one.
    */
   readonly admin: { readonly username: string; readonly email: string };
-  /** Its data (repositories, the SQLite database): its backup, or why it needs none. */
-  readonly backup: Data.Backup;
+  /**
+   * Its data (repositories, the SQLite database): the restic client on the target, which backs up a copy taken while
+   * Forgejo is paused (`dataDump`), or why it needs none.
+   */
+  readonly backup: Restic.Client | Data.Exempt;
+  /**
+   * Its container's name, by which the backup's dump finds it.
+   * @default "forgejo"
+   */
+  readonly name?: string;
   /**
    * Its directory on the target (app.ini, the start script, the certificate).
    * @default "/opt/forgejo"
    */
   readonly directory?: string;
 }
+
+/** Where the data volume is in the container. */
+export const dataPath = "/var/lib/gitea";
+
+/**
+ * The backup's dump: the data volume as a tar (`forgejo.tar`), taken while the container is paused, so the SQLite
+ * database and the repositories are copied as one moment, as after a power cut, which SQLite recovers from. A restore
+ * unpacks it into an empty volume before Forgejo starts. The pause lasts as long as the copy.
+ */
+export const dataDump = ({ container }: { readonly container: string }) => {
+  const name = quote(container);
+  return `source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "${dataPath}"}}{{.Source}}{{end}}{{end}}' ${name})
+[ -n "$source" ] || { echo "no ${dataPath} volume in ${container}" >&2; exit 1; }
+docker pause ${name} >/dev/null
+status=0
+tar -C "$source" -cf "$DUMP/forgejo.tar" . || status=$?
+docker unpause ${name} >/dev/null
+exit $status`;
+};
 
 /** The parts of `url` Forgejo's settings need, or why it can't be its address. */
 export class InvalidForgejoUrl extends Schema.TaggedError<
@@ -232,7 +265,14 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
 
       const loaded = yield* pinnedImage("image", forgejoImage, target);
       const network = yield* Docker.Network("network", { context: target.context });
-      const data = yield* Data.volume("data", { target, backup: props.backup });
+      const name = props.name ?? "forgejo";
+      const data = yield* Data.volume("data", {
+        target,
+        backup:
+          "kind" in props.backup
+            ? props.backup
+            : Data.backedUp({ client: props.backup, dump: dataDump({ container: name }) }),
+      });
 
       // Every key listed has a value once the secret is deployed (GeneratedSecret's reconcile checks it).
       const value = (key: string) =>
@@ -250,6 +290,7 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
       });
       const container = yield* Docker.Container("container", {
         context: target.context,
+        name,
         image: loaded,
         entrypoint: "/usr/bin/dumb-init",
         command: ["--", `${configPath}/start.sh`],
@@ -261,7 +302,7 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
         ports: [{ external: port, internal: internalPort }],
         volumes: [
           { hostPath: path, containerPath: configPath, readOnly: true },
-          { hostPath: data.volume.name, containerPath: "/var/lib/gitea" },
+          { hostPath: data.volume.name, containerPath: dataPath },
           ...files.volumes,
         ],
         labels: {

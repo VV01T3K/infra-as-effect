@@ -124,6 +124,10 @@ record the new reason here.
   check, and again for each new container (`revision`). The other resources take a connection that depends on it and
   fail when Forgejo doesn't answer, after only the client's deploy retries (some 20 seconds), so a Forgejo that went
   down mid-deploy fails the deploy instead of holding every resource for minutes. Plans and deletes don't wait either.
+- **Forgejo's backup is its data volume as a tar, taken while its container is paused** (phase 3 step 9). The SQLite
+  database and the repositories are then one moment, as after a power cut, which SQLite recovers from; a restore
+  unpacks the tar into an empty volume before Forgejo starts. The pause lasts as long as the copy, seconds in a
+  one-person lab. Rejected: `forgejo dump` (its database comes back only by importing SQL, a second restore path).
 
 ## Tests
 
@@ -147,6 +151,23 @@ record the new reason here.
 - **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
   a load of 25 on the development laptop; two at once swap and time out. Agents sharing a computer run at most one
   focused test file each while another check runs. No lock enforces it: a broken overlap only fails, and is re-run.
+- **The whole lab is built in the check stage by its own command** (phase 3 step 9). `bun run lab:check` builds it
+  from nothing (`test/Lab/`, files named `*.lab.test.ts`); `bun run test` skips those. The VM takes 8 GiB and every
+  guest runs at once, too much beside the rest of the suite on the development laptop (it ran out of memory on
+  2026-12-12 with two check-stage runs at once). Providers on this computer reach the guests' APIs through the
+  stage's forwards: `FetchHttpClient.Fetch` sends a request for a guest's address there and checks the certificate
+  against the guest's name (`test/fixtures/GuestReach.ts`). The lab's stacks keep their state in memory, as
+  `test.provider`'s do: they are the test's subject, and all they make is in the stage, which the next run after a
+  killed one makes again; a killed run leaves only a tag of Traefik's image, built the same each time, on this
+  computer.
+- **The restore drill rebuilds with fresh state and adoption** (phase 3 step 9). After seeding and backing up, every
+  stack is removed and the guests destroyed; `tank` (the restic repository, Samba's share) stays. The second build
+  starts from empty state, as phase 4's drill from a copy of the real snapshots must, so it deploys with adoption:
+  `tank`'s repository and share folders are kept on removal and taken over, and so is everything OpenBao held once
+  its snapshot is back. OpenBao's snapshot goes back right after `initialize`, before anything reads a secret.
+  Forgejo's and Technitium's volumes are restored once their containers have started on empty ones, and the
+  services deployed again, since a volume's name is known only once the stack makes it; restoring into a volume
+  before its container first starts would need the components to take a snapshot to restore from.
 - **The check stage hosts guests as the lab does, with no way out** (2026-12-07; phase 3 step 9). Its templates
   carry the packages the lab's guests install, in their package caches, downloaded when the image is built (as the
   dev guest images do), so the VM keeps `restrict=on`. The node's SSH takes a key made at build time, used only to
@@ -155,8 +176,13 @@ record the new reason here.
   Docker's pools: QEMU hands a forwarded connection on from this computer's address on that network, and a guest's
   Docker engine holds the default pools, so an answer to 172.17.0.1 stayed in the guest. `trust` waits for chrony:
   the resumed clock lags the snapshot's age until it steps (230 s seen), and certificates signed now are not valid
-  yet. Rejected: letting the VM out to Alpine's and Debian's mirrors (the stage's one promise), a proxy in the
-  container for forwarded ports (another process per port).
+  yet. cloudflared dials an edge that answers nothing (`edge`): looking Cloudflare's edge up fails in the stage, and
+  then it exits and Docker restarts it again and again. A stand-in resolver the lab's DNS forwards to doesn't do:
+  Technitium validates DNSSEC and no stand-in proves an answer unsigned. Open (2026-12-13, engine gap):
+  `@alchemy.run/docker` reads a container between restarts as off its networks, plans an update and fails on
+  `network disconnect`, so a container that crash-loops blocks every deploy of its stack. Rejected: letting the VM
+  out to Alpine's and Debian's mirrors (the stage's one promise), a proxy in the container for forwarded ports
+  (another process per port).
 - **Fixture networks take a /27 of 172.16.0.0/16** (2026-12-06). Docker's default pools hold about 30 networks on an
   engine, in /16 and /20 blocks, and two runs' fixtures on one engine need more at once. 172.16.0.0/16 is outside
   those pools and unused by the lab. A stack starts at a slot hashed from the checkout's id and its name and takes

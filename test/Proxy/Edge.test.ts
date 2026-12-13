@@ -161,7 +161,9 @@ test.provider(
       expect([...fake.applications.values()]).toMatchObject([
         { type: "self_hosted", domain: "blog.example.test" },
       ]);
-      expect(tunnel.token.pipe(Redacted.value)).toBe(`fake-token-${tunnel.tunnelId}`);
+      expect(tunnel.token.pipe(Redacted.value)).toBe(
+        Fake.tunnelToken({ accountId: fake.accountId, tunnelId: tunnel.tunnelId }),
+      );
 
       // Nothing changed: nothing to do.
       const again = yield* stack.plan(edge(routes));

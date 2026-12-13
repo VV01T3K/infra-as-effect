@@ -93,9 +93,11 @@ const apt = (ssh: SshClient["Service"], host: string): PackageManager => ({
     return yield* UnexpectedOutput.make({ host, command: script, output: output.stderr });
   }),
   install: Effect.fnUntraced(function* (name: string) {
-    // A source added since the last update (a Host.File in sources.list.d) needs its lists first.
+    // Installed as another package's dependency: marked as installed on its own, nothing fetched. Otherwise a source
+    // added since the last update (a Host.File in sources.list.d) needs its lists first.
     const script = Arr.join(
       [
+        `[ "$(dpkg-query -W -f='\${db:Status-Abbrev}' ${quote(name)} 2>/dev/null)" != "ii " ] || exec apt-mark manual ${quote(name)} >/dev/null`,
         "apt-get -qq update || exit",
         `apt-cache policy ${quote(name)} | grep -q 'Candidate: [^(]' || exit ${notFound}`,
         `${aptGet} --no-install-recommends install ${quote(name)}`,

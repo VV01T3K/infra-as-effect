@@ -184,3 +184,48 @@ test.provider(
     }),
   { timeout: 300_000 },
 );
+
+test.provider(
+  "on Debian, a package already there is taken as it was found: one installed by hand stays when its resource goes, one installed as a dependency is marked by hand without apt-get and as a dependency again, one marked as a dependency since stays found",
+  (stack) =>
+    Effect.gen(function* () {
+      const { guest } = yield* fixture;
+      yield* stack.destroy();
+      // curl by hand, its libcurl4t64 as its dependency; apt-get from now on leaves a mark.
+      yield* stdoutInGuest(
+        guest,
+        `DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl >/dev/null
+printf '#!/bin/sh\\ntouch /run/apt-get-ran\\nexec /usr/bin/apt-get "$@"\\n' > /usr/local/sbin/apt-get
+chmod 755 /usr/local/sbin/apt-get`,
+      );
+      const packages = Effect.forEach(
+        ["curl", "libcurl4t64"],
+        (name) => Host.Package(name, { host: guest.address, name }),
+        { concurrency: "unbounded" },
+      ).pipe(adopt(true));
+      yield* stack.deploy(packages);
+      const taken = yield* stdoutInGuest(
+        guest,
+        "apt-mark showmanual curl libcurl4t64; [ -e /run/apt-get-ran ] && echo apt-get ran; true",
+      );
+      expect(taken).toBe("curl\nlibcurl4t64");
+
+      // Marked as a dependency since: the deploy marks it by hand again, and it is still the one found.
+      yield* stdoutInGuest(guest, "apt-mark auto curl >/dev/null");
+      yield* stack.deploy(packages);
+      const again = yield* stdoutInGuest(guest, "apt-mark showmanual curl");
+      expect(again).toBe("curl");
+
+      yield* stack.destroy();
+      const left = yield* stdoutInGuest(
+        guest,
+        "apt-mark showmanual curl; apt-mark showauto libcurl4t64; dpkg-query -W -f='${db:Status-Abbrev}\\n' curl libcurl4t64 | tr -d ' '",
+      );
+      expect(left).toBe("curl\nlibcurl4t64\nii\nii");
+      yield* stdoutInGuest(
+        guest,
+        "rm -f /usr/local/sbin/apt-get /run/apt-get-ran; DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq curl libcurl4t64 >/dev/null",
+      );
+    }),
+  { timeout: 300_000 },
+);

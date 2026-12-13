@@ -163,8 +163,9 @@ export const makeProvider = <P extends MountProps>(table: Table) =>
         const path = yield* checkPath(table.resourceType, props.path);
         if (path !== (output?.path ?? olds.path)) return { action: "replace" } satisfies Diff;
         const found = yield* observe(path);
-        // Gone since the last deploy: enabled again, with a new accessor.
-        if (found === undefined) return { action: "update", stables: ["path"] } satisfies Diff;
+        // Gone since the last deploy: enabled again, with a new accessor. Nothing is stable, so what is kept under
+        // the path waits for the engine instead of racing it.
+        if (found === undefined) return { action: "update", stables: [] } satisfies Diff;
         if (found.type !== props.type) {
           return yield* MountTypeMismatch.make({ path, expected: props.type, found: found.type });
         }

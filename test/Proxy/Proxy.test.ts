@@ -28,20 +28,13 @@ import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
 import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
+import * as Acme from "../fixtures/Acme.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { eventually } from "../fixtures/Docker.ts";
 
 /** How long LAN routes trust a clean answer from CrowdSec in this test. */
 const lanCacheSeconds = 10;
 
-const pebble: PinnedImage = {
-  name: "ghcr.io/letsencrypt/pebble",
-  tag: "2.10.0@sha256:68cf1ec8a8db96f64244d5f559c448bc8e54f2934e0dd53a414eabffda7a6f22",
-};
-const challtestsrv: PinnedImage = {
-  name: "ghcr.io/letsencrypt/pebble-challtestsrv",
-  tag: "2.10.0@sha256:df85447c39114cd2b3da971e751682ad2db19a996034b47d5392cd4a0f43406a",
-};
 const whoami: PinnedImage = {
   name: "docker.io/traefik/whoami",
   tag: "v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44",
@@ -120,17 +113,7 @@ const fixture = beforeAll(
     yield* fs.makeDirectory(config);
     yield* Deferred.succeed(dockerConfig, config);
 
-    // Pebble's test CA, which signs the certificate its ACME API serves: read from its image.
-    yield* DockerImage.ensurePulled(ref(pebble));
-    const created = yield* Effect.acquireRelease(
-      Process.run("docker", ["create", ref(pebble)]).pipe(Effect.map(Str.trim)),
-      (id) => Process.run("docker", ["rm", id]).pipe(Effect.orDie),
-    );
-    const pebbleCa = yield* Process.run("docker", [
-      "cp",
-      `${created}:/test/certs/pebble.minica.pem`,
-      "-",
-    ]).pipe(Effect.flatMap((tar) => Process.run("tar", ["-xO"], { stdin: tar })));
+    const pebbleCa = yield* Acme.pebbleCa;
     return { guest, directory, pebbleCa };
   }),
   { timeout: 300_000 },
@@ -203,26 +186,7 @@ const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
     const engine = yield* Docker.Context("engine", { docker: `host=ssh://root@${guest.address}` });
     const target: Target = { host: guest.address, context: engine };
 
-    const acme = yield* Docker.Network("acme", { context: engine, internal: true });
-    yield* Docker.Container("challtestsrv", {
-      context: engine,
-      image: yield* pinnedImage("challtestsrv-image", challtestsrv, target),
-      // Only its DNS server and management API.
-      command: ["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""],
-      networks: [{ name: acme.name, aliases: ["challtestsrv"] }],
-      dnsSearch: ["."],
-      start: true,
-    });
-    const pebbleContainer = yield* Docker.Container("pebble", {
-      context: engine,
-      image: yield* pinnedImage("pebble-image", pebble, target),
-      command: ["-config", "/test/config/pebble-config.json", "-dnsserver", "challtestsrv:8053"],
-      // No pause before validating, and no nonces refused at random.
-      environment: { PEBBLE_VA_NOSLEEP: "1", PEBBLE_WFE_NONCEREJECT: "0" },
-      networks: [{ name: acme.name, aliases: ["pebble"] }],
-      dnsSearch: ["."],
-      start: true,
-    });
+    const acme = yield* Acme.Pebble(target);
 
     const apps = yield* Docker.Network("apps", { context: engine, internal: true });
     yield* Docker.Container("whoami", {
@@ -243,18 +207,9 @@ const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
     const traefik = yield* Proxy.Traefik("traefik", {
       target,
       inventory: inventory(labRoutes),
-      acme: {
-        server: "https://pebble:14000/dir",
-        email: "admin@example.test",
-        dns: {
-          provider: "challtestsrv",
-          url: "http://challtestsrv:8055",
-          resolver: "challtestsrv:8053",
-        },
-        ca: pebbleCa,
-      },
+      acme: Acme.acme({ ca: pebbleCa, email: "admin@example.test" }),
       crowdsec: crowdsec.bouncer,
-      networks: [acme.name, apps.name],
+      networks: [acme.network, apps.name],
       tunnel: { token: tunnelToken, ...ingress },
     });
     return {
@@ -262,7 +217,7 @@ const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
       traefik: traefik.container.name,
       cloudflared: traefik.cloudflared?.name ?? "",
       image: traefik.image.imageRef,
-      pebble: pebbleContainer.name,
+      pebble: acme.container,
     };
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 

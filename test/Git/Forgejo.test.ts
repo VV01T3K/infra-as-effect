@@ -596,6 +596,13 @@ test.provider(
           (name) => `/opt/forgejo-secrets/${name} 444 0:0`,
         ),
       ]);
+      // The backup's dump: the data as a tar, taken while Forgejo is paused, and Forgejo running again after it.
+      const dumped = yield* inGuest(
+        f.forgejoGuest,
+        `rm -rf /var/tmp/forgejo-dump && mkdir /var/tmp/forgejo-dump && DUMP=/var/tmp/forgejo-dump && export DUMP && (${Git.dataDump({ container: "forgejo" })}) && tar -tf "$DUMP/forgejo.tar" | grep -c -E '^./(data/gitea.db|git/repositories/)' && docker inspect --format '{{.State.Status}}' forgejo && rm -rf "$DUMP"`,
+      );
+      expect(Str.split(dumped, "\n")[1]).toBe("running");
+      expect(Number(Str.split(dumped, "\n")[0])).toBeGreaterThan(1);
       const runnerToken = yield* inGuest(
         f.deployGuest,
         "stat -c '%n %a %u:%g' /opt/forgejo-runner-secrets/token",

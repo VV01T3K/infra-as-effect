@@ -1,6 +1,7 @@
 import * as Docker from "@alchemy.run/docker";
 import type { Input } from "alchemy/Input";
 import * as Namespace from "alchemy/Namespace";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
 import { type PinnedImage, pinnedImage, secretFiles, type Target } from "../Target.ts";
@@ -18,6 +19,11 @@ export interface CloudflaredProps {
   readonly ingress: Input<string>;
   /** Its own fixed address on `ingress`: the one address Traefik trusts forwarded headers from. */
   readonly address: string;
+  /**
+   * Where it dials Cloudflare's edge, as `host:port`; none: where Cloudflare's DNS says. When that lookup fails it
+   * exits, so a place with no way out gives it an address that answers nothing instead: it keeps dialing.
+   */
+  readonly edge?: ReadonlyArray<string>;
   /** @default cloudflaredImage */
   readonly image?: PinnedImage;
   /**
@@ -48,7 +54,14 @@ export const Cloudflared = (id: string, props: CloudflaredProps) =>
       const container = yield* Docker.Container("container", {
         context: target.context,
         image,
-        command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:2000", "run"],
+        command: [
+          "tunnel",
+          "--no-autoupdate",
+          ...Arr.flatMap(props.edge ?? [], (address) => ["--edge", address]),
+          "--metrics",
+          "0.0.0.0:2000",
+          "run",
+        ],
         environment: { TUNNEL_TOKEN_FILE: "/run/secrets/token" },
         volumes: secrets.volumes,
         labels: secrets.labels,

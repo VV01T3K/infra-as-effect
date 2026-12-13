@@ -70,6 +70,21 @@ const objects = (value: unknown) => Arr.filter(Arr.isArray(value) ? value : [], 
 
 const now = "2026-01-01T00:00:00.000000Z";
 
+/**
+ * A tunnel's token as Cloudflare makes it: its account, its id and a secret, as JSON in base64. cloudflared reads it
+ * and exits on any other shape, so the fake hands out this one.
+ */
+export const tunnelToken = ({
+  accountId,
+  tunnelId,
+}: {
+  readonly accountId: string;
+  readonly tunnelId: string;
+}) =>
+  Buffer.from(
+    `{"a":"${accountId}","t":"${tunnelId}","s":"${Buffer.from(tunnelId).toString("base64")}"}`,
+  ).toString("base64");
+
 /** Serves a fake Cloudflare API with one account and the zones `zones`, for the enclosing scope. */
 export const serve = Effect.fn("FakeCloudflare.serve")(function* (
   zoneNames: ReadonlyArray<string>,
@@ -323,7 +338,7 @@ export const serve = Effect.fn("FakeCloudflare.serve")(function* (
       }
       if (parts[4] === "token" && method === "GET") {
         return current["deleted_at"] === null
-          ? envelope(`fake-token-${id}`)
+          ? envelope(tunnelToken({ accountId, tunnelId: id }))
           : failure(404, 1054, "Tunnel token not found");
       }
       if (parts[4] === "configurations") {

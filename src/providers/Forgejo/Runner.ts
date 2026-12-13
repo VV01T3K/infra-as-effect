@@ -85,8 +85,15 @@ const sameScope = (a: RunnerScope, b: RunnerScope) =>
     ? b.kind === "instance"
     : b.kind === "repository" && a.owner === b.owner && a.repository === b.repository;
 
-/** Whether the runner `id` is registered in `scope`. */
-const exists = (forgejo: Session, scope: RunnerScope, id: number) => {
+/**
+ * Whether the registration is in `scope`: a runner with its ID and UUID. IDs count from 1 in each Forgejo, so a
+ * Forgejo made again, or given back its data from a backup, can hold another runner under the same ID.
+ */
+const exists = (
+  forgejo: Session,
+  registration: Pick<RunnerAttributes, "scope" | "id" | "uuid">,
+) => {
+  const { scope, id } = registration;
   const operation = `reading runner ${id} of ${scopeNoun(scope)}`;
   const runner_id = String(id);
   const found =
@@ -96,7 +103,7 @@ const exists = (forgejo: Session, scope: RunnerScope, id: number) => {
           operation,
           Repo.getRepoRunner({ owner: scope.owner, repo: scope.repository, runner_id }),
         );
-  return found.pipe(Effect.map((runner) => runner !== undefined));
+  return found.pipe(Effect.map((runner) => runner?.uuid === registration.uuid));
 };
 
 export const RunnerProvider = Provider.effect(
@@ -110,7 +117,7 @@ export const RunnerProvider = Provider.effect(
       read: Effect.fn(function* ({ olds, output }) {
         if (output === undefined) return undefined;
         const forgejo = yield* session(olds.forgejo);
-        return (yield* exists(forgejo, output.scope, output.id)) ? output : undefined;
+        return (yield* exists(forgejo, output)) ? output : undefined;
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
@@ -124,7 +131,7 @@ export const RunnerProvider = Provider.effect(
           return { action: "replace" } as const;
         }
         const forgejo = yield* session(news.forgejo);
-        return output !== undefined && (yield* exists(forgejo, output.scope, output.id))
+        return output !== undefined && (yield* exists(forgejo, output))
           ? ({ action: "noop" } as const)
           : ({ action: "update", stables: ["scope"] } as const);
       }),
@@ -135,7 +142,7 @@ export const RunnerProvider = Provider.effect(
         if (
           output !== undefined &&
           sameScope(output.scope, want.scope) &&
-          (yield* exists(forgejo, output.scope, output.id))
+          (yield* exists(forgejo, output))
         ) {
           return output;
         }
@@ -171,6 +178,8 @@ export const RunnerProvider = Provider.effect(
 
       delete: Effect.fn(function* ({ olds, output }) {
         const forgejo = yield* session(olds.forgejo);
+        // Another runner may hold its ID now (`exists`): that one is not this resource's to remove.
+        if (!(yield* exists(forgejo, output))) return;
         const operation = `removing runner ${output.id} of ${scopeNoun(output.scope)}`;
         const runner_id = String(output.id);
         const removed =

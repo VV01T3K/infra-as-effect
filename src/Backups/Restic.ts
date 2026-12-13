@@ -608,10 +608,13 @@ const jobScript = (options: {
       ? `DUMP=$(mktemp -d "/var/tmp/infra-backup-$name.XXXXXX") || fail "no directory for the dump"
 trap 'rm -rf "$DUMP"' EXIT
 export DUMP
-if ! out=$( (
+# Not in a condition, where set -e would stop nothing in the dump.
+out=$( (
 set -eo pipefail
 ${dump}
-) 2>&1); then fail "the dump failed: $(printf '%s' "$out" | tail -n 3 | tr '\\n' ' ')"; fi
+) 2>&1)
+status=$?
+if [ "$status" -ne 0 ]; then fail "the dump failed: $(printf '%s' "$out" | tail -n 3 | tr '\\n' ' ')"; fi
 mount="type=bind,source=$DUMP,${target}"`
       : "volume" in source
         ? `volume=${quote(source.volume)}
