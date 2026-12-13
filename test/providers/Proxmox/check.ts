@@ -107,10 +107,11 @@ export const checkScenarios = (part: keyof typeof parts) => {
     ),
   );
 
-  const { test, beforeAll } = Test.make({
+  const testOptions = {
     providers: ProxmoxLxc.providers().pipe(Layer.provide(connection)),
     sidecar: false,
-  });
+  };
+  const { test, beforeAll } = Test.make(testOptions);
 
   /** Runs a call as root, past the provider. */
   const asRoot =
@@ -225,5 +226,13 @@ export const checkScenarios = (part: keyof typeof parts) => {
   );
 
   // Fresh vmids per run are not needed: every run resumes the stage's snapshot on a throwaway overlay.
-  scenarios({ test, environment, vmids, only: parts[part], timeout: 300_000 });
+  scenarios({
+    test,
+    options: testOptions,
+    environment,
+    vmids,
+    only: parts[part],
+    timeout: 300_000,
+    concurrency: 3,
+  });
 };

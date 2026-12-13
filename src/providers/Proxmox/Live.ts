@@ -1,6 +1,7 @@
 import * as Proxmox from "@distilled.cloud/proxmox";
 import * as Access from "@distilled.cloud/proxmox/access";
 import * as Lxc from "@distilled.cloud/proxmox/nodes_lxc";
+import * as Tasks from "@distilled.cloud/proxmox/nodes_tasks";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
@@ -8,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Record from "effect/Record";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { quote, SshClient } from "../../lib/Ssh/SshClient.ts";
@@ -29,6 +31,42 @@ const wire = (config: Readonly<Record<string, string | number>>) =>
 
 /** How long a task (create, start, shutdown, delete) may take. */
 const taskTimeout = "10 minutes";
+
+/**
+ * Polls a Proxmox VE task until it stops: starts at 250 ms and caps at 1.5 s so short tasks return promptly
+ * without polling aggressively on long operations.
+ */
+const waitForTask = (node: string, upid: string) => {
+  const timeout = () => new Proxmox.TaskTimeout({ node, upid });
+  return Effect.sleep("250 millis").pipe(
+    Effect.andThen(
+      Tasks.getNodesByNodeTasksByUpidStatus({ node, upid }).pipe(
+        Effect.repeat({
+          while: (status) => status.status !== "stopped",
+          schedule: Schedule.min([
+            Schedule.exponential("250 millis", 1.5),
+            Schedule.spaced("1500 millis"),
+          ]),
+        }),
+      ),
+    ),
+    Effect.flatMap((status) =>
+      status.exitstatus === "OK" || /^WARNINGS: \d+$/.test(status.exitstatus ?? "")
+        ? Effect.void
+        : Effect.fail(
+            new Proxmox.TaskFailed({
+              node,
+              upid,
+              message: status.exitstatus ?? "Stopped task has no exit status",
+            }),
+          ),
+    ),
+    Effect.timeoutOrElse({
+      duration: taskTimeout,
+      orElse: () => Effect.fail(timeout()),
+    }),
+  );
+};
 
 /** What any call here fails with before it is mapped. */
 type CallError =
@@ -93,13 +131,9 @@ export const LiveNode: Layer.Layer<
       operation: string,
       start: Effect.Effect<string, CallError, Proxmox.Credentials | HttpClient.HttpClient>,
     ) =>
-      call(
-        node,
-        operation,
-        start.pipe(
-          Effect.flatMap((upid) => Proxmox.waitForTask(node, upid, { timeout: taskTimeout })),
-        ),
-      ).pipe(Effect.asVoid);
+      call(node, operation, start.pipe(Effect.flatMap((upid) => waitForTask(node, upid)))).pipe(
+        Effect.asVoid,
+      );
 
     /** The token's privileges on `path`, each with whether it reaches the paths below (1) or not (0). */
     const permissions = (node: string, path: string) =>
@@ -370,9 +404,7 @@ export const LiveNode: Layer.Layer<
           guest.node,
           describe("deleting", guest),
           Lxc.deleteNodesByNodeLxcByVmid(guest).pipe(
-            Effect.flatMap((upid) =>
-              Proxmox.waitForTask(guest.node, upid, { timeout: taskTimeout }),
-            ),
+            Effect.flatMap((upid) => waitForTask(guest.node, upid)),
             Effect.asVoid,
             // Already gone: deleting is idempotent.
             Effect.catchTag("GuestNotFound", () => Effect.void),

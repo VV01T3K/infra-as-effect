@@ -3,6 +3,7 @@
 import * as os from "node:os";
 import { fileURLToPath } from "node:url";
 import * as Docker from "@alchemy.run/docker";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -373,9 +374,9 @@ const stageAddressIn = (subnet: string): Effect.Effect<string, CheckStageError> 
 
 /**
  * Brings the check stage up for the enclosing scope as the fixture stack `name` (test/fixtures/Stack.ts): resumes the
- * cached snapshot in a new container and waits until the API answers the stage's token. Closing the scope removes the
- * container and its overlay; after a killed run, the next run of the same name does. Stages that may run at once need
- * names of their own.
+ * cached snapshot in a new container, steps its clock to host UTC, and verifies the API answers the stage's token.
+ * Closing the scope removes the container and its overlay; after a killed run, the next run of the same name does.
+ * Stages that may run at once need names of their own.
  */
 export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   const [{ image, cacheVolume }, mirror] = yield* Effect.all([prepare(stageName), ensureMirror()], {
@@ -463,27 +464,7 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
       message: `the VM did not resume (container ${state}): ${logs}`,
     });
   }
-  yield* HttpClient.get(`${url}/api2/json/version`, {
-    headers: { authorization: `PVEAPIToken=${info.tokenId}=${info.tokenSecret}` },
-  }).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.catchTag("HttpClientError", (cause) =>
-      Effect.fail(CheckStageError.make({ message: `the API did not answer: ${cause.message}` })),
-    ),
-    Effect.provideService(FetchHttpClient.RequestInit, requestInit(info)),
-  );
-  yield* Effect.logInfo(`check stage: ${url} answered ${seconds(since)} after resuming`);
-
   const processes = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
-  const forward = (to: string, toPort: number, protocol: "tcp" | "udp" = "tcp") =>
-    docker(["exec", name, "check-pve", "forward", to, `${toPort}`, protocol]).pipe(
-      Effect.mapBoth({
-        onSuccess: (local) => `${address}:${local}`,
-        onFailure: (cause) =>
-          CheckStageError.make({ message: `forwarding ${to}:${toPort}: ${cause.message}` }),
-      }),
-      Effect.provide(processes),
-    );
   const fs = yield* FileSystem.FileSystem;
   const keyDirectory = yield* fs
     .makeTempDirectoryScoped({ prefix: yield* Owner.prefix("iae-check-node") })
@@ -497,6 +478,86 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
       CheckStageError.make({ message: `the node's key: ${cause.message}` }),
     ),
   );
+  const runOnNode = (script: string) =>
+    Process.run(
+      "ssh",
+      [
+        "-F",
+        "/dev/null",
+        "-i",
+        nodeKey,
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        `UserKnownHostsFile=${knownHosts}`,
+        "-o",
+        "StrictHostKeyChecking=yes",
+        `root@${address}`,
+        "sh -s",
+      ],
+      { stdin: script },
+    );
+
+  // Step the resumed snapshot's clock to host UTC before the first API request: the snapshot's clock is frozen at
+  // build time, so without this chrony steps it later and expires pveproxy's wall-clock socket timeout mid-request
+  // (and certificates signed now would not be valid yet). SIGKILL stops the snapshotted chronyd immediately without
+  // waiting ~16 s for its blocked NTP-pool DNS lookup on `restrict=on`; waiting for systemd to reap the unit and
+  // blocking on `systemctl start chrony` (`Type=notify`) confirms both clean teardown and fresh startup.
+  const epoch = ((yield* Clock.currentTimeMillis) / 1000).toFixed(3);
+  yield* runOnNode(`set -e
+systemctl kill --signal=KILL chrony || true
+i=0
+while [ "$i" -lt 40 ] && systemctl is-active --quiet chrony; do sleep 0.05; i=$((i + 1)); done
+if systemctl is-active --quiet chrony; then
+  echo "chrony did not stop within 2 s" >&2
+  exit 1
+fi
+date -u -s @${epoch} >/dev/null
+systemctl reset-failed chrony || true
+systemctl start chrony
+`).pipe(
+    Effect.mapError((cause) =>
+      CheckStageError.make({ message: `stepping the resumed node's clock: ${cause.message}` }),
+    ),
+    Effect.timeoutOrElse({
+      duration: Duration.seconds(30),
+      orElse: () =>
+        Effect.fail(
+          CheckStageError.make({
+            message: "stepping the resumed node's clock timed out after 30 s",
+          }),
+        ),
+    }),
+  );
+
+  yield* HttpClient.get(`${url}/api2/json/version`, {
+    headers: { authorization: `PVEAPIToken=${info.tokenId}=${info.tokenSecret}` },
+  }).pipe(
+    Effect.flatMap(HttpClientResponse.filterStatusOk),
+    Effect.catchTag("HttpClientError", (cause) =>
+      Effect.fail(CheckStageError.make({ message: `the API did not answer: ${cause.message}` })),
+    ),
+    Effect.provideService(FetchHttpClient.RequestInit, requestInit(info)),
+  );
+  yield* Effect.logInfo(`check stage: ${url} answered ${seconds(since)} after resuming`);
+
+  const forward = (to: string, toPort: number, protocol: "tcp" | "udp" = "tcp") =>
+    docker(["exec", name, "check-pve", "forward", to, `${toPort}`, protocol]).pipe(
+      Effect.mapBoth({
+        onSuccess: (local) => `${address}:${local}`,
+        onFailure: (cause) =>
+          CheckStageError.make({ message: `forwarding ${to}:${toPort}: ${cause.message}` }),
+      }),
+      Effect.provide(processes),
+    );
   const trust = Effect.fnUntraced(
     function* (ca: CertificateAuthority["Service"]) {
       const certificate = yield* ca.signHostKey({
@@ -518,30 +579,8 @@ HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
 MaxSessions 64
 EOF
 systemctl reload ssh
-# The resumed clock is where the snapshot stopped it until chrony steps it (first-boot.sh): certificates made now are
-# not valid yet before that.
-chronyc waitsync 60 0.1 0 1 >/dev/null
 `;
-      yield* Process.run(
-        "ssh",
-        [
-          "-F",
-          "/dev/null",
-          "-i",
-          nodeKey,
-          "-o",
-          "IdentitiesOnly=yes",
-          "-o",
-          "BatchMode=yes",
-          "-o",
-          `UserKnownHostsFile=${knownHosts}`,
-          "-o",
-          "StrictHostKeyChecking=yes",
-          `root@${address}`,
-          "sh -s",
-        ],
-        { stdin: script },
-      );
+      yield* runOnNode(script);
       return {
         knownHosts: `@cert-authority ${info.node},${nodeAddress},10.0.2.* ${ca.hostCaPublicKey}`,
         aliases: { [info.node]: { hostName: address, port: 22 } },

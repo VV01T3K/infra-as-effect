@@ -1,8 +1,9 @@
 /* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
 // The Proxmox.Lxc tests, shared by live (Proxmox VE's API) and local (dev-guest containers). Each file supplies an
 // Environment: where guests go, and how a test sees them without the provider.
-import { expect } from "bun:test";
+import bun, { expect } from "bun:test";
 import type * as Test from "@alchemy.run/test/Bun";
+import * as Core from "@alchemy.run/test/Core";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import { DestroyError } from "alchemy/Apply";
 import * as Plan from "alchemy/Plan";
@@ -10,10 +11,12 @@ import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as State from "alchemy/State";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Record from "effect/Record";
+import * as Semaphore from "effect/Semaphore";
 import * as Str from "effect/String";
 import { createConfig, type Observed } from "../../../src/providers/Proxmox/Config.ts";
 import * as Proxmox from "../../../src/providers/Proxmox/index.ts";
@@ -170,23 +173,44 @@ export interface Vmids {
 
 export type Scenario = keyof Vmids;
 
+/** Scenarios that mutate shared token or ACL state and must never overlap any other scenario. */
+const exclusiveScenarios: ReadonlySet<Scenario> = new Set(["forbidden", "privileges", "binds"]);
+
+const deadlineMarginMs = 5_000;
+
 export const scenarios = ({
   test,
+  options,
   environment,
   vmids,
   only,
   timeout,
+  concurrency = 1,
 }: {
   readonly test: Harness["test"];
+  /** Passed to `Test.make`: needed to run independent scenarios concurrently with private scratch stacks. */
+  readonly options?: Core.MakeOptions;
   readonly environment: Effect.Effect<Environment, unknown>;
   readonly vmids: Vmids;
   /** The scenarios this file runs; every one when left out. */
   readonly only?: ReadonlyArray<Scenario>;
   readonly timeout: number;
+  /** Max independent scenarios to run concurrently; exclusive ACL/token scenarios always run alone. */
+  readonly concurrency?: number;
 }) => {
-  /** Registers `scenario`'s test if this file runs it. */
+  const limit = Math.max(1, concurrency);
+  const semaphore = Semaphore.makeUnsafe(limit);
+  const concurrent: Array<Parameters<Harness["test"]["provider"]>> = [];
+  const exclusive: Array<Parameters<Harness["test"]["provider"]>> = [];
+
+  /** Collects `scenario` if this file runs it; independent scenarios register before exclusive ones. */
   const provider = (scenario: Scenario, ...args: Parameters<Harness["test"]["provider"]>) => {
-    if (only === undefined || only.includes(scenario)) test.provider(...args);
+    if (only !== undefined && !only.includes(scenario)) return;
+    if (options !== undefined && limit > 1 && !exclusiveScenarios.has(scenario)) {
+      concurrent.push(args);
+    } else {
+      exclusive.push(args);
+    }
   };
 
   provider(
@@ -769,4 +793,38 @@ export const scenarios = ({
       }),
     { timeout },
   );
+
+  // Register independent scenarios concurrently (bounded by `semaphore`) before exclusive ACL/token scenarios.
+  if (options !== undefined) {
+    const batches = Math.max(1, Math.ceil(concurrent.length / limit));
+    for (const [name, fn, opts] of concurrent) {
+      const testTimeout = typeof opts === "number" ? opts : opts?.timeout;
+      // Outer Bun timeout accounts for semaphore queuing; per-scenario execution still enforces `testTimeout`.
+      const bunOpts =
+        testTimeout === undefined || batches === 1
+          ? opts
+          : typeof opts === "number"
+            ? testTimeout * batches
+            : { ...opts, timeout: testTimeout * batches };
+      bun.test.concurrent(
+        name,
+        () => {
+          const scratch = Core.scratchStack(options, name);
+          const body = fn(scratch);
+          const bounded =
+            testTimeout === undefined || testTimeout <= deadlineMarginMs * 2
+              ? body
+              : body.pipe(Effect.timeout(Duration.millis(testTimeout - deadlineMarginMs)));
+          return Core.run(
+            Core.withProviders(semaphore.withPermit(bounded), options, scratch.name),
+            { ...options, state: scratch.state },
+          );
+        },
+        bunOpts,
+      );
+    }
+  }
+  for (const [name, fn, opts] of exclusive) {
+    test.provider(name, (stack) => semaphore.withPermits(limit)(fn(stack)), opts);
+  }
 };

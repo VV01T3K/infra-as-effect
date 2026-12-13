@@ -201,12 +201,14 @@ record the new reason here.
   part superseded 2026-12-13 by the allowlisted Squid mirror above). Originally its templates carried the packages the
   lab's guests install in their package caches, downloaded when the image was built (as the dev guest images still do),
   with no mirror access; that part is replaced by the allowlisted Squid mirror over `guestfwd` while keeping
-  `restrict=on`. Still current: the node's SSH takes a key made at build time, used only to make it trust the run's
-  `CertificateAuthority`; guests are reached through the node (`ProxyJump`) and their ports through ports of the stage
-  container (QEMU's `hostfwd_add`). The stage container has a network of its own outside Docker's pools: QEMU hands a
-  forwarded connection on from this computer's address on that network, and a guest's Docker engine holds the default
-  pools, so an answer to 172.17.0.1 stayed in the guest. `trust` waits for chrony: the resumed clock lags the
-  snapshot's age until it steps (230 s seen), and certificates signed now are not valid yet. cloudflared dials an edge
+  `restrict=on`. Still current: the node's SSH takes a key made at build time, used only to step the clock and make it
+  trust the run's `CertificateAuthority`; guests are reached through the node (`ProxyJump`) and their ports through
+  ports of the stage container (QEMU's `hostfwd_add`). The stage container has a network of its own outside Docker's
+  pools: QEMU hands a forwarded connection on from this computer's address on that network, and a guest's Docker engine
+  holds the default pools, so an answer to 172.17.0.1 stayed in the guest. Right after resuming (before the first API
+  call), the stage steps the VM's clock to host UTC and restarts chrony: the resumed clock lags the snapshot's age until
+  stepped (230 s seen), so certificates signed now would not be valid yet and a later chrony step would expire
+  pveproxy's socket timeout mid-request. cloudflared dials an edge
   that answers nothing (`edge`): looking Cloudflare's edge up fails in the stage, and then it exits and Docker restarts
   it again and again. A stand-in resolver the lab's DNS forwards to doesn't do: Technitium validates DNSSEC and no
   stand-in proves an answer unsigned. Open (2026-12-13, engine gap): `@alchemy.run/docker` reads a container between

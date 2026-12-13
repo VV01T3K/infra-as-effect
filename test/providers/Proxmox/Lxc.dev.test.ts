@@ -97,7 +97,8 @@ const providers = Layer.effect(
   Layer.provide(refusingNode),
 );
 
-const { test, beforeAll, afterAll } = Test.make({ providers, sidecar: false });
+const testOptions = { providers, sidecar: false };
+const { test, beforeAll, afterAll } = Test.make(testOptions);
 
 const Inspected = Schema.Struct({
   State: Schema.Struct({ Running: Schema.Boolean, Pid: Schema.Int }),
@@ -181,6 +182,7 @@ afterAll(removeGuests);
 
 scenarios({
   test,
+  options: testOptions,
   environment,
   vmids: {
     lifecycle: 200,
@@ -198,4 +200,5 @@ scenarios({
   },
   // The check stage's budget: a scenario stops and restarts guests several times.
   timeout: 300_000,
+  concurrency: 3,
 });
