@@ -39,20 +39,22 @@ const credentials = (pve: Check.CheckStage, tokenId: string, tokenSecret: Redact
   tokenSecret,
 });
 
-const ssh = Layer.effect(
-  SshClient,
-  Deferred.await(login).pipe(Effect.flatMap(SshClient.make)),
-).pipe(Layer.orDie);
+const ssh = login.pipe(
+  Deferred.await,
+  Effect.flatMap(SshClient.make),
+  Layer.effect(SshClient),
+  Layer.orDie,
+);
 const connection = Layer.mergeAll(
-  Layer.effect(
-    Proxmox.Credentials,
-    Deferred.await(pveReady).pipe(
-      Effect.map((pve) => Effect.succeed(credentials(pve, pve.tokenId, pve.tokenSecret))),
-    ),
+  pveReady.pipe(
+    Deferred.await,
+    Effect.map((pve) => Effect.succeed(credentials(pve, pve.tokenId, pve.tokenSecret))),
+    Layer.effect(Proxmox.Credentials),
   ),
-  Layer.effect(
-    FetchHttpClient.RequestInit,
-    Deferred.await(pveReady).pipe(Effect.map(Check.requestInit)),
+  pveReady.pipe(
+    Deferred.await,
+    Effect.map(Check.requestInit),
+    Layer.effect(FetchHttpClient.RequestInit),
   ),
 );
 

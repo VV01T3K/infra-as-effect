@@ -52,14 +52,13 @@ const dockerConfig = Deferred.makeUnsafe<string>();
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(DockerSsh.providers(), Host.providers(), Backups.providers()).pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))),
+      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
     ),
     Layer.provide(
-      Layer.effect(
-        DockerEnvironment,
-        Deferred.await(dockerConfig).pipe(
-          Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        ),
+      dockerConfig.pipe(
+        Deferred.await,
+        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+        Layer.effect(DockerEnvironment),
       ),
     ),
     Layer.orDie,

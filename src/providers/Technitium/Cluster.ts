@@ -383,7 +383,7 @@ const converged = (props: ClusterProps, assessment: Assessment, output?: Cluster
 
 /** Runs `use` with a session on `node`, closed afterwards. */
 const withSession = <A, E, R>(node: ClusterNode, use: (api: Session) => Effect.Effect<A, E, R>) =>
-  Effect.scoped(Effect.flatMap(session(node.url), use));
+  session(node.url).pipe(Effect.flatMap(use), Effect.scoped);
 
 export const ClusterProvider = Provider.effect(
   Cluster,

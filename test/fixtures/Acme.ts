@@ -9,11 +9,11 @@ import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts"
 
 export const pebble: PinnedImage = {
   name: "ghcr.io/letsencrypt/pebble",
-  tag: "2.10.0@sha256:68cf1ec8a8db96f64244d5f559c448bc8e54f2934e0dd53a414eabffda7a6f22",
+  tag: "2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef",
 };
 export const challtestsrv: PinnedImage = {
   name: "ghcr.io/letsencrypt/pebble-challtestsrv",
-  tag: "2.10.0@sha256:df85447c39114cd2b3da971e751682ad2db19a996034b47d5392cd4a0f43406a",
+  tag: "2.10.3@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c",
 };
 
 const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;

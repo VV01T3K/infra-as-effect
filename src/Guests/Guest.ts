@@ -3,6 +3,7 @@ import type { InputProps } from "alchemy/Input";
 import * as Namespace from "alchemy/Namespace";
 import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
+import * as Function from "effect/Function";
 import * as Host from "../providers/Host/index.ts";
 import * as Proxmox from "../providers/Proxmox/index.ts";
 import type { Target, Value } from "../Target.ts";
@@ -36,11 +37,17 @@ export const lxc = (id: string, props: InputProps<GuestProps>) =>
       const guest = yield* Proxmox.LxcGuest("guest", lxcProps);
       const restart = yield* Proxmox.LxcRestart("guest-restart", { ...lxcProps, guest });
       // Mapped: a resource handed on as it is reaches a dependent as its stable attributes while it updates, with no
-      // edge to wait on.
+      // edge to wait on. Through `Function.pipe`: Alchemy's resource proxy has no `pipe` method at run time.
       const sshd = yield* Proxmox.LxcSsh("ssh", {
         machine,
-        guest: Output.map(Output.of(guest), (attributes) => attributes),
-        restart: Output.map(Output.of(restart), (attributes) => attributes),
+        guest: Function.pipe(
+          Output.of(guest),
+          Output.map((attributes) => attributes),
+        ),
+        restart: Function.pipe(
+          Output.of(restart),
+          Output.map((attributes) => attributes),
+        ),
         names,
       });
       return { guest, host: sshd.host } satisfies Guest;

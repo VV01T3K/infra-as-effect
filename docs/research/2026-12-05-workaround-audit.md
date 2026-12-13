@@ -90,6 +90,7 @@ workaround (outside the four requested verdicts, listed so step 2 doesn't re-exa
 - **Works around:** tsrs's launcher (`node_modules/tsrs/lib/tsrs.js:4-7`) and oxlint's CLI (`node_modules/oxlint/dist/cli.js:83`) both restore blocking stdio with `process.stdout._handle?.setBlocking?.(true)`, which Bun lacks; `[run] bun = true` runs both on Bun.
 - **Evidence (run here):** Bun 1.4.5: `typeof process.stdout._handle?.setBlocking` is `undefined`; `process.execve` exists (the script's comment says Bun has neither: half wrong). After Bun writes to a pipe, the pipe is `O_NONBLOCK` (checked with `fcntl` in a child). With 2,500 floating promises in one file: through the wrapper, all 2,500 diagnostics arrive (749 KB); through the stock launcher, oxlint fails with "Failed to parse tsgolint diagnostic payload: control character". Separately, `bun run lint … | cat` cuts oxlint's own output at 65,686 bytes (219 of 2,500 diagnostics; exit code stays 1): the open item from phase 1, same cause, not fixed by the wrapper.
 - **Drop when:** Bun implements `setBlocking` (or stops leaving stdio non-blocking) or tsrs/oxlint stop relying on it; rerun the 2,500-diagnostic test, piped. Until then, CI should send lint output to a file, not a pipe.
+- **Dropped (2026-12-13):** tsrs 7.1.0-rc.3 retries stdout writes on `EAGAIN`. Through the stock launcher under `bun run lint`, all 2,500 diagnostics arrive (1.17 MB, to a file); piped, oxlint's own output is still cut at 65,677 bytes, as before.
 
 ### R2. The `ssh` wrapper first on `PATH` for Docker (S)
 

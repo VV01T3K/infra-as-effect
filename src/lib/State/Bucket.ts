@@ -237,8 +237,11 @@ export const bucket = Layer.effect(
       | Path.Path
       | StateEncryption
     >();
-    return yield* Effect.cached(
-      Scope.provide(makeStore, scope).pipe(Effect.orDie, Effect.provideContext(context)),
+    return yield* makeStore.pipe(
+      Scope.provide(scope),
+      Effect.orDie,
+      Effect.provideContext(context),
+      Effect.cached,
     );
   }),
 ).pipe(Layer.provide(passphraseEncryption()), Layer.orDie);

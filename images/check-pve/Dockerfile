@@ -20,7 +20,7 @@ RUN apk add --no-cache xz \
     openssh-server docker samba curl \
  && tar -cJf /alpine.tar.xz --numeric-owner -C /rootfs .
 
-FROM debian:trixie-20261104-slim AS debian-template
+FROM debian:trixie-20261123-slim AS debian-template
 RUN apt-get update \
   && apt-get install -y --no-install-recommends zstd \
   && rm -rf /var/lib/apt/lists/*
@@ -57,7 +57,7 @@ RUN mkdir /rootfs \
  && cp /tmp/resolv.conf /rootfs/etc/resolv.conf \
  && tar -cpf - --numeric-owner -C /rootfs . | zstd -q -T0 -o /debian.tar.zst
 
-FROM debian:trixie-20261104-slim
+FROM debian:trixie-20261123-slim
 
 # QEMU, the tools that prepare the automated-installation ISO, and what the script talks to them with.
 RUN apt-get update \

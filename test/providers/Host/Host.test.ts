@@ -29,7 +29,10 @@ const unsignedLogin = Deferred.makeUnsafe<Options>();
 const providersFor = (login: Deferred.Deferred<Options>) =>
   Host.providers().pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))).pipe(
+      login.pipe(
+        Deferred.await,
+        Effect.flatMap(SshClient.make),
+        Layer.effect(SshClient),
         Layer.orDie,
       ),
     ),

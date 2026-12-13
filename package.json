@@ -7,7 +7,7 @@
     "vendor": "scripts/vendor.sh",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
-    "lint": "EFFECT_TSGO_TSGOLINT_PATH=scripts/tsrs-lint.sh oxlint -c oxlint.config.ts",
+    "lint": "EFFECT_TSGO_TSGOLINT_PATH=node_modules/.bin/tsrs-lint oxlint -c oxlint.config.ts",
     "typecheck": "tsrs --noEmit",
     "test": "bun test --parallel=6 --timings=test/timings.json --path-ignore-patterns='**/*.lab.test.ts'",
     "test:changed": "scripts/test-changed.sh",
@@ -22,18 +22,18 @@
     "@distilled.cloud/s3": "1.0.0-rc.23",
     "@distilled.cloud/technitium": "1.0.0-rc.23",
     "@distilled.cloud/unifi": "1.0.0-rc.23",
-    "@effect/platform-bun": "4.2.0",
-    "@effect/platform-node": "4.2.0",
+    "@effect/platform-bun": "4.2.1",
+    "@effect/platform-node": "4.2.1",
     "alchemy": "2.0.0-beta.88",
-    "effect": "4.2.0"
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@alchemy.run/test": "2.0.0-beta.88",
-    "@effect/tsgo": "0.74.1",
+    "@effect/tsgo": "0.77.1",
     "@types/bun": "1.4.5",
-    "oxfmt": "0.81.0",
-    "oxlint": "1.95.0",
-    "tsrs": "7.1.0-beta.tsrs5"
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "tsrs": "7.1.0-rc.3"
   },
   "patchedDependencies": {
     "@alchemy.run/docker@2.0.0-beta.88": "patches/@alchemy.run%2Fdocker@2.0.0-beta.88.patch"

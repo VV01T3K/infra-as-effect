@@ -90,17 +90,21 @@ export const checkScenarios = (part: keyof typeof parts) => {
 
   // The provider's connection, from the stage once `beforeAll` has it, with whichever token `current` holds.
   const connection = Layer.mergeAll(
-    Layer.effect(
-      Proxmox.Credentials,
-      Deferred.await(stageReady).pipe(
-        Effect.map((stage) => credentials(stage, Ref.get(stage.current))),
-      ),
+    stageReady.pipe(
+      Deferred.await,
+      Effect.map((stage) => credentials(stage, Ref.get(stage.current))),
+      Layer.effect(Proxmox.Credentials),
     ),
-    Layer.effect(
-      FetchHttpClient.RequestInit,
-      Deferred.await(stageReady).pipe(Effect.map((stage) => Check.requestInit(stage.pve))),
+    stageReady.pipe(
+      Deferred.await,
+      Effect.map((stage) => Check.requestInit(stage.pve)),
+      Layer.effect(FetchHttpClient.RequestInit),
     ),
-    Layer.effect(SshClient, Deferred.await(stageReady).pipe(Effect.map((stage) => stage.ssh))),
+    stageReady.pipe(
+      Deferred.await,
+      Effect.map((stage) => stage.ssh),
+      Layer.effect(SshClient),
+    ),
   );
 
   const { test, beforeAll } = Test.make({

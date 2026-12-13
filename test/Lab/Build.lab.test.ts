@@ -121,34 +121,36 @@ const cloudflare = Deferred.makeUnsafe<Cloudflare.Connection>();
 /** The OpenBao providers' token: one with the deploy policy, made once OpenBao is opened. */
 const baoToken = Ref.makeUnsafe<Redacted.Redacted | undefined>(undefined);
 
-const ssh = Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make)));
-const environment = Layer.effect(
-  DockerEnvironment,
-  Deferred.await(dockerConfig).pipe(Effect.map((directory) => ({ DOCKER_CONFIG: directory }))),
+const ssh = login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient));
+const environment = dockerConfig.pipe(
+  Deferred.await,
+  Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+  Layer.effect(DockerEnvironment),
 );
 /** The stage's Proxmox VE API with its token, its certificate pinned. */
 const pveApi = Layer.mergeAll(
-  Layer.effect(
-    PveApi.Credentials,
-    Deferred.await(pve).pipe(
-      Effect.map((stage) =>
-        Effect.succeed({
-          endpoint: `${stage.url}/api2/json`,
-          tokenId: Redacted.make(stage.tokenId),
-          tokenSecret: stage.tokenSecret,
-        }),
-      ),
+  pve.pipe(
+    Deferred.await,
+    Effect.map((stage) =>
+      Effect.succeed({
+        endpoint: `${stage.url}/api2/json`,
+        tokenId: Redacted.make(stage.tokenId),
+        tokenSecret: stage.tokenSecret,
+      }),
     ),
+    Layer.effect(PveApi.Credentials),
   ),
-  Layer.effect(
-    FetchHttpClient.RequestInit,
-    Deferred.await(pve).pipe(Effect.map(Check.requestInit)),
+  pve.pipe(
+    Deferred.await,
+    Effect.map(Check.requestInit),
+    Layer.effect(FetchHttpClient.RequestInit),
   ),
 );
 /** Requests for a guest go to its forward. */
-const guestFetch = Layer.effect(
-  FetchHttpClient.Fetch,
-  Deferred.await(reach).pipe(Effect.map(GuestReach.guestFetch)),
+const guestFetch = reach.pipe(
+  Deferred.await,
+  Effect.map(GuestReach.guestFetch),
+  Layer.effect(FetchHttpClient.Fetch),
 );
 
 /** The guests stack: the scratch stack of the test, its providers live. */
@@ -160,7 +162,7 @@ const { test, beforeAll } = Test.make({
     DockerSsh.providers(),
   ).pipe(
     Layer.provide(ssh),
-    Layer.provide(Layer.effect(CertificateAuthority, Deferred.await(ca))),
+    Layer.provide(ca.pipe(Deferred.await, Layer.effect(CertificateAuthority))),
     Layer.provide(environment),
     Layer.orDie,
   ),
@@ -183,7 +185,7 @@ const coreProviders = Layer.mergeAll(
 
 /** Cloudflare's API, the fake on this computer; its layer brings its own HTTP client. */
 const cloudflareProviders = Cloudflare.providers().pipe(
-  Layer.provide(Layer.succeed(Cloudflare.Credentials, Deferred.await(cloudflare))),
+  Layer.provide(cloudflare.pipe(Deferred.await, Layer.succeed(Cloudflare.Credentials))),
 );
 
 /** Every other service, and what the stack keeps in OpenBao, Forgejo and Technitium. */
@@ -196,14 +198,13 @@ const servicesProviders = Layer.mergeAll(
   Proxmox.providers().pipe(Layer.provide(pveApi)),
   OpenBao.providers().pipe(
     Layer.provide(
-      Layer.succeed(
-        OpenBao.Credentials,
-        // Set once OpenBao is opened; nothing calls it before.
-        Ref.get(baoToken).pipe(
-          Effect.flatMap(Effect.fromNullishOr),
-          Effect.map((token) => ({ address: `http://${zoltan.address}:8200`, token })),
-          Effect.orDie,
-        ),
+      // Set once OpenBao is opened; nothing calls it before.
+      baoToken.pipe(
+        Ref.get,
+        Effect.flatMap(Effect.fromNullishOr),
+        Effect.map((token) => ({ address: `http://${zoltan.address}:8200`, token })),
+        Effect.orDie,
+        Layer.succeed(OpenBao.Credentials),
       ),
     ),
   ),
@@ -216,7 +217,7 @@ const servicesProviders = Layer.mergeAll(
           Technitium.Credentials,
           Effect.succeed({ username: Nodes.username, password: technitiumPassword }),
         ),
-        Layer.effect(FetchHttpClient.RequestInit, Deferred.await(runCa).pipe(Effect.map(trusting))),
+        runCa.pipe(Deferred.await, Effect.map(trusting), Layer.effect(FetchHttpClient.RequestInit)),
       ),
     ),
   ),

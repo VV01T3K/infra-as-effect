@@ -7,6 +7,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Num from "effect/Number";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Path from "effect/Path";
@@ -99,7 +100,7 @@ const nextDisk = (guest: Guest, file: ConfigFile) => {
       return match === null ? Result.failVoid : Result.succeed(Number(match[1]));
     },
   );
-  return numbers.length === 0 ? 0 : Math.max(...numbers) + 1;
+  return Arr.isArrayNonEmpty(numbers) ? Arr.max(numbers, Num.Order) + 1 : 0;
 };
 
 /**

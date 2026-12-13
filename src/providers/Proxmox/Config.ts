@@ -576,7 +576,12 @@ export const changes = ({
   const fromRunning = Arr.map(mounts, (mount) => atPath(runningMounts, mount.path, () => true));
   /** Keys that keep the volume of a wanted path: never removed, never given to a new one. */
   const kept = new Set(
-    Arr.flatMap(fromRunning, (match) => Option.toArray(Option.map(match, (m) => m.key))),
+    Arr.flatMap(fromRunning, (match) =>
+      match.pipe(
+        Option.map((m) => m.key),
+        Option.toArray,
+      ),
+    ),
   );
   // The running guest's bind mounts keep their keys too, before any pending volume is matched to one.
   const binds = props.bindMounts ?? [];

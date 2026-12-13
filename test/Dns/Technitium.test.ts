@@ -47,23 +47,23 @@ const { test, beforeAll } = Test.make({
             Technitium.Credentials,
             Effect.succeed({ username: Nodes.username, password }),
           ),
-          Layer.effect(
-            FetchHttpClient.RequestInit,
-            Effect.map(Deferred.await(ca), Nodes.requestInit),
+          ca.pipe(
+            Deferred.await,
+            Effect.map(Nodes.requestInit),
+            Layer.effect(FetchHttpClient.RequestInit),
           ),
         ),
       ),
     ),
   ).pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))),
+      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
     ),
     Layer.provide(
-      Layer.effect(
-        DockerEnvironment,
-        Deferred.await(dockerConfig).pipe(
-          Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        ),
+      dockerConfig.pipe(
+        Deferred.await,
+        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+        Layer.effect(DockerEnvironment),
       ),
     ),
     Layer.orDie,

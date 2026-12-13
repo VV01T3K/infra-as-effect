@@ -42,13 +42,12 @@ interface Ready {
 
 const ready = Deferred.makeUnsafe<Ready>();
 
-const connection = Layer.effect(
-  OpenBao.Credentials,
-  Deferred.await(ready).pipe(
-    Effect.map(({ stage, current }) =>
-      Ref.get(current).pipe(Effect.map((token) => ({ address: stage.address, token }))),
-    ),
+const connection = ready.pipe(
+  Deferred.await,
+  Effect.map(({ stage, current }) =>
+    Ref.get(current).pipe(Effect.map((token) => ({ address: stage.address, token }))),
   ),
+  Layer.effect(OpenBao.Credentials),
 );
 
 const { test, beforeAll } = Test.make({
@@ -61,7 +60,10 @@ const hostAddress = Deferred.makeUnsafe<string>();
 const overSsh = Test.make({
   providers: Host.providers().pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(hostLogin).pipe(Effect.flatMap(SshClient.make))).pipe(
+      hostLogin.pipe(
+        Deferred.await,
+        Effect.flatMap(SshClient.make),
+        Layer.effect(SshClient),
         Layer.orDie,
       ),
     ),

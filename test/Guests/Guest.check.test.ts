@@ -47,32 +47,31 @@ const { test, beforeAll } = Test.make({
     DockerSsh.providers(),
   ).pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))),
+      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
     ),
-    Layer.provide(Layer.effect(CertificateAuthority, Deferred.await(ca))),
+    Layer.provide(ca.pipe(Deferred.await, Layer.effect(CertificateAuthority))),
     Layer.provide(
       Layer.mergeAll(
-        Layer.effect(
-          PveApi.Credentials,
-          Deferred.await(pve).pipe(
-            Effect.map((stage) =>
-              Effect.succeed({
-                endpoint: `${stage.url}/api2/json`,
-                tokenId: Redacted.make(stage.tokenId),
-                tokenSecret: stage.tokenSecret,
-              }),
-            ),
+        pve.pipe(
+          Deferred.await,
+          Effect.map((stage) =>
+            Effect.succeed({
+              endpoint: `${stage.url}/api2/json`,
+              tokenId: Redacted.make(stage.tokenId),
+              tokenSecret: stage.tokenSecret,
+            }),
           ),
+          Layer.effect(PveApi.Credentials),
         ),
-        Layer.effect(
-          FetchHttpClient.RequestInit,
-          Deferred.await(pve).pipe(Effect.map(Check.requestInit)),
+        pve.pipe(
+          Deferred.await,
+          Effect.map(Check.requestInit),
+          Layer.effect(FetchHttpClient.RequestInit),
         ),
-        Layer.effect(
-          DockerEnvironment,
-          Deferred.await(dockerConfig).pipe(
-            Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-          ),
+        dockerConfig.pipe(
+          Deferred.await,
+          Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+          Layer.effect(DockerEnvironment),
         ),
       ),
     ),

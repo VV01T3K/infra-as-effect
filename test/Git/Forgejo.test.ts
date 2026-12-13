@@ -62,18 +62,17 @@ const { test, beforeAll } = Test.make({
     Host.providers(),
     Forgejo.providers(),
     OpenBao.providers().pipe(
-      Layer.provide(Layer.succeed(OpenBao.Credentials, Deferred.await(baoConnection))),
+      Layer.provide(baoConnection.pipe(Deferred.await, Layer.succeed(OpenBao.Credentials))),
     ),
   ).pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))),
+      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
     ),
     Layer.provide(
-      Layer.effect(
-        DockerEnvironment,
-        Deferred.await(dockerConfig).pipe(
-          Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        ),
+      dockerConfig.pipe(
+        Deferred.await,
+        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+        Layer.effect(DockerEnvironment),
       ),
     ),
     Layer.orDie,
@@ -575,7 +574,7 @@ test.provider(
 
       // Up, at its own address with its own certificate, the administrator's password OpenBao's.
       const version = yield* api(f, asAdmin(password), "version");
-      expect(version).toContain("17.0.2");
+      expect(version).toContain("17.0.3");
       const fromBao = yield* f.bao.client.read(
         "secret/data/services/forgejo",
         "reading Forgejo's secrets",
@@ -624,9 +623,12 @@ test.provider(
           tlsKey: f.tls.key,
         },
         (secret) =>
-          Arr.some(
-            Str.split(Redacted.value(secret), "\n"),
-            (line) => line !== "" && !Str.startsWith("-----")(line) && Str.includes(line)(env),
+          secret.pipe(
+            Redacted.value,
+            Str.split("\n"),
+            Arr.some(
+              (line) => line !== "" && !Str.startsWith("-----")(line) && Str.includes(line)(env),
+            ),
           ),
       );
       expect(Record.keys(inEnv)).toEqual([]);

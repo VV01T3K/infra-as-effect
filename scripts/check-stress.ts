@@ -6,6 +6,7 @@ import * as Arr from "effect/Array";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Num from "effect/Number";
 import * as Check from "../test/fixtures/ProxmoxVe.ts";
 
 const [parallel = 4, rounds = 5] = Arr.map(process.argv.slice(2), Number);
@@ -27,9 +28,7 @@ const round = (index: number) =>
 
 const program = Effect.forEach(Arr.range(1, rounds), round, { concurrency: 1 }).pipe(
   Effect.flatMap((failed) =>
-    Console.log(
-      `${Arr.reduce(failed, 0, (sum, n) => sum + n)} of ${parallel * rounds} stages failed`,
-    ),
+    Console.log(`${Num.sumAll(failed)} of ${parallel * rounds} stages failed`),
   ),
   Effect.provide([BunServices.layer, FetchHttpClient.layer]),
 );

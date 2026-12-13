@@ -10,6 +10,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Num from "effect/Number";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -189,7 +190,7 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
 
   /** Starts server `name` on an empty volume: a new node, or one rebuilt. */
   const start = Effect.fnUntraced(function* (name: string) {
-    const n = yield* Ref.updateAndGet(generation, (value) => value + 1);
+    const n = yield* Ref.updateAndGet(generation, Num.increment);
     const container = `${prefix}-${name}-${n}`;
     yield* openssl([
       "req",

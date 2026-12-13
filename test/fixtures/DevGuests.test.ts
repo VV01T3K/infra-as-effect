@@ -197,9 +197,9 @@ test(
       Stream.filter((line) => Str.startsWith("READY ")(line)),
       Stream.runHead,
     );
-    const [network = "", guest = ""] = Option.getOrElse(
-      Option.map(ready, (line) => Str.split(Str.slice(6)(line), " ")),
-      () => [],
+    const [network = "", guest = ""] = ready.pipe(
+      Option.map((line) => Str.split(Str.slice(6)(line), " ")),
+      Option.getOrElse(() => []),
     );
     expect(network).toStartWith("iae-dev-");
     expect(guest).toStartWith("iae-pve-");

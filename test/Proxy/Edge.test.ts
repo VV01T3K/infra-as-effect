@@ -25,7 +25,7 @@ const connection = Deferred.makeUnsafe<Cloudflare.Connection>();
 
 const { test, beforeAll } = Test.make({
   providers: Cloudflare.providers().pipe(
-    Layer.provide(Layer.succeed(Cloudflare.Credentials, Deferred.await(connection))),
+    Layer.provide(connection.pipe(Deferred.await, Layer.succeed(Cloudflare.Credentials))),
   ),
 });
 

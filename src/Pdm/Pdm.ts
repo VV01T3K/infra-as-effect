@@ -125,7 +125,7 @@ export const Pdm = <const Machine extends string>(id: string, props: PdmProps<Ma
 
       // root's password as its SHA-512 crypt hash, set with `chpasswd -e`: no clear text on the guest. The check
       // compares it with /etc/shadow, so a password changed or locked by hand is set again.
-      const hash = Output.map(Output.asOutput(props.rootPasswordHash), Redacted.value);
+      const hash = props.rootPasswordHash.pipe(Output.asOutput, Output.map(Redacted.value));
       yield* Host.Command("root-password-set", {
         host,
         run: Output.map(hash, (value) =>

@@ -74,9 +74,11 @@ export const onPrimary: {
         const claimants = yield* Effect.filter(
           Arr.filter(cluster.urls, (url) => url !== cluster.primaryUrl),
           (url) =>
-            Effect.scoped(
-              Effect.flatMap(session(url), (api) => isPrimary(api, cluster.domain)),
-            ).pipe(Effect.catchTag("NodeUnreachable", () => Effect.succeed(false))),
+            session(url).pipe(
+              Effect.flatMap((api) => isPrimary(api, cluster.domain)),
+              Effect.scoped,
+              Effect.catchTag("NodeUnreachable", () => Effect.succeed(false)),
+            ),
           { concurrency: "unbounded" },
         );
         const [only, ...rest] = claimants;

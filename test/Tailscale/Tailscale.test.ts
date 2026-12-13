@@ -41,10 +41,12 @@ const routes = ["10.1.0.30/32", "10.20.0.11/32"];
 const exitRoutes = ["0.0.0.0/0", "::/0"];
 
 const login = Deferred.makeUnsafe<Options>();
-const ssh = Layer.effect(
-  SshClient,
-  Deferred.await(login).pipe(Effect.flatMap(SshClient.make)),
-).pipe(Layer.orDie);
+const ssh = login.pipe(
+  Deferred.await,
+  Effect.flatMap(SshClient.make),
+  Layer.effect(SshClient),
+  Layer.orDie,
+);
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(
     Host.providers().pipe(Layer.provide(ssh)),

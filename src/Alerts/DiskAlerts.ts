@@ -153,8 +153,9 @@ cmp -s "$f" ${smartdConf}`,
       const zedRc = yield* Host.File("zed-rc", {
         host: target.host,
         path: "/etc/zfs/zed.d/zed.rc",
-        content: Output.map(Output.asOutput(discord.webhook), (url) =>
-          url.pipe(Redacted.value, renderZedRc, Redacted.make),
+        content: discord.webhook.pipe(
+          Output.asOutput,
+          Output.map((url) => url.pipe(Redacted.value, renderZedRc, Redacted.make)),
         ),
         mode: "0600",
       }).pipe(adopt(true));

@@ -37,10 +37,11 @@ const dockerConfig = Deferred.makeUnsafe<string>();
 /** The token the OpenBao providers use: one with the deploy policy, made after `initialize`. */
 const connection = Ref.makeUnsafe<OpenBao.Connection | undefined>(undefined);
 
-const ssh = Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make)));
-const environment = Layer.effect(
-  DockerEnvironment,
-  Deferred.await(dockerConfig).pipe(Effect.map((directory) => ({ DOCKER_CONFIG: directory }))),
+const ssh = login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient));
+const environment = dockerConfig.pipe(
+  Deferred.await,
+  Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+  Layer.effect(DockerEnvironment),
 );
 
 const { test, beforeAll } = Test.make({
@@ -56,10 +57,12 @@ const contentProviders = Layer.mergeAll(
   Host.providers(),
   OpenBao.providers().pipe(
     Layer.provide(
-      Layer.succeed(
-        OpenBao.Credentials,
-        // Set once OpenBao is initialised; nothing calls it before.
-        Ref.get(connection).pipe(Effect.flatMap(Effect.fromNullishOr), Effect.orDie),
+      // Set once OpenBao is initialised; nothing calls it before.
+      connection.pipe(
+        Ref.get,
+        Effect.flatMap(Effect.fromNullishOr),
+        Effect.orDie,
+        Layer.succeed(OpenBao.Credentials),
       ),
     ),
   ),

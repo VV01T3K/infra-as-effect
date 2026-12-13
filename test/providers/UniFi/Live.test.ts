@@ -27,7 +27,7 @@ const { test, beforeAll } = Test.make({
   providers: UniFi.providers().pipe(
     Layer.provide(
       Layer.mergeAll(
-        Layer.succeed(UniFi.Credentials, Deferred.await(connection)),
+        connection.pipe(Deferred.await, Layer.succeed(UniFi.Credentials)),
         // The live providers reach the in-memory router only through the stub; this one is never used.
         Layer.succeed(UniFi.LocalRouterOptions, { router: UniFi.Fake.make() }),
       ),

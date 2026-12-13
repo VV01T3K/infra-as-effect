@@ -37,6 +37,8 @@ export default defineConfig({
     ...effectRules,
     // For libraries that publish an API; this repo publishes none.
     "effecttsgo/api-stability-leak": "off",
+    // For bundled code, so a bundler can drop a layer nobody uses; nothing here is bundled.
+    "effecttsgo/no-static-layer-on-service": "off",
     // Effect 4 marks its platform modules (FileSystem, Path, process, http) unstable, and running ssh-keygen, ssh
     // and docker and calling the Proxmox API need them. tsconfig.json turns the same diagnostic off for the type
     // checker.

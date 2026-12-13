@@ -16,7 +16,7 @@ import * as Process from "../../../src/lib/Process.ts";
 
 /** RustFS, pinned: it answers conditional puts (If-None-Match, If-Match) as S3 does; Bucket.test.ts checks. */
 export const IMAGE =
-  "rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a";
+  "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
 
 export interface S3Server {
   readonly endpoint: string;

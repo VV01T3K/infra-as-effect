@@ -41,7 +41,7 @@ const whoami: PinnedImage = {
 };
 const coredns: PinnedImage = {
   name: "docker.io/coredns/coredns",
-  tag: "1.12.1@sha256:e8c262566636e6bc340ece6473b0eed193cad045384401529721ddbe6463d31c",
+  tag: "1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
 };
 const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;
 
@@ -80,14 +80,13 @@ const dockerConfig = Deferred.makeUnsafe<string>();
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(DockerSsh.providers(), Host.providers()).pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))),
+      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
     ),
     Layer.provide(
-      Layer.effect(
-        DockerEnvironment,
-        Deferred.await(dockerConfig).pipe(
-          Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        ),
+      dockerConfig.pipe(
+        Deferred.await,
+        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
+        Layer.effect(DockerEnvironment),
       ),
     ),
     Layer.orDie,

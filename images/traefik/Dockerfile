@@ -2,10 +2,10 @@
 # in plugins-local/, so it never downloads code at start, and what runs is what this repo's history shows. The copy is
 # upstream's code at CROWDSEC_PLUGIN_VERSION: change the version here, then run scripts/vendor-traefik-plugin.sh,
 # which replaces the copy to match; never edit it by hand. The build fails when the two disagree.
-FROM docker.io/library/traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17
+FROM docker.io/library/traefik:v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267
 
 # renovate: datasource=github-tags depName=maxlerebourg/crowdsec-bouncer-traefik-plugin
-ARG CROWDSEC_PLUGIN_VERSION=v1.8.2
+ARG CROWDSEC_PLUGIN_VERSION=v1.8.4
 
 COPY plugins-local /plugins-local
 RUN grep -q " ${CROWDSEC_PLUGIN_VERSION} " /plugins-local/src/github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin/VENDORED \

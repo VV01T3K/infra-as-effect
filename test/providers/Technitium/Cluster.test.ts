@@ -29,9 +29,10 @@ const { test, beforeAll } = Test.make({
           Technitium.Credentials,
           Effect.succeed({ username: Nodes.username, password: Redacted.make(password) }),
         ),
-        Layer.effect(
-          FetchHttpClient.RequestInit,
-          Effect.map(Deferred.await(ca), Nodes.requestInit),
+        ca.pipe(
+          Deferred.await,
+          Effect.map(Nodes.requestInit),
+          Layer.effect(FetchHttpClient.RequestInit),
         ),
         // Every node here answers once it has started; only the stopped primary never does, and the deploy that
         // finds it gone needs only one wait, not two minutes of them.
@@ -162,12 +163,9 @@ test.provider(
         read(ClusterState, node, "admin/cluster/state").pipe(
           Effect.map((state) =>
             state.clusterInitialized
-              ? Option.getOrElse(
-                  Option.map(
-                    Arr.findFirst(state.clusterNodes ?? [], (item) => item.state === "Self"),
-                    (item) => item.type,
-                  ),
-                  () => "?",
+              ? Arr.findFirst(state.clusterNodes ?? [], (item) => item.state === "Self").pipe(
+                  Option.map((item) => item.type),
+                  Option.getOrElse(() => "?"),
                 )
               : "none",
           ),

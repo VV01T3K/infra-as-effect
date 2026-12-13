@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Platform from "../../src/Platform/Contract.ts";
 
 const traefik =
-  "docker.io/library/traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17";
+  "docker.io/library/traefik:v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267";
 
 /** The base domain of the local stage: never resolved, requests name it in their Host header. */
 export const domain = "apps.test";

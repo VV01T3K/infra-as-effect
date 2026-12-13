@@ -2,6 +2,7 @@ import * as Arr from "effect/Array";
 // An in-memory UniFi router with the rules the resources depend on: unique names, VLANs and MACs; one zone per
 // network; built-in objects kept; a zone in use kept. Behind the local providers and test/providers/UniFi/Stub.ts.
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Num from "effect/Number";
 import * as Option from "effect/Option";
 import * as Str from "effect/String";
 import type { ClientSpec, NetworkSpec, PolicySpec, Stored, ZoneSpec } from "./Router.ts";
@@ -152,7 +153,7 @@ export const make = (): FakeRouter => {
 
   const networkTable = table("networks", networks, {
     check: (spec, current) => {
-      if (spec.vlan < 1 || spec.vlan > 4009)
+      if (!Num.between(spec.vlan, { minimum: 1, maximum: 4009 }))
         return refuse("BadRequest", `invalid VLAN ${spec.vlan}`);
       for (const other of networks.values()) {
         if (other.id === current?.id) continue;

@@ -30,14 +30,13 @@ const providersFor = (
 ) =>
   DockerSsh.providers().pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(login).pipe(Effect.flatMap(SshClient.make))),
+      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
     ),
     Layer.provide(
-      Layer.effect(
-        DockerEnvironment,
-        Deferred.await(dockerConfig).pipe(
-          Effect.map((directory) => ({ ...environment, DOCKER_CONFIG: directory })),
-        ),
+      dockerConfig.pipe(
+        Deferred.await,
+        Effect.map((directory) => ({ ...environment, DOCKER_CONFIG: directory })),
+        Layer.effect(DockerEnvironment),
       ),
     ),
     Layer.orDie,
@@ -56,7 +55,7 @@ const guestAddress = Deferred.makeUnsafe<string>();
 const elsewhere = Test.make({
   providers: DockerSsh.providers().pipe(
     Layer.provide(
-      Layer.effect(SshClient, Deferred.await(signedLogin).pipe(Effect.flatMap(SshClient.make))),
+      signedLogin.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
     ),
     Layer.provide(
       Layer.effect(

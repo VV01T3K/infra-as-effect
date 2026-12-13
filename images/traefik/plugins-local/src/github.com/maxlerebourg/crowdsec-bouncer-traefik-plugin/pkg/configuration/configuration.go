@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"text/template"
+	"time"
 
 	ip "github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin/pkg/ip"
 	location "github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin/pkg/location"
@@ -40,7 +41,15 @@ const (
 	RecaptchaProvider = "recaptcha"
 	TurnstileProvider = "turnstile"
 	CustomProvider    = "custom"
+	ActionAllow       = "allow"
+	ActionBan         = "ban"
+	ActionCaptcha     = "captcha"
+	ActionChallenge   = "challenge"
+	ActionIgnore      = "ignore"
 )
+
+// NoStore is the Cache-Control of the plugin's pages, which depend on the client and must not be shared.
+const NoStore = "no-store, private"
 
 // Config the plugin configuration.
 type Config struct {
@@ -67,6 +76,7 @@ type Config struct {
 	CrowdsecAppsecUnreadableBodyBlock          bool     `json:"crowdsecAppsecUnreadableBodyBlock,omitempty"`
 	CrowdsecAppsecExcludedLocations            []string `json:"crowdsecAppsecExcludedLocations,omitempty"`
 	CrowdsecAppsecBodyLimit                    int64    `json:"crowdsecAppsecBodyLimit,omitempty"`
+	CrowdsecAppsecTimeoutMilliseconds          int64    `json:"crowdsecAppsecTimeoutMilliseconds,omitempty"`
 	CrowdsecLapiScheme                         string   `json:"crowdsecLapiScheme,omitempty"`
 	CrowdsecLapiHost                           string   `json:"crowdsecLapiHost,omitempty"`
 	CrowdsecLapiPath                           string   `json:"crowdsecLapiPath,omitempty"`
@@ -90,6 +100,7 @@ type Config struct {
 	StreamStartupBlock                         bool     `json:"streamStartupBlock,omitempty"`
 	DefaultDecisionSeconds                     int64    `json:"defaultDecisionSeconds,omitempty"`
 	RemediationStatusCode                      int      `json:"remediationStatusCode,omitempty"`
+	RemediationFallback                        string   `json:"remediationFallback,omitempty"`
 	HTTPTimeoutSeconds                         int64    `json:"httpTimeoutSeconds,omitempty"`
 	TraceHeadersCustomName                     string   `json:"traceHeadersCustomName,omitempty"`
 	RemediationHeadersCustomName               string   `json:"remediationHeadersCustomName,omitempty"`
@@ -128,6 +139,15 @@ func contains(source []string, target string) bool {
 	return false
 }
 
+// GetAppsecTimeout returns the timeout of the requests sent to the Appsec server:
+// CrowdsecAppsecTimeoutMilliseconds when set, HTTPTimeoutSeconds otherwise.
+func GetAppsecTimeout(config *Config) time.Duration {
+	if config.CrowdsecAppsecTimeoutMilliseconds > 0 {
+		return time.Duration(config.CrowdsecAppsecTimeoutMilliseconds) * time.Millisecond
+	}
+	return time.Duration(config.HTTPTimeoutSeconds) * time.Second
+}
+
 // New creates the default plugin configuration.
 func New() *Config {
 	return &Config{
@@ -142,6 +162,7 @@ func New() *Config {
 		CrowdsecAppsecUnreadableBodyBlock: true,
 		CrowdsecAppsecExcludedLocations:   []string{},
 		CrowdsecAppsecBodyLimit:           10485760,
+		CrowdsecAppsecTimeoutMilliseconds: 0,
 		CrowdsecAppsecScheme:              "",
 		CrowdsecAppsecHost:                "crowdsec:7422",
 		CrowdsecAppsecPath:                "/",
@@ -158,6 +179,7 @@ func New() *Config {
 		StreamStartupBlock:                true,
 		DefaultDecisionSeconds:            60,
 		RemediationStatusCode:             http.StatusForbidden,
+		RemediationFallback:               ActionBan,
 		HTTPTimeoutSeconds:                10,
 		CaptchaProvider:                   "",
 		CaptchaCustomJsURL:                "",
@@ -253,7 +275,7 @@ func GetTemplate(path string) (*template.Template, string, error) {
 
 // ValidateParams validate all the param gave by user.
 //
-//nolint:gocyclo,gocognit,nestif
+//nolint:gocyclo,gocognit
 func ValidateParams(config *Config, log *slog.Logger) error {
 	if err := validateParamsRequired(config); err != nil {
 		return err
@@ -271,6 +293,24 @@ func ValidateParams(config *Config, log *slog.Logger) error {
 		return err
 	}
 
+	// The captcha and ban pages are served in every mode, alone included.
+	if config.CaptchaProvider != "" {
+		if _, err := GetVariable(config, "CaptchaSiteKey"); err != nil {
+			return err
+		}
+		if _, err := GetVariable(config, "CaptchaSecretKey"); err != nil {
+			return err
+		}
+		if _, _, err := GetTemplate(config.CaptchaFilePath); err != nil {
+			return fmt.Errorf("CaptchaFilePath: %w", err)
+		}
+	}
+	if config.BanFilePath != "" {
+		if _, _, err := GetTemplate(config.BanFilePath); err != nil {
+			return fmt.Errorf("BanFilePath: %w", err)
+		}
+	}
+
 	if config.CrowdsecMode == AloneMode {
 		if _, err := GetVariable(config, "CrowdsecCapiMachineID"); err != nil {
 			return err
@@ -279,25 +319,6 @@ func ValidateParams(config *Config, log *slog.Logger) error {
 			return err
 		}
 		return nil
-	}
-
-	if config.CaptchaProvider != "" {
-		if _, err := GetVariable(config, "CaptchaSiteKey"); err != nil {
-			return err
-		}
-		if _, err := GetVariable(config, "CaptchaSecretKey"); err != nil {
-			return err
-		}
-		if config.CaptchaFilePath != "" {
-			if _, _, err := GetTemplate(config.CaptchaFilePath); err != nil {
-				return err
-			}
-		}
-	}
-	if config.BanFilePath != "" {
-		if _, _, err := GetTemplate(config.BanFilePath); err != nil {
-			return err
-		}
 	}
 
 	if err := validateURL("CrowdsecLapi", config.CrowdsecLapiScheme, config.CrowdsecLapiHost, config.CrowdsecLapiPath); err != nil {
@@ -458,8 +479,9 @@ func validateParamsRequired(config *Config) error {
 		}
 	}
 	requiredInt0 := map[string]int64{
-		"CrowdsecAppsecBodyLimit":      config.CrowdsecAppsecBodyLimit,
-		"MetricsUpdateIntervalSeconds": config.MetricsUpdateIntervalSeconds,
+		"CrowdsecAppsecBodyLimit":           config.CrowdsecAppsecBodyLimit,
+		"CrowdsecAppsecTimeoutMilliseconds": config.CrowdsecAppsecTimeoutMilliseconds,
+		"MetricsUpdateIntervalSeconds":      config.MetricsUpdateIntervalSeconds,
 	}
 	for key, val := range requiredInt0 {
 		if val < 0 {
@@ -485,6 +507,9 @@ func validateParamsRequired(config *Config) error {
 	}
 	if config.RemediationStatusCode < 100 || config.RemediationStatusCode >= 600 {
 		return errors.New("RemediationStatusCode: cannot be less than 100 and more than 600")
+	}
+	if !contains([]string{"", ActionBan, ActionCaptcha, ActionIgnore}, config.RemediationFallback) {
+		return errors.New("RemediationFallback: must be one of 'ban', 'captcha' or 'ignore'")
 	}
 
 	if !contains([]string{NoneMode, LiveMode, StreamMode, AloneMode, AppsecMode}, config.CrowdsecMode) {
