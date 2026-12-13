@@ -5,6 +5,7 @@ import { expect } from "bun:test";
 import type * as Test from "@alchemy.run/test/Bun";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import { DestroyError } from "alchemy/Apply";
+import * as Output from "alchemy/Output";
 import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
@@ -123,6 +124,79 @@ const otherNetwork = (id: string) =>
     vlan: 64,
     address: "10.64.0.1/24",
     allowReplacement: true,
+  });
+
+/** A network the router renames behind the stack's back, and a fixed address on it, found by its name. */
+const renamed = (name: string, mac = "aa:bb:cc:00:00:65", allowReplacement?: boolean) =>
+  Effect.gen(function* () {
+    const net = yield* UniFi.Network("renamed", { name, vlan: 65, address: "10.65.0.1/24" });
+    yield* UniFi.FixedClient("scanner", {
+      mac,
+      name: "scanner",
+      address: "10.65.0.65",
+      network: net.name,
+      ...(allowReplacement === undefined ? {} : { allowReplacement }),
+    });
+    return net;
+  });
+
+/** The same, with the client's MAC, too, taken from the network's name: known only while deploying. */
+const derived = (name: string) =>
+  Effect.gen(function* () {
+    const net = yield* UniFi.Network("derived", { name, vlan: 67, address: "10.67.0.1/24" });
+    yield* UniFi.FixedClient("labeller", {
+      mac: net.name.pipe(
+        Output.map((known) => (known === "Labels" ? "aa:bb:cc:00:00:67" : "aa:bb:cc:00:00:68")),
+      ),
+      name: "labeller",
+      address: "10.67.0.67",
+      network: net.name,
+    });
+    return net;
+  });
+
+/**
+ * A client taken over by its MAC, which comes from the network's name, as `derived` has it; on a network by the
+ * name `clientNetwork` (default: the stack's).
+ */
+const tagged = (name: string, clientNetwork?: string) =>
+  Effect.gen(function* () {
+    const net = yield* UniFi.Network("tagged", { name, vlan: 69, address: "10.69.0.1/24" });
+    yield* UniFi.FixedClient("tagger", {
+      mac: net.name.pipe(
+        Output.map((known) => (known === "Tags" ? "aa:bb:cc:00:00:69" : "aa:bb:cc:00:00:70")),
+      ),
+      name: "tagger",
+      address: "10.69.0.69",
+      network: clientNetwork ?? net.name,
+    });
+    return net;
+  }).pipe(adopt(true));
+
+/**
+ * A client taken over by its MAC, on a network the scenario renames in the code; its name waits for the network's, so
+ * the client is checked only while deploying.
+ */
+const holder = (name: string, clientNetwork?: string) =>
+  Effect.gen(function* () {
+    const net = yield* UniFi.Network("held", { name, vlan: 71, address: "10.71.0.1/24" });
+    yield* UniFi.FixedClient("holder", {
+      mac: "aa:bb:cc:00:00:71",
+      name: net.name.pipe(Output.map(() => "holder")),
+      address: "10.71.0.71",
+      network: clientNetwork ?? net.name,
+    });
+    return net;
+  }).pipe(adopt(true));
+
+/** A fixed address for a badge reader, by MAC, on the network named `networkName` (default: `Default`). */
+const badge = (mac: string, allowReplacement?: boolean, networkName = "Default") =>
+  UniFi.FixedClient("badge", {
+    mac,
+    name: "badge",
+    address: "192.168.1.52",
+    network: networkName,
+    ...(allowReplacement === undefined ? {} : { allowReplacement }),
   });
 
 /** A fixed address for a printer, by MAC. */
@@ -465,6 +539,245 @@ export const scenarios = ({
         );
         expect(missing).toBeInstanceOf(UniFi.ReferenceNotFound);
         expect(zoneNamed(router, "Nowhere")).toBeUndefined();
+        yield* stack.destroy();
+      }),
+    { timeout },
+  );
+
+  test.provider(
+    "a network renamed on the router and then in the code passes on its new name, not the one in the state",
+    (stack) =>
+      Effect.gen(function* () {
+        const router = yield* fake;
+        yield* stack.destroy();
+        yield* stack.deploy(renamed("Scanners"));
+        const ours = yield* Effect.fromNullishOr(networkNamed(router, "Scanners"));
+
+        // Renamed by hand, and the old name given to another network; the code then takes the new name.
+        const { id, system: _, ...spec } = ours;
+        value(router.networks.update(id, { ...spec, name: "Scanners 2" }));
+        const other = value(router.networks.create(network("Scanners", 66)));
+        // Nothing on the router to change, but the state still has the old name: refreshed, never left as it is.
+        const planned = yield* stack.plan(renamed("Scanners 2"));
+        expect(actions(planned)["renamed"]).toBe("update");
+        // The network's name is not known while planning then, but a new MAC is: still refused, not an update.
+        const refused: unknown = yield* Effect.flip(
+          stack.plan(renamed("Scanners 2", "aa:bb:cc:00:00:66")),
+        );
+        expect(refused).toBeInstanceOf(UniFi.ReplacementRequired);
+        expect(String(refused)).toContain("mac: aa:bb:cc:00:00:65 -> aa:bb:cc:00:00:66");
+        // The client moved by hand onto the network that has the old name: the deploy puts it back.
+        const scanner = yield* Effect.fromNullishOr(clientWith(router, "aa:bb:cc:00:00:65"));
+        const { id: scannerId, system: __, ...scannerSpec } = scanner;
+        value(router.clients.update(scannerId, { ...scannerSpec, networkId: other.id }));
+        yield* stack.deploy(renamed("Scanners 2"));
+        expect(clientWith(router, "aa:bb:cc:00:00:65")?.networkId).toBe(id);
+        expect(clientWith(router, "aa:bb:cc:00:00:66")).toBeUndefined();
+        const again = yield* stack.plan(renamed("Scanners 2"));
+        expect(unchanged(again)).toEqual(["noop"]);
+
+        // The client deleted by hand while the network is renamed: seen while planning, though its props wait for
+        // the network's name, so the plan replaces it (allowed) instead of failing the deploy.
+        value(router.clients.remove(scannerId));
+        const net = yield* Effect.fromNullishOr(networkNamed(router, "Scanners 2"));
+        const { id: _netId, system: ___, ...netSpec } = net;
+        value(router.networks.update(id, { ...netSpec, name: "Scanners 3" }));
+        const lost = yield* stack.plan(renamed("Scanners 3", "aa:bb:cc:00:00:65", true));
+        expect(actions(lost)["scanner"]).toBe("replace");
+        yield* stack.deploy(renamed("Scanners 3", "aa:bb:cc:00:00:65", true));
+        expect(clientWith(router, "aa:bb:cc:00:00:65")).toMatchObject({
+          name: "scanner",
+          networkId: id,
+        });
+
+        yield* stack.destroy();
+        value(router.networks.remove(other.id));
+      }),
+    { timeout },
+  );
+
+  test.provider(
+    "a change needing a new object, known only while deploying, is refused then, not written onto the old one",
+    (stack) =>
+      Effect.gen(function* () {
+        const router = yield* fake;
+        yield* stack.destroy();
+        yield* stack.deploy(derived("Labels"));
+        const net = yield* Effect.fromNullishOr(networkNamed(router, "Labels"));
+        const { id, system: _, ...spec } = net;
+        value(router.networks.update(id, { ...spec, name: "Labels 2" }));
+
+        // The MAC waits for the network's name: planned as an update, refused once known.
+        const planned = yield* stack.plan(derived("Labels 2"));
+        expect(actions(planned)["labeller"]).toBe("update");
+        const refused: unknown = yield* Effect.flip(stack.deploy(derived("Labels 2")));
+        expect(refused).toBeInstanceOf(UniFi.ReplacementRequired);
+        expect(String(refused)).toContain(
+          "mac: aa:bb:cc:00:00:67 -> aa:bb:cc:00:00:68 (known only while deploying)",
+        );
+        expect(clientWith(router, "aa:bb:cc:00:00:67")?.name).toBe("labeller");
+        expect(clientWith(router, "aa:bb:cc:00:00:68")).toBeUndefined();
+        // Planned again, with the name known: the replacement shows, and is refused as it isn't allowed.
+        const again: unknown = yield* Effect.flip(stack.plan(derived("Labels 2")));
+        expect(again).toBeInstanceOf(UniFi.ReplacementRequired);
+
+        yield* stack.destroy();
+      }),
+    { timeout },
+  );
+
+  test.provider(
+    "an adoption interrupted and tried again with a MAC known only while deploying is refused, not written",
+    (stack) =>
+      Effect.gen(function* () {
+        const router = yield* fake;
+        yield* stack.destroy();
+        const seen = value(router.clients.create(client("aa:bb:cc:00:00:69", "")));
+
+        // Taken over, then the deploy fails on its network: the state keeps the client the stack took over.
+        const failed: unknown = yield* Effect.flip(stack.deploy(tagged("Tags", "Nowhere")));
+        expect(failed).toBeInstanceOf(UniFi.ReferenceNotFound);
+        const net = yield* Effect.fromNullishOr(networkNamed(router, "Tags"));
+        const { id, system: _, ...spec } = net;
+        value(router.networks.update(id, { ...spec, name: "Tags 2" }));
+
+        // Tried again with the network renamed: the MAC, known only now, names another device.
+        const refused: unknown = yield* Effect.flip(stack.deploy(tagged("Tags 2")));
+        expect(refused).toBeInstanceOf(UniFi.ReplacementRequired);
+        expect(String(refused)).toContain("plan again");
+        expect(clientWith(router, "aa:bb:cc:00:00:69")?.id).toBe(seen.id);
+        expect(clientWith(router, "aa:bb:cc:00:00:70")).toBeUndefined();
+
+        yield* stack.destroy();
+      }),
+    { timeout },
+  );
+
+  test.provider(
+    "a replacement that removes the old client first checks the new one before: its network, and a client never taken over",
+    (stack) =>
+      Effect.gen(function* () {
+        const router = yield* fake;
+        yield* stack.destroy();
+        yield* stack.deploy(badge("aa:bb:cc:00:00:52"));
+
+        // Its network is missing: refused before the old client gives its address up.
+        const missing: unknown = yield* Effect.flip(
+          stack.deploy(badge("aa:bb:cc:00:00:53", true, "Nowhere")),
+        );
+        expect(missing).toBeInstanceOf(UniFi.ReferenceNotFound);
+        expect(clientWith(router, "aa:bb:cc:00:00:52")?.fixedIp).toBe("192.168.1.52");
+        yield* stack.destroy();
+
+        // A device the router has already: Alchemy can't hand it over once the old client goes first, so refused
+        // before that, even with adopt(true). (A removed client stays on the router, without its name and address:
+        // deployed again, it is taken over again.)
+        yield* stack.deploy(badge("aa:bb:cc:00:00:52").pipe(adopt(true)));
+        value(router.clients.create(client("aa:bb:cc:00:00:54", "")));
+        const known: unknown = yield* Effect.flip(
+          stack.deploy(badge("aa:bb:cc:00:00:54", true).pipe(adopt(true))),
+        );
+        expect(known).toBeInstanceOf(UniFi.NotTakenOver);
+        expect(String(known)).toContain("remove the resource and deploy");
+        expect(clientWith(router, "aa:bb:cc:00:00:52")?.fixedIp).toBe("192.168.1.52");
+        expect(clientWith(router, "aa:bb:cc:00:00:54")).toMatchObject({
+          name: "",
+          fixedIp: undefined,
+        });
+        yield* stack.destroy();
+
+        // The router sees the new device only once the old client gave its address up: never changed.
+        yield* stack.deploy(badge("aa:bb:cc:00:00:52").pipe(adopt(true)));
+        router.afterUpdate("clients", () => {
+          value(router.clients.create(client("aa:bb:cc:00:00:55", "")));
+        });
+        const appeared: unknown = yield* Effect.flip(
+          stack.deploy(badge("aa:bb:cc:00:00:55", true)),
+        );
+        expect(appeared).toBeInstanceOf(UniFi.NotTakenOver);
+        expect(clientWith(router, "aa:bb:cc:00:00:55")).toMatchObject({
+          name: "",
+          fixedIp: undefined,
+        });
+
+        yield* stack.destroy();
+      }),
+    { timeout },
+  );
+
+  test.provider(
+    "an adoption interrupted and tried again after the client went away is refused, not made anew",
+    (stack) =>
+      Effect.gen(function* () {
+        const router = yield* fake;
+        yield* stack.destroy();
+        const seen = value(router.clients.create(client("aa:bb:cc:00:00:71", "")));
+
+        // Taken over, then the deploy fails on its network: the state keeps the client the stack took over.
+        const failed: unknown = yield* Effect.flip(stack.deploy(holder("Held", "Nowhere")));
+        expect(failed).toBeInstanceOf(UniFi.ReferenceNotFound);
+
+        // Tried again; the client is removed from the router after the plan, while the network is renamed.
+        router.afterUpdate("networks", () => {
+          value(router.clients.remove(seen.id));
+        });
+        const refused: unknown = yield* Effect.flip(stack.deploy(holder("Held 2")));
+        expect(refused).toBeInstanceOf(UniFi.ReplacementRequired);
+        expect(String(refused)).toContain("gone from the router since the plan");
+        expect(clientWith(router, "aa:bb:cc:00:00:71")).toBeUndefined();
+        // Planned again, the plan sees it gone: a replacement, refused as it isn't allowed.
+        const again: unknown = yield* Effect.flip(stack.plan(holder("Held 2")));
+        expect(again).toBeInstanceOf(UniFi.ReplacementRequired);
+        expect(String(again)).toContain("set allowReplacement");
+
+        yield* stack.destroy();
+      }),
+    { timeout },
+  );
+
+  test.provider(
+    "a removal cut short and then a new MAC: the refusal says how to get out, and that works",
+    (stack) =>
+      Effect.gen(function* () {
+        const router = yield* fake;
+        yield* stack.destroy();
+        yield* stack.deploy(badge("aa:bb:cc:00:00:56"));
+        router.deny("clients");
+        const removal: unknown = yield* Effect.flip(stack.destroy());
+        expect(removal).toBeInstanceOf(DestroyError);
+        router.allow("clients");
+
+        // Alchemy redoes the removal as a create of the old client, which the new MAC can't be.
+        const planned = yield* stack.plan(badge("aa:bb:cc:00:00:57", true));
+        expect(actions(planned)).toEqual({ badge: "create" });
+        const refused: unknown = yield* Effect.flip(stack.deploy(badge("aa:bb:cc:00:00:57", true)));
+        expect(refused).toBeInstanceOf(UniFi.ReplacementRequired);
+        expect(String(refused)).toContain("deploy once with the old value");
+
+        // As it says: the old value, then the change.
+        yield* stack.deploy(badge("aa:bb:cc:00:00:56"));
+        yield* stack.deploy(badge("aa:bb:cc:00:00:57", true));
+        expect(clientWith(router, "aa:bb:cc:00:00:56")?.fixedIp).toBeUndefined();
+        expect(clientWith(router, "aa:bb:cc:00:00:57")).toMatchObject({
+          name: "badge",
+          fixedIp: "192.168.1.52",
+        });
+        yield* stack.destroy();
+
+        // Cut short after the router removed it: made anew, but only when allowed.
+        const deployed = yield* stack.deploy(vanishing());
+        router.deny("networks");
+        const cut: unknown = yield* Effect.flip(stack.destroy());
+        expect(cut).toBeInstanceOf(DestroyError);
+        router.allow("networks");
+        value(router.networks.remove(deployed.id));
+        const gone: unknown = yield* Effect.flip(stack.plan(vanishing()));
+        expect(gone).toBeInstanceOf(UniFi.ReplacementRequired);
+        expect(String(gone)).toContain("set allowReplacement");
+        const made = yield* stack.deploy(vanishing(true));
+        expect(made.id).not.toBe(deployed.id);
+        expect(networkNamed(router, "Vanishing")?.id).toBe(made.id);
+
         yield* stack.destroy();
       }),
     { timeout },

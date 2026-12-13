@@ -2,6 +2,7 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Predicate from "effect/Predicate";
 import * as Str from "effect/String";
 import { InvalidUniFiProps } from "./Errors.ts";
 import {
@@ -87,6 +88,12 @@ export const clientKind: ObjectKind<FixedClientProps, ClientSpec, FixedClientAtt
   keyOf: (stored) => stored.mac,
   replacements: (output, props) =>
     output.mac === props.mac ? [] : [`mac: ${output.mac} -> ${props.mac}`],
+  knownReplacements: (output, news) => {
+    const mac = Predicate.hasProperty(news, "mac") ? news.mac : undefined;
+    return typeof mac === "string" && Str.toLowerCase(mac) !== output.mac
+      ? [`mac: ${output.mac} -> ${Str.toLowerCase(mac)}`]
+      : [];
+  },
   // The new client takes the old one's fixed address: the old one gives it up first.
   deleteFirst: true,
   spec: (router, props) =>

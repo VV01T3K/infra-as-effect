@@ -112,9 +112,42 @@ export class ReplacementRequired extends Schema.TaggedError<
   object: Schema.String,
   /** What differs, one line each, e.g. `mac: aa:… -> bb:…`. */
   changes: Schema.Array(Schema.String),
+  /** Seen only while deploying, after a plan that didn't show it: planning again does. */
+  planAgain: Schema.optional(Schema.Boolean),
+  /** What to do when planning again doesn't show it. */
+  otherwise: Schema.optional(Schema.String),
 }) {
   override get message(): string {
-    return `${this.resourceType} ${this.object} would have to be replaced (${Arr.join(this.changes, "; ")}); set allowReplacement to replace it`;
+    const next =
+      this.planAgain === true
+        ? `plan again to see the replacement${this.otherwise === undefined ? "" : `; ${this.otherwise}`}`
+        : "set allowReplacement to replace it";
+    return `${this.resourceType} ${this.object} would have to be replaced (${Arr.join(this.changes, "; ")}); ${next}`;
+  }
+}
+
+/**
+ * The router has the object a write would change, but the stack never took it over: it appeared after the ownership
+ * check, or a replacement would take it over after removing the old object first, which Alchemy can't carry through.
+ */
+export class NotTakenOver extends Schema.TaggedError<
+  NotTakenOver,
+  { readonly brand: unique symbol }
+>()("NotTakenOver", {
+  resourceType: Schema.String,
+  /** The object: its name, or a client's MAC address. */
+  object: Schema.String,
+  /** The router's id of the object found. */
+  id: Schema.String,
+  /** Found as the target of a replacement that removes the old object first. */
+  replacing: Schema.Boolean,
+}) {
+  override get message(): string {
+    return this.replacing
+      ? `${this.resourceType} ${this.object}: the router already has it (${this.id}), and a replacement that removes ` +
+          "the old one first can't take it over; remove the resource and deploy, then declare it again with adopt(true)"
+      : `${this.resourceType} ${this.object}: the router has it (${this.id}) since the ownership check, and it was ` +
+          "never taken over; plan again (with adopt(true) to take it over)";
   }
 }
 

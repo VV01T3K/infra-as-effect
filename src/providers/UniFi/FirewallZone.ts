@@ -71,6 +71,7 @@ export const zoneKind: ObjectKind<FirewallZoneProps, ZoneSpec, FirewallZoneAttri
   key: (props) => props.name,
   keyOf: (stored) => stored.name,
   replacements: () => [],
+  knownReplacements: () => [],
   deleteFirst: false,
   spec: (router, props) =>
     Effect.forEach(

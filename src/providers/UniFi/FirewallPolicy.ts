@@ -120,6 +120,7 @@ export const policyKind: ObjectKind<FirewallPolicyProps, PolicySpec, FirewallPol
   key: (props) => props.name,
   keyOf: (stored) => stored.name,
   replacements: () => [],
+  knownReplacements: () => [],
   deleteFirst: false,
   spec: (router, props) =>
     Effect.all(

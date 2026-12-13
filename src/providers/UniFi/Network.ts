@@ -153,6 +153,7 @@ export const networkKind: ObjectKind<NetworkProps, NetworkSpec, NetworkAttribute
   key: (props) => props.name,
   keyOf: (stored) => stored.name,
   replacements: () => [],
+  knownReplacements: () => [],
   deleteFirst: false,
   spec: (_router, props) => Effect.succeed(specOf(props)),
   same: (stored, wanted) => Equal.equals(comparable(stored), comparable(wanted)),
