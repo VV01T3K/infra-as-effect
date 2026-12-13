@@ -37,10 +37,10 @@ import * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
 
-/** What jobs run in: a shell and curl. */
+/** What jobs run in: a small pinned Alpine image with sh, curl, sed and sha256sum. */
 const jobImage: PinnedImage = {
-  name: "docker.io/library/buildpack-deps",
-  tag: "trixie-curl@sha256:7b0be211f92be19e2698686857d77f3e2aaab4e61c5a7ad1b2c38d99032e4be0",
+  name: "docker.io/curlimages/curl",
+  tag: "8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c",
 };
 
 const admin = { username: "infra", email: "infra@example.test" };

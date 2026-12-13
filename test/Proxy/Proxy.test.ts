@@ -11,6 +11,7 @@ import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -30,11 +31,12 @@ import * as Proxy from "../../src/Proxy/index.ts";
 import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
 import * as Acme from "../fixtures/Acme.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
-import { eventually } from "../fixtures/Docker.ts";
+import { addressOn, eventually } from "../fixtures/Docker.ts";
+import * as FixtureStack from "../fixtures/Stack.ts";
 import * as Tls from "../fixtures/Tls.ts";
 
 /** How long LAN routes trust a clean answer from CrowdSec in this test. */
-const lanCacheSeconds = 10;
+const lanCacheSeconds = 5;
 
 const whoami: PinnedImage = {
   name: "docker.io/traefik/whoami",
@@ -49,14 +51,11 @@ const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;
 /**
  * Cloudflare's edge as the guest's resolver answers it: two regions (cloudflared wants at least two) at an address
  * with no route. cloudflared keeps retrying them, as when Cloudflare can't be reached; a lookup that fails instead
- * makes it give up and exit. Every other name goes to the guest's own resolver.
- * On loopback only: Docker sends unknown names to this computer's DNS server from inside the guest, at an address
- * (172.17.0.1) that can be the guest's own docker0, where CoreDNS would loop them back until the lookup times out.
+ * makes it give up and exit. Every other name goes to the stage network's Docker resolver.
  */
 const edgeZone = Arr.join(
   [
     "argotunnel.com {",
-    "  bind 127.0.0.1",
     "  template IN SRV {",
     '    answer "{{ .Name }} 60 IN SRV 1 1 7844 region1.v2.argotunnel.com."',
     '    answer "{{ .Name }} 60 IN SRV 1 1 7844 region2.v2.argotunnel.com."',
@@ -66,7 +65,6 @@ const edgeZone = Arr.join(
     "  }",
     "}",
     ". {",
-    "  bind 127.0.0.1",
     "  forward . 127.0.0.11",
     "}",
     "",
@@ -99,11 +97,13 @@ const fixture = beforeAll(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const ca = yield* CertificateAuthority.makeLocal;
+    // Opened before `Dev.make` so a killed run's `edge-dns` container is removed before `stage.network`.
+    const dnsStack = yield* FixtureStack.make("proxy-edge-dns", Docker.providers());
     const stage = yield* Dev.make({ name: "proxy", guests: 1 }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    yield* resolveEdge(guest);
+    yield* resolveEdge(dnsStack, stage, guest);
     const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
@@ -142,30 +142,43 @@ const fixture = beforeAll(
   { timeout: 300_000 },
 );
 
-/** Makes `edgeZone` the guest's resolver: CoreDNS on the guest's own network, before anything the lab starts. */
-const resolveEdge = Effect.fnUntraced(function* (guest: Dev.Guest) {
+/**
+ * Makes `edgeZone` the guest's resolver by running CoreDNS on the stage's internal network on this computer's Docker
+ * engine, avoiding a `docker save | docker load` into the guest. Registers a finalizer in the caller's scope (after
+ * `Dev.make`) so `edge-dns` is removed before `stage.network` on teardown, while `dnsStack` itself opens before
+ * `Dev.make` so a killed run's container is cleaned up first.
+ */
+const resolveEdge = Effect.fnUntraced(function* (
+  dnsStack: Effect.Success<ReturnType<typeof FixtureStack.make<Docker.Providers>>>,
+  stage: Dev.Stage,
+  guest: Dev.Guest,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const image = yield* DockerImage.ensurePulled(ref(coredns));
-  yield* Process.run("sh", [
-    "-c",
-    `docker save ${ref(coredns)} | docker exec --interactive ${guest.name} docker load --quiet`,
-  ]);
-  yield* Process.run(
-    "docker",
-    [
-      "exec",
-      "--interactive",
-      guest.name,
-      "sh",
-      "-c",
-      "mkdir -p /etc/edge-dns && cat > /etc/edge-dns/Corefile",
-    ],
-    { stdin: edgeZone },
+  const name = `${stage.network}-edge-dns`;
+  yield* fs.writeFileString(path.join(dnsStack.directory, "Corefile"), edgeZone);
+  yield* Effect.addFinalizer(() => dnsStack.deploy(Effect.void).pipe(Effect.orDie));
+  yield* dnsStack.deploy(
+    Docker.Container("edge-dns", {
+      name,
+      image,
+      command: ["-conf", "/etc/coredns/Corefile"],
+      networks: [{ name: stage.network }],
+      dnsSearch: ["."],
+      volumes: [
+        {
+          hostPath: dnsStack.directory,
+          containerPath: "/etc/coredns",
+          readOnly: true,
+        },
+      ],
+      stopTimeout: 0,
+      start: true,
+    }),
   );
-  yield* inGuest(
-    guest,
-    `docker run --detach --name edge-dns --network host --restart unless-stopped --volume /etc/edge-dns:/etc/coredns:ro ${image} -conf /etc/coredns/Corefile`,
-  );
-  yield* inGuest(guest, "printf 'nameserver 127.0.0.1\\n' > /etc/resolv.conf");
+  const dnsAddress = yield* addressOn(name, stage.network);
+  yield* inGuest(guest, `printf 'nameserver ${dnsAddress}\\n' > /etc/resolv.conf`);
 });
 
 const bouncerKey = Redacted.make(`test-${SecureRandom.uuidV4Unsafe()}`);
@@ -396,6 +409,7 @@ test.provider(
       expect(secure.body).toContain("Host: secure.lab.example.test");
       const untrusted = yield* ask(guest, rootFile, "untrusted.lab.example.test");
       expect(untrusted.status).toBe("500");
+      const firstAdmin = yield* Clock.currentTimeMillis;
       const issuer = yield* Process.run("sh", [
         "-c",
         `openssl s_client -connect ${guest.address}:443 -servername app.example.test </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName`,
@@ -505,16 +519,21 @@ test.provider(
       expect(restoredViaTunnel).toContain("X-Forwarded-For: 203.0.113.7");
 
       // CrowdSec stopped: the public route refuses at once, the LAN route still answers. The client was just let in
-      // on the LAN route, whose cache must not let it in on the public one.
+      // on the LAN route, whose cache must not let it in on the public one. Ensure the earlier `admin` check's entry
+      // has expired so `lanBefore` always writes a fresh one.
+      const beforeWarm = yield* Clock.currentTimeMillis;
+      const waitForExpiry = (lanCacheSeconds + 1) * 1000 - (beforeWarm - firstAdmin);
+      if (waitForExpiry > 0) yield* Effect.sleep(Duration.millis(waitForExpiry));
       const warmed = yield* Clock.currentTimeMillis;
       const lanBefore = yield* ask(guest, rootFile, "admin.lab.example.test");
       expect(lanBefore.status).toBe("200");
       yield* inGuest(guest, `docker stop ${deployed.crowdsec}`);
       const publicWithout = yield* ask(guest, rootFile, "app.example.test");
       expect(publicWithout.status).toBe("403");
-      // The client's clean LAN decision was still cached when the public route refused it.
+      // The bouncer's TTL map truncates expiry to whole seconds, so the entry is guaranteed live for
+      // `(lanCacheSeconds - 1)` seconds after it was written.
       const refused = yield* Clock.currentTimeMillis;
-      expect(refused - warmed).toBeLessThan(lanCacheSeconds * 1000);
+      expect(refused - warmed).toBeLessThan((lanCacheSeconds - 1) * 1000);
       // Past the LAN cache, so the LAN route asks CrowdSec and lets the request through when it can't answer.
       yield* Effect.sleep(`${lanCacheSeconds + 1} seconds`);
       const lanWithout = yield* ask(guest, rootFile, "admin.lab.example.test");
