@@ -316,18 +316,28 @@ export const addUser = (options: {
     " && ",
   );
   const made = `if command -v useradd >/dev/null; then ${debian}; else ${alpine}; fi`;
-  return options.unlocked === true ? `${made} && passwd -d ${name} >/dev/null` : made;
+  return accountsLocked(
+    options.unlocked === true ? `${made} && passwd -d ${name} >/dev/null` : made,
+  );
 };
 
 /** Deletes an account `addUser` made, and its group. */
 export const deleteUser = (name: string) =>
-  Arr.join(
-    [
-      `if command -v userdel >/dev/null; then userdel ${name}; else deluser ${name}; fi`,
-      `if grep -q '^${name}:' /etc/group; then if command -v groupdel >/dev/null; then groupdel ${name}; else delgroup ${name}; fi; fi`,
-    ],
-    " && ",
+  accountsLocked(
+    Arr.join(
+      [
+        `if command -v userdel >/dev/null; then userdel ${name}; else deluser ${name}; fi`,
+        `if grep -q '^${name}:' /etc/group; then if command -v groupdel >/dev/null; then groupdel ${name}; else delgroup ${name}; fi; fi`,
+      ],
+      " && ",
+    ),
   );
+
+/**
+ * Runs `script` holding a lock on `/etc`. BusyBox rewrites `/etc/passwd` and `/etc/group` without one, so two account
+ * edits on a guest at once (the engine runs independent resources in parallel) lose one of them, and both exit 0.
+ */
+const accountsLocked = (script: string) => `flock /etc sh -c ${quote(script)}`;
 
 // ---------------------------------------------------------------------------------------------------------------
 // The client, on each machine with data
