@@ -32,6 +32,18 @@ record the new reason here.
   `refs/heads/main` from the deploy runner's address, so a job on another branch is refused (400) and one on the
   check runner too (403).
 
+- **OpenBao opens itself with a static seal key on its machine** (2026-12-12, owner; as infra-as-script's of
+  2026-11-18). The key is a file in OpenBao's secret folder on zoltan, next to its data, so a restart or a rebuild from
+  a backup opens without anyone. The trade-off: root on zoltan reads both the key and the data, so it reads
+  everything OpenBao holds; and losing the key loses the data and every snapshot of it (its copy is a bootstrap
+  secret, in sops). Rejected: unsealing by hand after every restart (CI stops until the owner is at a laptop).
+- **OpenBao's backup logs in only from inside its container** (2026-12-12). The nightly dump takes a raft snapshot
+  with an AppRole role that has no secret ID but takes logins, and its tokens, only from 127.0.0.1, which only a
+  process in OpenBao's own container has: `docker exec` there is root on zoltan, which holds the seal key and the
+  data already. Its token reads snapshots only. No secret for the backup is kept anywhere. OpenBao is initialised
+  outside the stacks (`initialize`, from its machine), as it comes up alone: its root token and recovery key are
+  bootstrap secrets.
+
 ## Providers
 
 - **Docker engine hosts allow 64 SSH sessions per connection** (2026-12-07, owner). The Docker providers reach an

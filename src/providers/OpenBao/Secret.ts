@@ -10,9 +10,11 @@ import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Str from "effect/String";
 import { OpenBaoClient } from "./Client.ts";
-import { InvalidOpenBaoProps, OpenBaoUnexpectedResponse } from "./Errors.ts";
+import { InvalidOpenBaoProps, OpenBaoRequestFailed, OpenBaoUnexpectedResponse } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
 import { checkName } from "./Role.ts";
 
@@ -108,6 +110,9 @@ interface Observed {
 
 const noun = (mount: string, path: string) => `secret ${mount}/${path}`;
 
+/** What a new kv-v2 engine answers, for a moment after it is enabled, until its versioned storage is set up. */
+const upgrading = "Upgrading from non-versioned to versioned data";
+
 /** The listed keys that have no value. */
 const missing = (keys: ReadonlyArray<string>, observed: Observed | undefined) =>
   Arr.filter(keys, (key) => (observed?.data[key] ?? "") === "");
@@ -131,11 +136,16 @@ export const GeneratedSecretProvider = Provider.effect(
 
     /** The latest version, or `undefined` if there is none (never written, or deleted). */
     const observe = Effect.fnUntraced(function* (mount: string, path: string) {
-      const found = yield* bao.read(
-        `${mount}/data/${path}`,
-        `reading ${noun(mount, path)}`,
-        Stored,
-      );
+      // The first call on the engine in every operation: once it answers, the engine is ready for the writes after.
+      const found = yield* bao
+        .read(`${mount}/data/${path}`, `reading ${noun(mount, path)}`, Stored)
+        .pipe(
+          Effect.retry({
+            while: (error) =>
+              Schema.is(OpenBaoRequestFailed)(error) && Str.includes(upgrading)(error.reason),
+            schedule: Schedule.spaced("250 millis").pipe(Schedule.upTo({ duration: "60 seconds" })),
+          }),
+        );
       if (found === undefined || found.data === null) return undefined;
       const observed: Observed = { version: found.metadata.version, data: found.data };
       return observed;

@@ -82,7 +82,8 @@ Layers, each using only the one below, laid out as Alchemy's `project-structure/
    whole-lab step.
 2. **Lab units** (`src/<Concern>/`): the platform services, grouped by what changes together: `Proxy` (Traefik,
    CrowdSec, cloudflared, the Cloudflare edge), `Git` (Forgejo, its runners, CI's OpenBao login), `Backups` (restic,
-   Samba, the `Data` declarations). `src/Target.ts` is what they deploy onto; `src/Inventory.ts` the typed inventory.
+   Samba, the `Data` declarations), `Secrets` (the OpenBao server and its backup's login), `Dns` (a Technitium
+   server, one node of the cluster). `src/Target.ts` is what they deploy onto; `src/Inventory.ts` the typed inventory.
 3. **Providers** (`src/providers/<Name>/`): one resource per file, a `providers()` function per provider, each
    resource with a live and a local implementation where the stage needs one (`ProviderLayer.dual`).
 4. **Clients**: `@distilled.cloud/*` (proxmox, unifi, docker, forgejo, technitium, discord, …). OpenBao has none:
@@ -242,7 +243,8 @@ Tailscale SSH.
 2. Owner decisions not needed before phase 3 (2026-12-03):
    - Router changes from CI with confirm-or-revert, or owner-only.
    - No standing OpenBao root token (scoped logins; generate-root with the recovery key when needed).
-   - OpenBao's seal key on zoltan next to its data (as today), or unseal by hand.
+   - OpenBao's seal key on zoltan next to its data (as today), or unseal by hand. Decided (owner, 2026-12-12): the
+     seal key file next to the data, so a rebuild opens by itself; root on zoltan reads both (docs/decisions.md).
    - The cosmetic Proxmox and PDM patches: keep, keep only the subscription pop-up hide, or drop.
    - A printed sheet of the root secrets for losing both YubiKeys (today there is no paper recovery key).
 3. For the review before switch-over: a copy of the repositories outside the lab (today a GitHub push mirror,
