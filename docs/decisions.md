@@ -165,13 +165,19 @@ record the new reason here.
   concurrent check-stage files took ~10–14 GiB, thrashed swap and disk I/O (25–125 s resumes), and timed out. Saving
   the first boot's RAM into `/cache/ram` (`share=on` on a build-only `/ram` tmpfs, copied sparsely after pausing) with
   `x-ignore-shared` writes ~1 MB of device state (`/cache/state`), and each resume maps `/cache/ram` with
-  `share=off,readonly=on,rom=off,reserve=off`: resumes answer in ~1.5 s, clean guest pages stay shared once in the host
-  page cache (~530 MB), and each VM allocates only its private dirty writes (~200 MB idle, ~1.2 GiB while running LXC
-  tests). Rejected: one shared Proxmox VE VM across test files (would couple tests through shared tokens, SSH CA,
-  network attachments, and leftover guests on failure, and would need an external lifecycle daemon across `bun test`
-  workers), disabling PVE daemons or enabling `virtio-balloon-pci,free-page-reporting` on `readonly=on` (saved only
-  ~0.1% idle CPU and ~240 MB of already-shared clean pages; `free-page-reporting` fails `ram_block_discard_range` on a
-  read-only backing file).
+  `share=off,readonly=on,rom=off,reserve=off`: warm resumes answer in ~1.5–2.3 s, clean guest pages stay shared once in
+  the host page cache (~1.7–1.8 GiB across the active PVE daemons), and each VM allocates only its private dirty writes
+  (~200 MB idle, ~1.2 GiB while running LXC tests). On a cold host page cache (0 MB cached), a single VM faults ~1.6 GiB
+  from `/cache/ram` and takes ~10.1 s for SSH+clock (0.6 s for `/version`); three partially warm VMs took up to 5.2 s
+  for SSH+clock and 11.2 s for `/version` (24.1 s total), and three cold VMs under full-check load exceeded a 10 s SSH
+  banner timeout. `Check.stage` therefore stops the snapshotted `chrony` and waits for `READY` over one SSH session
+  (60 s connect, 90 s total deadline) before sampling host UTC and writing it to stdin to step the clock, followed by a
+  60 s deadline on `/api2/json/version`. Rejected: pre-reading `/cache/ram` on the host before resuming (measured 19.4 s,
+  bloated page cache to ~4.6 GiB, and slowed Docker container create/delete 10×), one shared Proxmox VE VM across test
+  files (would couple tests through shared tokens, SSH CA, network attachments, and leftover guests on failure, and would
+  need an external lifecycle daemon across `bun test` workers), disabling PVE daemons or enabling
+  `virtio-balloon-pci,free-page-reporting` on `readonly=on` (saved only ~0.1% idle CPU and ~240 MB of already-shared
+  clean pages; `free-page-reporting` fails `ram_block_discard_range` on a read-only backing file).
 - **Test concurrency is capped with longest-first scheduling; fixture images build once and dev guests are capped**
   (2026-12-12). `bun test --parallel=6 --timings=test/timings.json` avoids spawning 20+ workers and 28 concurrent
   `docker build` processes at once; `src/lib/DockerImage.ts` caches local image builds by content hash with a file lock

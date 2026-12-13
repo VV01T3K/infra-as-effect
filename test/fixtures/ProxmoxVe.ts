@@ -4,6 +4,7 @@ import * as os from "node:os";
 import { fileURLToPath } from "node:url";
 import * as Docker from "@alchemy.run/docker";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -24,7 +25,7 @@ import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import type { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import type { Options as SshOptions } from "../../src/lib/Ssh/SshClient.ts";
+import { type Options as SshOptions, quote } from "../../src/lib/Ssh/SshClient.ts";
 import { addressOn, docker, eventually, hex } from "./Docker.ts";
 import * as FixtureStack from "./Stack.ts";
 
@@ -482,61 +483,96 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
       CheckStageError.make({ message: `the node's key: ${cause.message}` }),
     ),
   );
-  const runOnNode = (script: string) =>
-    Process.run(
-      "ssh",
-      [
-        "-F",
-        "/dev/null",
-        "-i",
-        nodeKey,
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=5",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-o",
-        `UserKnownHostsFile=${knownHosts}`,
-        "-o",
-        "StrictHostKeyChecking=yes",
-        `root@${address}`,
-        "sh -s",
-      ],
-      { stdin: script },
-    );
+  const sshArgs = (connectTimeoutSeconds: number) => [
+    "-F",
+    "/dev/null",
+    "-i",
+    nodeKey,
+    "-o",
+    "IdentitiesOnly=yes",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    `ConnectTimeout=${connectTimeoutSeconds}`,
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=4",
+    "-o",
+    `UserKnownHostsFile=${knownHosts}`,
+    "-o",
+    "StrictHostKeyChecking=yes",
+    `root@${address}`,
+  ];
 
-  // Step the resumed snapshot's clock to host UTC before the first API request: the snapshot's clock is frozen at
-  // build time, so without this chrony steps it later and expires pveproxy's wall-clock socket timeout mid-request
-  // (and certificates signed now would not be valid yet). SIGKILL stops the snapshotted chronyd immediately without
-  // waiting ~16 s for its blocked NTP-pool DNS lookup on `restrict=on`; waiting for systemd to reap the unit and
-  // blocking on `systemctl start chrony` (`Type=notify`) confirms both clean teardown and fresh startup.
-  const epoch = ((yield* Clock.currentTimeMillis) / 1000).toFixed(3);
-  yield* runOnNode(`set -e
+  // Wait for the resumed guest to answer SSH, stop the snapshotted chronyd, and step the clock over ONE
+  // established SSH session: on a cold host page cache, faulting ~1.6 GiB of `/cache/ram` takes ~10 s for one VM
+  // (and >10 s with three VMs), so sampling host UTC only once the remote shell prints `READY` keeps `date -u -s`
+  // within tens of milliseconds of host time (well below chrony's 1 s `makestep` threshold). SIGKILL drops chronyd
+  // without waiting ~16 s for its blocked NTP-pool DNS lookup on `restrict=on`.
+  const clockSyncScript = `set -e
 systemctl kill --signal=KILL chrony || true
 i=0
-while [ "$i" -lt 40 ] && systemctl is-active --quiet chrony; do sleep 0.05; i=$((i + 1)); done
+while [ "$i" -lt 100 ] && systemctl is-active --quiet chrony; do sleep 0.05; i=$((i + 1)); done
 if systemctl is-active --quiet chrony; then
-  echo "chrony did not stop within 2 s" >&2
+  echo "chrony did not stop within 5 s" >&2
   exit 1
 fi
-date -u -s @${epoch} >/dev/null
+echo READY
+IFS= read -r epoch
+date -u -s "@$epoch" >/dev/null
 systemctl reset-failed chrony || true
 systemctl start chrony
-`).pipe(
-    Effect.mapError((cause) =>
-      CheckStageError.make({ message: `stepping the resumed node's clock: ${cause.message}` }),
+`;
+  yield* Effect.gen(function* () {
+    const epochReady = yield* Deferred.make<Uint8Array>();
+    const child = yield* spawner.spawn(
+      ChildProcess.make("ssh", [...sshArgs(60), `sh -c ${quote(clockSyncScript)}`], {
+        stdin: epochReady.pipe(Deferred.await, Stream.fromEffect),
+        stdout: "pipe",
+        stderr: "pipe",
+        forceKillAfter: "2 seconds",
+      }),
+    );
+    const [exitCode, stderr] = yield* Effect.all(
+      [
+        child.exitCode,
+        child.stderr.pipe(Stream.decodeText(), Stream.mkString),
+        child.stdout.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.runForEach((line) =>
+            line === "READY"
+              ? Effect.gen(function* () {
+                  const epoch = ((yield* Clock.currentTimeMillis) / 1000).toFixed(3);
+                  yield* Deferred.succeed(epochReady, new TextEncoder().encode(`${epoch}\n`));
+                })
+              : Effect.void,
+          ),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const sawReady = yield* Deferred.isDone(epochReady);
+    if (exitCode !== 0 || !sawReady) {
+      return yield* CheckStageError.make({
+        message: `stepping the resumed node's clock (exit ${exitCode}): ${Str.trim(stderr) || "no output"}`,
+      });
+    }
+    return undefined;
+  }).pipe(
+    Effect.scoped,
+    Effect.catchTag("PlatformError", (cause) =>
+      Effect.fail(
+        CheckStageError.make({ message: `stepping the resumed node's clock: ${cause.message}` }),
+      ),
     ),
     Effect.timeoutOrElse({
-      duration: Duration.seconds(30),
+      duration: Duration.seconds(90),
       orElse: () =>
         Effect.fail(
           CheckStageError.make({
-            message: "stepping the resumed node's clock timed out after 30 s",
+            message: "stepping the resumed node's clock timed out after 90 s",
           }),
         ),
     }),
@@ -549,6 +585,11 @@ systemctl start chrony
     Effect.catchTag("HttpClientError", (cause) =>
       Effect.fail(CheckStageError.make({ message: `the API did not answer: ${cause.message}` })),
     ),
+    Effect.timeoutOrElse({
+      duration: Duration.seconds(60),
+      orElse: () =>
+        Effect.fail(CheckStageError.make({ message: "the API did not answer within 60 s" })),
+    }),
     Effect.provideService(FetchHttpClient.RequestInit, requestInit(info)),
   );
   yield* Effect.logInfo(`check stage: ${url} answered ${seconds(since)} after resuming`);
@@ -584,7 +625,7 @@ MaxSessions 64
 EOF
 systemctl reload ssh
 `;
-      yield* runOnNode(script);
+      yield* Process.run("ssh", [...sshArgs(30), "sh -s"], { stdin: script });
       return {
         knownHosts: `@cert-authority ${info.node},${nodeAddress},10.0.2.* ${ca.hostCaPublicKey}`,
         aliases: { [info.node]: { hostName: address, port: 22 } },
@@ -594,6 +635,15 @@ systemctl reload ssh
     Effect.mapError((cause) =>
       CheckStageError.make({ message: `trusting the run's CA on the node: ${cause.message}` }),
     ),
+    Effect.timeoutOrElse({
+      duration: Duration.seconds(60),
+      orElse: () =>
+        Effect.fail(
+          CheckStageError.make({
+            message: "trusting the run's CA on the node timed out after 60 s",
+          }),
+        ),
+    }),
     Effect.provide(processes),
   );
   return {
