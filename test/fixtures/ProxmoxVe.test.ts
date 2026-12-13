@@ -51,6 +51,19 @@ test(
     expect(Array.map(nodes, (node) => node.node)).toEqual([pve.node]);
     expect(pve.template).toStartWith("local:vztmpl/alpine-");
     expect(Array.map(templates, (template) => template.volid)).toContain(pve.template);
+
+    const overlayFs = yield* Process.run("docker", [
+      "exec",
+      pve.container,
+      "stat",
+      "-f",
+      "-c",
+      "%T %b %S",
+      "/run/check-pve/overlay.qcow2",
+    ]).pipe(Effect.map(Str.trim));
+    const [fsType, blocks, blockSize] = Str.split(overlayFs, " ");
+    expect(fsType).toBe("tmpfs");
+    expect(Number(blocks) * Number(blockSize)).toBe(4 * 1024 ** 3);
   }),
   { timeout: 60_000 },
 );
