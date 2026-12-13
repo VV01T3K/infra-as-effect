@@ -5,6 +5,7 @@ import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { moved } from "../../lib/Moved.ts";
 import { type Json, OpenBaoClient } from "./Client.ts";
 import { OpenBaoUnexpectedResponse } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
@@ -135,25 +136,32 @@ export const AppRoleProvider = Provider.effect(
 
     return AppRole.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["mount", "name"],
+      // No static stables: when the diff can't run (its inputs aren't known yet), Alchemy would hand them on
+      // without waiting. The diff says what is stable when it runs.
 
-      read: Effect.fn(function* ({ olds, output }) {
+      read: Effect.fn(function* ({ olds, output, previous }) {
         const { mount, name } = output ?? olds;
         // A refused read fails here: a role the token may not see is never taken for a missing one.
         const found = yield* fields.observe(at(mount, name), noun(mount, name));
         if (found === undefined) return undefined;
-        const attributes: AppRoleAttributes = {
-          mount,
-          name,
-          roleId: yield* roleIdOf(mount, name),
-        };
-        return output !== undefined ? attributes : Unowned(attributes);
+        const roleId = yield* roleIdOf(mount, name);
+        const attributes: AppRoleAttributes = { mount, name, roleId };
+        // Made again in its own place (deleteFirst), the role found is the one being replaced: ours, unless it was
+        // made again by hand (another role ID).
+        const ours =
+          output !== undefined ||
+          (previous?.mount === mount && previous.name === name && previous.roleId === roleId);
+        return ours ? attributes : Unowned(attributes);
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
-        if (!isResolved(news)) return undefined;
-        const want = yield* desired(news);
         const before = output ?? olds;
+        if (!isResolved(news)) {
+          return moved({ news, before: before, keys: ["mount", "name"] })
+            ? ({ action: "replace" } as const)
+            : undefined;
+        }
+        const want = yield* desired(news);
         if (want.mount !== before.mount || want.name !== before.name) {
           return { action: "replace" } as const;
         }
@@ -163,9 +171,13 @@ export const AppRoleProvider = Provider.effect(
         if ((found["local_secret_ids"] ?? false) !== want.localSecretIds) {
           return { action: "replace", deleteFirst: true } as const;
         }
+        // Its role ID changed by hand: handed on again once read back.
+        if ((yield* roleIdOf(want.mount, want.name)) !== output?.roleId) {
+          return { action: "update", stables: ["mount", "name"] } as const;
+        }
         return changedFields({ want: want.body, have: found }).length > 0
           ? ({ action: "update", stables: ["mount", "name", "roleId"] } as const)
-          : ({ action: "noop" } as const);
+          : ({ action: "noop", stables: ["mount", "name", "roleId"] } as const);
       }),
 
       reconcile: Effect.fn(function* ({ news, session }) {

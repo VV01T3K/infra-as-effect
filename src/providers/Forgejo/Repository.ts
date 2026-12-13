@@ -5,6 +5,7 @@ import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
+import { moved } from "../../lib/Moved.ts";
 import { type Connection, session } from "./Client.ts";
 import { ForgejoRequestFailed, InvalidForgejoProps } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
@@ -111,7 +112,6 @@ export const RepositoryProvider = Provider.effect(
   Effect.gen(function* () {
     return Repository.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["owner", "name", "id"],
 
       read: Effect.fn(function* ({ olds, output }) {
         const { owner, name } = output ?? olds;
@@ -126,9 +126,13 @@ export const RepositoryProvider = Provider.effect(
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
-        if (!isResolved(news)) return undefined;
-        const want = yield* desired(news);
         const before = output ?? olds;
+        if (!isResolved(news)) {
+          return moved({ news, before, keys: ["owner", "name"] })
+            ? ({ action: "replace" } as const)
+            : undefined;
+        }
+        const want = yield* desired(news);
         if (want.owner !== before.owner || want.name !== before.name) {
           return { action: "replace" } as const;
         }
@@ -140,7 +144,7 @@ export const RepositoryProvider = Provider.effect(
         // Gone, made again under the same name, or changed.
         return found === undefined || found.id !== output?.id || differs(found, want)
           ? ({ action: "update", stables: ["owner", "name"] } as const)
-          : ({ action: "noop" } as const);
+          : ({ action: "noop", stables: ["owner", "name", "id"] } as const);
       }),
 
       reconcile: Effect.fn(function* ({ news, session: deploy }) {

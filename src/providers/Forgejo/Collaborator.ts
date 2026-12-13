@@ -4,6 +4,7 @@ import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
+import { moved } from "../../lib/Moved.ts";
 import { type Connection, type Session, session } from "./Client.ts";
 import type { Providers } from "./Providers.ts";
 import { checkName } from "./Repository.ts";
@@ -111,9 +112,13 @@ export const CollaboratorProvider = Provider.effect(
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
-        if (!isResolved(news)) return undefined;
-        const want = yield* desired(news);
         const before = output ?? olds;
+        if (!isResolved(news)) {
+          return moved({ news, before: before, keys: ["owner", "repository", "username"] })
+            ? ({ action: "replace" } as const)
+            : undefined;
+        }
+        const want = yield* desired(news);
         if (
           want.owner !== before.owner ||
           want.repository !== before.repository ||

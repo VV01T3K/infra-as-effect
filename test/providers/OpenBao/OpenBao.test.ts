@@ -139,6 +139,8 @@ interface LabOptions {
   readonly appRole?: Partial<OpenBao.AppRoleProps>;
   readonly jwtRole?: Partial<OpenBao.JwtRoleProps>;
   readonly userRole?: Partial<OpenBao.SshRoleProps>;
+  /** Describes the AppRole method with a policy's name: unknown in the plan of the deploy that makes the policy. */
+  readonly describeApprole?: boolean;
   /** Whether removing the stack deletes the engines and CAs. @default true */
   readonly destroyAll?: boolean;
 }
@@ -181,7 +183,18 @@ const lab = (options: LabOptions) =>
       name: `${p}-agent`,
       policy: `path "${p}-kv/data/agent/*" {\n  capabilities = ["read"]\n}\n`,
     });
-    const approle = yield* OpenBao.AuthMethod("approle", { path: `${p}-approle`, type: "approle" });
+    const description =
+      options.describeApprole === true
+        ? (yield* OpenBao.Policy("described", {
+            name: `${p}-described`,
+            policy: `path "${p}-kv/data/none" {\n  capabilities = ["deny"]\n}\n`,
+          })).name
+        : undefined;
+    const approle = yield* OpenBao.AuthMethod("approle", {
+      path: `${p}-approle`,
+      type: "approle",
+      ...(description === undefined ? {} : { description }),
+    });
     const agent = yield* OpenBao.AppRole("agent", {
       mount: approle.path,
       name: "agent",
@@ -444,6 +457,100 @@ test.provider(
       expect(fixed.owner?.["allow_user_key_ids"]).toBe(false);
       const quiet = yield* stack.plan(lab({ prefix: p, issuer }));
       expect(actions(quiet)).toEqual(allNoop);
+
+      // By hand: the user SSH engine disabled, its CA and role with it. Enabled again, the role is written once its
+      // engine is there: its mount comes from the CA, which isn't known while the engine is being enabled.
+      yield* bao.request({ method: "DELETE", path: `sys/mounts/${p}-ssh-user`, operation: "test" });
+      yield* stack.deploy(lab({ prefix: p, issuer }));
+      const enabled = yield* read;
+      expect(enabled.owner?.["allowed_users"]).toBe("root");
+
+      // Renamed in a forced deploy, where nothing upstream is taken as unchanged: the old roles go all the same.
+      const renamedRoles = { name: "renamed" };
+      yield* stack.deploy(
+        lab({
+          prefix: p,
+          issuer,
+          userRole: renamedRoles,
+          appRole: renamedRoles,
+          jwtRole: renamedRoles,
+        }),
+        { force: true },
+      );
+      const renamed = yield* Effect.all(
+        {
+          ssh: bao.read(`${p}-ssh-user/roles/owner`, "test", Data),
+          sshAfter: bao.read(`${p}-ssh-user/roles/renamed`, "test", Data),
+          app: bao.read(`auth/${p}-approle/role/agent`, "test", Data),
+          appAfter: bao.read(`auth/${p}-approle/role/renamed`, "test", Data),
+          jwt: bao.read(`auth/${p}-jwt/role/ci`, "test", Data),
+          jwtAfter: bao.read(`auth/${p}-jwt/role/renamed`, "test", Data),
+        },
+        { concurrency: "unbounded" },
+      );
+      expect(renamed.ssh).toBeUndefined();
+      expect(renamed.sshAfter?.["allowed_users"]).toBe("root");
+      expect(renamed.app).toBeUndefined();
+      expect(renamed.appAfter?.["token_type"]).toBe("batch");
+      expect(renamed.jwt).toBeUndefined();
+      expect(renamed.jwtAfter?.["token_type"]).toBe("batch");
+
+      // By hand: the engines the roles live on disabled, and the roles renamed in the same deploy. Their mounts aren't
+      // known until the engines are enabled again, but their names are: each role is replaced, not updated.
+      yield* Effect.forEach(
+        [`sys/mounts/${p}-ssh-user`, `sys/auth/${p}-approle`, `sys/auth/${p}-jwt`],
+        (path) => bao.request({ method: "DELETE", path, operation: "test" }),
+        { concurrency: "unbounded", discard: true },
+      );
+      const movedRoles = { name: "moved" };
+      const moving = lab({
+        prefix: p,
+        issuer,
+        userRole: movedRoles,
+        appRole: movedRoles,
+        jwtRole: movedRoles,
+      });
+      const movingPlan = yield* stack.plan(moving).pipe(Effect.map(actions));
+      expect([movingPlan["owner"], movingPlan["agent"], movingPlan["ci"]]).toEqual([
+        "replace",
+        "replace",
+        "replace",
+      ]);
+      yield* stack.deploy(moving);
+      const movedBack = yield* Effect.all(
+        {
+          ssh: bao.read(`${p}-ssh-user/roles/moved`, "test", Data),
+          app: bao.read(`auth/${p}-approle/role/moved`, "test", Data),
+          jwt: bao.read(`auth/${p}-jwt/role/moved`, "test", Data),
+        },
+        { concurrency: "unbounded" },
+      );
+      expect(movedBack.ssh?.["allowed_users"]).toBe("root");
+      expect(movedBack.app?.["token_type"]).toBe("batch");
+      expect(movedBack.jwt?.["token_type"]).toBe("batch");
+
+      // The AppRole method's description known only as the deploy runs, and the role's local secret IDs turned on:
+      // the method is still seen in the plan, so the role is made again rather than left as it was.
+      const local = lab({
+        prefix: p,
+        issuer,
+        userRole: movedRoles,
+        appRole: { ...movedRoles, localSecretIds: true },
+        jwtRole: movedRoles,
+        describeApprole: true,
+      });
+      const localPlan = yield* stack.plan(local).pipe(Effect.map(actions));
+      expect([localPlan["approle"], localPlan["agent"]]).toEqual(["update", "replace"]);
+      yield* stack.deploy(local);
+      const localRole = yield* bao.read(`auth/${p}-approle/role/moved`, "test", Data);
+      expect(localRole?.["local_secret_ids"]).toBe(true);
+
+      // Its role ID changed by hand: the plan sees it, and the deploy hands on the new one.
+      yield* bao.write(`auth/${p}-approle/role/moved/role-id`, "test", { role_id: `${p}-by-hand` });
+      const rekeyed = yield* stack.plan(local).pipe(Effect.map(actions));
+      expect(rekeyed["agent"]).toBe("update");
+      const redeployed = yield* stack.deploy(local);
+      expect(redeployed.roleId).toBe(`${p}-by-hand`);
       yield* stack.destroy();
     }),
   { timeout: 120_000 },

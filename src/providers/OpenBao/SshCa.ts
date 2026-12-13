@@ -5,6 +5,7 @@ import { Resource } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import { moved } from "../../lib/Moved.ts";
 import { OpenBaoClient } from "./Client.ts";
 import { OpenBaoUnexpectedResponse, SeveralSshCas } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
@@ -96,7 +97,8 @@ export const SshCaProvider = Provider.effect(
 
     return SshCa.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["mount"],
+      // No static stables: when the diff can't run (its inputs aren't known yet), Alchemy would hand `mount` on
+      // without waiting, and what is written under it could go first. The diff says what is stable when it runs.
 
       read: Effect.fn(function* ({ olds, output }) {
         const mount = output?.mount ?? olds.mount;
@@ -106,19 +108,24 @@ export const SshCaProvider = Provider.effect(
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
-        if (!isResolved(news)) return undefined;
+        const before = { mount: output?.mount ?? olds.mount };
+        if (!isResolved(news)) {
+          return moved({ news, before: before, keys: ["mount"] })
+            ? ({ action: "replace" } as const)
+            : undefined;
+        }
         const mount = yield* checkName({
           resourceType: "OpenBao.SshCa",
           prop: "mount",
           value: news.mount,
           mount: true,
         });
-        if (mount !== (output?.mount ?? olds.mount)) return { action: "replace" } as const;
+        if (mount !== before.mount) return { action: "replace" } as const;
         const found = yield* observe(mount);
         // Missing: made by the deploy. Another key than the last deploy saw: read back, never replaced.
         if (found === undefined) return { action: "update", stables: ["mount"] } as const;
         return found.issuerId === output?.issuerId && found.publicKey === output.publicKey
-          ? ({ action: "noop" } as const)
+          ? ({ action: "noop", stables: ["mount"] } as const)
           : ({ action: "update", stables: ["mount"] } as const);
       }),
 

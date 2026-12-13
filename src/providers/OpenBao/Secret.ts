@@ -13,6 +13,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import { moved } from "../../lib/Moved.ts";
 import { OpenBaoClient } from "./Client.ts";
 import { InvalidOpenBaoProps, OpenBaoRequestFailed, OpenBaoUnexpectedResponse } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
@@ -153,7 +154,8 @@ export const GeneratedSecretProvider = Provider.effect(
 
     return GeneratedSecret.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["mount", "path"],
+      // No static stables: when the diff can't run (its inputs aren't known yet), Alchemy would hand them on
+      // without waiting. The diff says what is stable when it runs.
 
       read: Effect.fn(function* ({ olds, output }) {
         const mount = output?.mount ?? olds.mount;
@@ -166,12 +168,14 @@ export const GeneratedSecretProvider = Provider.effect(
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
-        if (!isResolved(news)) return undefined;
+        const before = { mount: output?.mount ?? olds.mount, path: output?.path ?? olds.path };
+        if (!isResolved(news)) {
+          return moved({ news, before, keys: ["mount", "path"] })
+            ? ({ action: "replace" } as const)
+            : undefined;
+        }
         const want = yield* desired(news);
-        if (
-          want.mount !== (output?.mount ?? olds.mount) ||
-          want.path !== (output?.path ?? olds.path)
-        ) {
+        if (want.mount !== before.mount || want.path !== before.path) {
           return { action: "replace" } as const;
         }
         const observed = yield* observe(want.mount, want.path);
@@ -188,7 +192,7 @@ export const GeneratedSecretProvider = Provider.effect(
             }),
           ) && Record.size(handedOn) === want.keys.length;
         return same
-          ? ({ action: "noop" } as const)
+          ? ({ action: "noop", stables: ["mount", "path"] } as const)
           : ({ action: "update", stables: ["mount", "path"] } as const);
       }),
 

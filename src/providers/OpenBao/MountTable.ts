@@ -3,7 +3,9 @@ import { Unowned } from "alchemy/AdoptPolicy";
 import { type Diff, isResolved } from "alchemy/Diff";
 import type { Input } from "alchemy/Input";
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import { moved } from "../../lib/Moved.ts";
 import { OpenBaoClient } from "./Client.ts";
 import { InvalidOpenBaoProps, MountTypeMismatch, OpenBaoUnexpectedResponse } from "./Errors.ts";
 
@@ -132,7 +134,8 @@ export const makeProvider = <P extends MountProps>(table: Table) =>
     const { observe, ensure, disable } = yield* makeTable(table);
     return {
       list: () => Effect.succeed([]),
-      stables: ["path", "accessor"] as Array<"path" | "accessor">,
+      // No static stables: when the diff can't run (its inputs aren't known yet), Alchemy would hand `path` on
+      // without waiting, and what is kept under it could go first. The diff says what is stable when it runs.
 
       read: Effect.fnUntraced(function* ({
         olds,
@@ -158,10 +161,21 @@ export const makeProvider = <P extends MountProps>(table: Table) =>
         readonly output: MountAttributes | undefined;
       }) {
         const update: Diff = { action: "update", stables: ["path", "accessor"] };
-        if (!isResolved(news)) return undefined;
+        const before = { path: output?.path ?? olds.path };
+        if (!isResolved(news)) {
+          if (moved({ news, before, keys: ["path"] })) return { action: "replace" } satisfies Diff;
+          const path = Predicate.hasProperty(news, "path") ? news.path : undefined;
+          if (typeof path !== "string") return undefined;
+          // Its path known and kept: whether the engine is still there is seen all the same, so what is kept under
+          // it waits only when it has to.
+          const kept = yield* observe(path);
+          return kept !== undefined && kept.accessor === output?.accessor
+            ? update
+            : ({ action: "update", stables: [] } satisfies Diff);
+        }
         const props: MountProps = news;
         const path = yield* checkPath(table.resourceType, props.path);
-        if (path !== (output?.path ?? olds.path)) return { action: "replace" } satisfies Diff;
+        if (path !== before.path) return { action: "replace" } satisfies Diff;
         const found = yield* observe(path);
         // Gone since the last deploy: enabled again, with a new accessor. Nothing is stable, so what is kept under
         // the path waits for the engine instead of racing it.
@@ -172,7 +186,7 @@ export const makeProvider = <P extends MountProps>(table: Table) =>
         return found.description !== (props.description ?? "") ||
           found.accessor !== output?.accessor
           ? update
-          : ({ action: "noop" } satisfies Diff);
+          : ({ action: "noop", stables: ["path", "accessor"] } satisfies Diff);
       }),
 
       reconcile: ({ news }: { readonly news: P }) => ensure(news),

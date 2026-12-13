@@ -5,6 +5,7 @@ import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Str from "effect/String";
+import { moved } from "../../lib/Moved.ts";
 import type { Json } from "./Client.ts";
 import { InvalidOpenBaoProps, MountTypeMismatch } from "./Errors.ts";
 import { makeTable } from "./MountTable.ts";
@@ -125,7 +126,8 @@ export const JwtAuthProvider = Provider.effect(
 
     return JwtAuth.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["mount"],
+      // No static stables: when the diff can't run (its inputs aren't known yet), Alchemy would hand `mount` on
+      // without waiting, and what is written under it could go first. The diff says what is stable when it runs.
 
       read: Effect.fn(function* ({ olds, output }) {
         const mount = output?.mount ?? olds.mount;
@@ -141,9 +143,14 @@ export const JwtAuthProvider = Provider.effect(
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
-        if (!isResolved(news)) return undefined;
+        const before = { mount: output?.mount ?? olds.mount };
+        if (!isResolved(news)) {
+          return moved({ news, before: before, keys: ["mount"] })
+            ? ({ action: "replace" } as const)
+            : undefined;
+        }
         const want = yield* desiredAuth(news);
-        if (want.mount !== (output?.mount ?? olds.mount)) return { action: "replace" } as const;
+        if (want.mount !== before.mount) return { action: "replace" } as const;
         const found = yield* observe(want.mount);
         // Gone since the last deploy: enabled again. Nothing is stable, so roles on it wait for the method.
         if (found === undefined) return { action: "update", stables: [] } as const;
@@ -153,7 +160,7 @@ export const JwtAuthProvider = Provider.effect(
           found.config === undefined ||
           changedFields({ want: want.body, have: found.config }).length > 0
           ? ({ action: "update", stables: ["mount"] } as const)
-          : ({ action: "noop" } as const);
+          : ({ action: "noop", stables: ["mount"] } as const);
       }),
 
       reconcile: Effect.fn(function* ({ news, session }) {

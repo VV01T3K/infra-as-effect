@@ -5,6 +5,7 @@ import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
+import { moved } from "../../lib/Moved.ts";
 import type { Json } from "./Client.ts";
 import { InvalidOpenBaoProps } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
@@ -140,7 +141,6 @@ export const JwtRoleProvider = Provider.effect(
 
     return JwtRole.Provider.of({
       list: () => Effect.succeed([]),
-      stables: ["mount", "name"],
 
       read: Effect.fn(function* ({ olds, output }) {
         const { mount, name } = output ?? olds;
@@ -151,9 +151,13 @@ export const JwtRoleProvider = Provider.effect(
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
-        if (!isResolved(news)) return undefined;
-        const want = yield* desiredRole(news);
         const before = output ?? olds;
+        if (!isResolved(news)) {
+          return moved({ news, before, keys: ["mount", "name"] })
+            ? ({ action: "replace" } as const)
+            : undefined;
+        }
+        const want = yield* desiredRole(news);
         if (want.mount !== before.mount || want.name !== before.name) {
           return { action: "replace" } as const;
         }
@@ -163,7 +167,7 @@ export const JwtRoleProvider = Provider.effect(
         );
         return found === undefined || changedFields({ want: want.body, have: found }).length > 0
           ? ({ action: "update", stables: ["mount", "name"] } as const)
-          : ({ action: "noop" } as const);
+          : ({ action: "noop", stables: ["mount", "name"] } as const);
       }),
 
       reconcile: Effect.fn(function* ({ news, session }) {
