@@ -5,7 +5,7 @@ FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0
 
 # busybox-openrc and crond in the default runlevel, as Alpine's guests have them: the backup jobs run from cron.
 # util-linux's mount: the dev stage makes ID-mapped bind mounts, standing in for an unprivileged guest's (Dev.ts).
-RUN apk add --no-cache openrc openrc-init openssh-server docker busybox-openrc mount \
+RUN apk add --no-cache openrc tini openssh-server docker busybox-openrc mount \
  && rc-update add sshd default \
  && rc-update add docker default \
  && rc-update add crond default \
@@ -26,6 +26,7 @@ RUN mkdir -p /var/cache/apk \
  && apk cache download lighttpd lighttpd-openrc samba samba-server-openrc
 
 COPY sshd_config /etc/ssh/sshd_config
+COPY --chmod=755 dev-guest-init /usr/local/sbin/dev-guest-init
 
-# On SIGTERM (docker stop), openrc-init stops the services and exits.
-ENTRYPOINT ["/sbin/openrc-init"]
+# tini reaps children as PID 1 and forwards SIGTERM (docker stop) to dev-guest-init, which runs `openrc shutdown`.
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/sbin/dev-guest-init"]

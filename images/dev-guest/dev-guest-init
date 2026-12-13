@@ -1,0 +1,42 @@
+#!/bin/sh
+# Minimal init run under tini (PID 1) for dev-guest containers.
+# Boots OpenRC runlevels and stops services cleanly on SIGTERM/SIGINT without
+# openrc-init's sync(2) (which flushes host dirty pages) or final-TERM sleep.
+set -eu
+
+sleeper=""
+stopping=0
+
+stop() {
+  [ "$stopping" -eq 1 ] && return
+  stopping=1
+  if [ -n "$sleeper" ]; then
+    # KILL the disposable sleeper: TERM can reach it before ash clears inherited traps.
+    kill -KILL "$sleeper" 2>/dev/null || true
+    wait "$sleeper" 2>/dev/null || true
+  fi
+  rc=0
+  if [ -f /run/openrc/softlevel ]; then
+    openrc shutdown || rc=$?
+  fi
+  exit "$rc"
+}
+
+trap stop TERM INT
+
+# Fresh /run on every boot and `docker restart` (Docker keeps rootfs changes across restarts).
+if ! mountpoint -q /run; then
+  mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+fi
+mkdir -p /run/lock /run/openrc
+: > /run/openrc/softlevel
+
+openrc sysinit || true
+openrc boot || true
+openrc default || true
+
+while [ "$stopping" -eq 0 ]; do
+  sleep 86400 &
+  sleeper=$!
+  wait "$sleeper" 2>/dev/null || true
+done
