@@ -157,8 +157,9 @@ export const OpenBaoServer = (id: string, props: OpenBaoServerProps) =>
           ...files.volumes,
         ],
         labels: {
-          // Read at start only: a new one replaces the container.
-          "infra-as-effect.settings-sha256": settings.sha256,
+          // Read at start only: a file written again (also one put back after a change on the host) replaces the
+          // container.
+          "infra-as-effect.settings-revision": settings.revision,
           ...files.labels,
         },
         healthcheck: {

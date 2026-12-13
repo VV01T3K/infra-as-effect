@@ -30,6 +30,9 @@ const testCa = `${Arr.join(
   ],
   "\n",
 )}\n`;
+/** A private key's PEM block (its content made up). */
+const key = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
+
 /** Not a certificate: a PEM block with nothing that parses. */
 const brokenPem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
 
@@ -181,13 +184,19 @@ describe("Inventory", () => {
                 port: 443,
                 tls: {
                   serverName: "mantis",
-                  ca: `${testCa}-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n`,
+                  ca: `${testCa}${key}`,
                 },
               },
               trailing: {
                 host: "mantis",
                 port: 443,
                 tls: { serverName: "mantis", ca: `${testCa}x` },
+              },
+              // A key behind a BEGIN line with more on it: Bun's parser skips both, to the certificate after them.
+              hidden: {
+                host: "mantis",
+                port: 443,
+                tls: { serverName: "mantis", ca: `-----BEGIN CERTIFICATE-----x\n${key}${testCa}` },
               },
               // In Traefik's settings `@` names a provider: `apps@file` is another service.
               "apps@file": { host: "mantis", port: 443, tls: { serverName: "mantis", ca: testCa } },
@@ -197,6 +206,7 @@ describe("Inventory", () => {
               broken: { backend: "broken", exposure: "public" },
               keyed: { backend: "keyed", exposure: "public" },
               trailing: { backend: "trailing", exposure: "public" },
+              hidden: { backend: "hidden", exposure: "public" },
               file: { backend: "apps@file", exposure: "public" },
             },
           }),
@@ -207,6 +217,7 @@ describe("Inventory", () => {
             route: "file",
             problem: `backend "apps@file" is not a DNS label (lowercase letters, digits, inner hyphens)`,
           },
+          { route: "hidden", problem: bad("hidden") },
           { route: "keyed", problem: bad("keyed") },
           { route: "shop", problem: `backend "apps" has no valid tls.serverName ("Mantis!")` },
           { route: "shop", problem: bad("apps") },

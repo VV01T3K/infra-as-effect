@@ -5,7 +5,9 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Str from "effect/String";
 
-const block = /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/g;
+// A BEGIN line ends after its dashes and an END line starts with them, as Go reads them; a BEGIN line with more on it
+// is no block's start, so the text after it is never read as that block.
+const block = /-----BEGIN ([A-Z0-9 ]+)-----[ \t]*\r?\n([\s\S]*?)^-----END \1-----/gm;
 
 /**
  * One or more PEM certificates that parse and nothing else, rendered anew (one block per certificate, each ending in

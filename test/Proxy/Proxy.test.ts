@@ -482,6 +482,28 @@ test.provider(
       const idAfter = yield* containerId();
       expect(idAfter).toBe(idBefore);
 
+      // Its static settings changed on the host and Traefik restarted: the connector's forwarded headers are replaced.
+      // A deploy puts the file back and a new container reads it.
+      yield* inGuest(
+        guest,
+        `sed -i 's|${ingress.connector}/32|192.0.2.1/32|' /opt/traefik/traefik.yml && docker restart ${deployed.traefik} >/dev/null`,
+      );
+      const kept = (want: boolean) =>
+        throughConnector(["X-Forwarded-For: 203.0.113.7"]).pipe(
+          Effect.filterOrFail(
+            (body) => Str.includes("X-Forwarded-For: 203.0.113.7")(body) === want,
+            () =>
+              Unexpected.make({
+                message: `the connector's forwarded headers are not ${want ? "kept" : "replaced"} yet`,
+              }),
+          ),
+          eventually,
+        );
+      yield* kept(false);
+      yield* stack.deploy(lab(guest, pebbleCa, backendCa, withNew));
+      const restoredViaTunnel = yield* kept(true);
+      expect(restoredViaTunnel).toContain("X-Forwarded-For: 203.0.113.7");
+
       // CrowdSec stopped: the public route refuses at once, the LAN route still answers. The client was just let in
       // on the LAN route, whose cache must not let it in on the public one.
       const warmed = yield* Clock.currentTimeMillis;

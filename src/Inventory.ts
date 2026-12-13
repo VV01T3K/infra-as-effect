@@ -196,7 +196,8 @@ const resolve = (
   if (tls !== undefined && !isDnsName(tls.serverName)) {
     problems.push(`backend "${route.backend}" has no valid tls.serverName ("${tls.serverName}")`);
   }
-  // Rendered anew: Traefik drops a CA it can't read whole and trusts nothing, which only shows at the first request.
+  // Rendered anew: Traefik drops a CA it can't read whole, and with no other CA left it trusts nothing for the backend,
+  // which only shows at the first request.
   const ca = tls === undefined ? Option.none() : Pem.certificates(tls.ca);
   if (tls !== undefined && Option.isNone(ca)) {
     problems.push(`backend "${route.backend}" has no PEM certificates alone in tls.ca`);

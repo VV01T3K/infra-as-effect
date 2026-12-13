@@ -109,7 +109,8 @@ const tlsSettings = {
  * Platform's `router` settings: entry point `websecure`, TLS on). Its output is what the Platform's live stage passes
  * on, and where the front proxy's backend is. Fails with `InvalidAppsProxy`, declaring nothing, when `front` is not
  * one IP address, or `tls.certificate` is not certificates alone (it goes to a file anyone on the target reads, and
- * into the state unsealed) or not for `tls.key` (Traefik would show its own, and every app stop answering).
+ * into the state unsealed) or not for `tls.key` (Traefik would fail to load it and have no certificate to serve, so
+ * every app would stop answering).
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
 export const AppsProxy = (id: string, props: AppsProxyProps) =>

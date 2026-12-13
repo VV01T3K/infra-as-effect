@@ -117,6 +117,15 @@ record the new reason here.
   request, refuse when CrowdSec can't answer); LAN routes use `live` (let through when it can't, clean answers cached
   for `decisionCacheSeconds`). Only `none` never reads that shared cache, so a client let in on a LAN route is never
   let in on a public one from it. Drop when the plugin keeps stream state per middleware.
+- **PEM certificates are checked with Bun's parser, not Go's** (2026-12-13; known limit). `src/lib/Pem.ts` takes a
+  backend's `tls.ca` or the apps proxy's certificate only when each block parses as an X.509 certificate in Bun
+  (BoringSSL), and writes it rendered anew. Traefik reads it with Go's `crypto/x509` (Go 1.23 and later), which is
+  stricter: a certificate with a negative serial number (`openssl req -x509 -set_serial -7`) passes here. In a
+  backend's CA, Go drops that certificate without a word: when no other CA in the bundle is usable, Traefik trusts
+  nothing for that backend and its requests fail. As the apps proxy's certificate, Traefik fails to load it, logs that,
+  and is left with no certificate to serve, so TLS handshakes fail. Accepted: such certificates are rare, and either
+  failure shows in the first request through the route, never as a wrong trust.
+  Rejected: a Go checker run at plan time (another toolchain in the repository for this one case).
 
 ## Forgejo
 

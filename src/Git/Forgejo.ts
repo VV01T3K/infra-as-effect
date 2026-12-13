@@ -306,10 +306,11 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
           ...files.volumes,
         ],
         labels: {
-          // Each is read at start only: a new one replaces the container.
-          "infra-as-effect.settings-sha256": settings.sha256,
-          "infra-as-effect.start-sha256": start.sha256,
-          "infra-as-effect.certificate-sha256": certificate.sha256,
+          // Each is read at start only: a file written again (also one put back after a change on the host) replaces
+          // the container.
+          "infra-as-effect.settings-revision": settings.revision,
+          "infra-as-effect.start-revision": start.revision,
+          "infra-as-effect.certificate-revision": certificate.revision,
           ...files.labels,
         },
         healthcheck: {

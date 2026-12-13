@@ -365,6 +365,19 @@ const api = (f: Fixture, auth: string, path: string) =>
     { stdin: `${auth}\n` },
   );
 
+/** The page at `path` of Forgejo's web UI, as a visitor not logged in gets it, trusting only the test's CA. */
+const page = (f: Fixture, path: string) =>
+  Process.run("curl", [
+    "--silent",
+    "--show-error",
+    "--fail",
+    "--max-time",
+    "10",
+    "--cacert",
+    f.caFile,
+    `${forgejoUrl(f)}${path}`,
+  ]);
+
 const asAdmin = (password: Redacted.Redacted) =>
   `user = "${admin.username}:${Redacted.value(password)}"`;
 
@@ -701,6 +714,24 @@ test.provider(
         Arr.some(secrets, (secret) => Str.includes(secret)(text)),
       );
       expect(leaks).toEqual([]);
+
+      // Its settings changed on the host and Forgejo restarted: it shows another name. A deploy puts the file back and
+      // a new container reads it.
+      const named = (name: string) =>
+        page(f, "user/login").pipe(
+          Effect.filterOrFail(Str.includes(`${name}</title>`), () =>
+            Unexpected.make({ message: `Forgejo is not named ${name} yet` }),
+          ),
+          eventually({ within: "2 minutes" }),
+        );
+      yield* named("Forgejo");
+      yield* inGuest(
+        f.forgejoGuest,
+        "sed -i 's|^APP_NAME = Forgejo$|APP_NAME = Drifted|' /opt/forgejo/app.ini && docker restart forgejo >/dev/null",
+      );
+      yield* named("Drifted");
+      yield* stack.deploy(lab(f));
+      yield* named("Forgejo");
 
       // A token made by hand under a name the lab then declares: the deploy fails, and the token still works.
       const byHand = yield* api(

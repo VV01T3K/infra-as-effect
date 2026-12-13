@@ -404,14 +404,15 @@ export const Traefik = (id: string, props: TraefikProps) =>
           ...secrets.volumes,
         ],
         labels: {
-          // Static settings are read at start only: new ones replace the container.
-          "infra-as-effect.settings-sha256": settings.sha256,
+          // Static settings are read at start only: a file written again (also one put back after a change on the
+          // host) replaces the container.
+          "infra-as-effect.settings-revision": settings.revision,
           // Paths, not hashes: written before Traefik starts but never restart it. Traefik watches its routes, and
           // lego runs the script anew for each challenge.
           "infra-as-effect.routes": routes.path,
           ...(script === undefined ? {} : { "infra-as-effect.acme-script": script.path }),
           // Read at start.
-          ...(ca === undefined ? {} : { "infra-as-effect.acme-ca-sha256": ca.sha256 }),
+          ...(ca === undefined ? {} : { "infra-as-effect.acme-ca-revision": ca.revision }),
           // CrowdSec reads this container's access log (CrowdSec.ts, its acquisition).
           ...secrets.labels,
           "crowdsec.enable": "true",

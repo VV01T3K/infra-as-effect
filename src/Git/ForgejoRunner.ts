@@ -202,10 +202,11 @@ export const ForgejoRunner = (id: string, props: ForgejoRunnerProps) =>
           { path: "/data", size: "16m", mode: 0o700 },
         ],
         labels: {
-          // Each is read at start only: a new one replaces the container.
-          "infra-as-effect.config-sha256": config.sha256,
+          // Each is read at start only: a file written again (also one put back after a change on the host) replaces
+          // the container.
+          "infra-as-effect.config-revision": config.revision,
           ...secrets.labels,
-          "infra-as-effect.forgejo-ca-sha256": ca.sha256,
+          "infra-as-effect.forgejo-ca-revision": ca.revision,
         },
         restart: "unless-stopped",
         noNewPrivileges: true,

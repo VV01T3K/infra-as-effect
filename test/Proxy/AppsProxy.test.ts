@@ -272,7 +272,7 @@ test.provider(
         certificate: `${certificate.certificate}${Redacted.value(certificate.key)}`,
       });
       expect(withKey).toEqual(["tls.certificate holds something other than PEM certificates"]);
-      // Renewed, but the old key kept: Traefik would show its own certificate, which the front proxy refuses.
+      // Renewed, but the old key kept: Traefik would fail to load the pair and have no certificate to serve.
       const otherKeyed = yield* refused(front, { ...certificate, key: otherKey });
       expect(otherKeyed).toEqual(["tls.certificate's first certificate is not for tls.key"]);
       const after = yield* inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");

@@ -137,8 +137,9 @@ export const CrowdSec = (id: string, props: CrowdSecProps) =>
                 },
               ]),
         ],
-        // A single mounted file isn't replaced in a running container: a new one replaces the container.
-        labels: { "infra-as-effect.acquis-sha256": acquis.sha256, ...secrets.labels },
+        // A single mounted file isn't replaced in a running container: a file written again (also one put back after a
+        // change on the host) replaces the container.
+        labels: { "infra-as-effect.acquis-revision": acquis.revision, ...secrets.labels },
         healthcheck: {
           cmd: ["CMD", "cscli", "lapi", "status"],
           interval: "15 seconds",
