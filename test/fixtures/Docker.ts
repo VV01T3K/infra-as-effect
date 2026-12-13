@@ -28,6 +28,19 @@ export const addressOn = Effect.fnUntraced(function* (container: string, network
 /** `n` as eight hex digits. */
 export const hex = (n: number) => Str.padStart((n >>> 0).toString(16), 8, "0");
 
+/** Default CPU cap for dev-guest containers: at most 2, never exceeding what the Docker daemon sees. */
+export const defaultGuestCpus = Effect.gen(function* () {
+  const output = yield* docker(["info", "--format", "{{.NCPU}}"]);
+  const available = Number.parseInt(output, 10);
+  if (!Number.isInteger(available) || available < 1 || `${available}` !== output) {
+    return yield* Process.CommandError.make({
+      command: "docker info --format {{.NCPU}}",
+      stderr: `unexpected NCPU output: '${output}'`,
+    });
+  }
+  return Math.min(2, available);
+});
+
 interface EventuallyOptions {
   /** @default "500 millis" */
   readonly every?: Duration.Input;

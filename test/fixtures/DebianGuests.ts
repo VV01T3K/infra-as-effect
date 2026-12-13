@@ -6,10 +6,11 @@ import * as Effect from "effect/Effect";
 import * as Hash from "effect/Hash";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import { DevStageError, type Guest, type Stage } from "./DevGuests.ts";
-import { addressOn, docker, eventually, hex } from "./Docker.ts";
+import { addressOn, defaultGuestCpus, docker, eventually, hex } from "./Docker.ts";
 import * as FixtureStack from "./Stack.ts";
 
 /**
@@ -17,16 +18,24 @@ import * as FixtureStack from "./Stack.ts";
  * for SSH with the `CertificateAuthority`'s certificates. Closing the scope removes them; after a killed run, the next
  * run of the same name does. Stages that may run at once need names of their own.
  */
+/** Default per-guest memory limit: enough for systemd, apt, PDM and Tailscale without claiming all host RAM. */
+const defaultMemory = "1024m";
+
 export const make = Effect.fn("Debian.make")(
-  function* (options: { readonly name: string; readonly guests: number }) {
+  function* (options: {
+    readonly name: string;
+    readonly guests: number;
+    readonly cpus?: number;
+    readonly memory?: string;
+  }) {
     const ca = yield* CertificateAuthority;
+    const cpus = options.cpus ?? (yield* defaultGuestCpus);
     const prefix = `iae-deb-${yield* FixtureStack.worktree}-${hex(Hash.string(options.name))}`;
-    // Run by ID, untagged: another checkout building a different image at the same time changes nothing here.
-    const image = yield* docker([
-      "build",
-      "--quiet",
-      `${FixtureStack.root}/images/dev-guest-debian`,
-    ]);
+    // Built once per content hash and run by ID, so concurrent checkouts never collide.
+    const image = yield* DockerImage.buildOnce({
+      name: "dev-guest-debian",
+      directory: `${FixtureStack.root}/images/dev-guest-debian`,
+    });
 
     const stack = yield* FixtureStack.make(`debian-guests-${options.name}`, Docker.providers());
     const containers = yield* stack.deployOnSubnet((subnet) =>
@@ -40,11 +49,15 @@ export const make = Effect.fn("Debian.make")(
           Arr.makeBy(options.guests, (index) => index),
           (index) => {
             const name = `${prefix}-${index + 1}`;
+            const memory = options.memory ?? defaultMemory;
             return Docker.Container(`guest-${index + 1}`, {
               name,
               image,
               hostname: name,
               privileged: true,
+              cpus,
+              memory,
+              memorySwap: memory,
               networks: [{ name: bridge.name }],
               dnsSearch: ["."],
               start: true,

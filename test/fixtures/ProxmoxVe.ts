@@ -17,6 +17,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
+import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import type { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
@@ -127,15 +128,14 @@ const seconds = (since: number) => `${((performance.now() - since) / 1000).toFix
 const prepare = Effect.fn("Check.prepare")(
   function* (stageName: string) {
     const since = performance.now();
-    const image = yield* docker([
-      "build",
-      "--quiet",
-      "--build-arg",
-      `PVE_ISO_FILE=${proxmoxIso.file}`,
-      "--build-arg",
-      `PVE_ISO_SHA256=${proxmoxIso.sha256}`,
-      imageDirectory,
-    ]);
+    const image = yield* DockerImage.buildOnce({
+      name: "check-pve",
+      directory: imageDirectory,
+      buildArgs: {
+        PVE_ISO_FILE: proxmoxIso.file,
+        PVE_ISO_SHA256: proxmoxIso.sha256,
+      },
+    });
     // One cache per image content. Not the image ID: each build gets a new one even when every layer is cached. The
     // layers change with the Dockerfile, the scripts, the ISO pin, and packages installed again.
     const layers = yield* docker([
@@ -149,19 +149,48 @@ const prepare = Effect.fn("Check.prepare")(
       new Bun.CryptoHasher("sha256").update(layers).digest("hex"),
       Str.slice(0, 16),
     )}`;
+
+    // Open the build stack before checking `ready` so a killed run that died after publishing `ready` still gets its
+    // leftover builder container and volume references cleaned up on the next run.
+    const stack = yield* FixtureStack.make(`check-pve-build-${stageName}`, Docker.providers());
+
+    // Fast path: when the cache volume already exists and holds `ready`, skip deploying a build container.
+    const volumeExists = yield* Process.exec("docker", ["volume", "inspect", cacheVolume]).pipe(
+      Effect.map((output) => output.exitCode === 0),
+    );
+    if (volumeExists) {
+      const ready = yield* Process.exec("docker", [
+        "run",
+        "--rm",
+        "--dns-search",
+        ".",
+        "--volume",
+        `${cacheVolume}:/cache:ro`,
+        "--entrypoint",
+        "test",
+        image,
+        "-f",
+        "/cache/ready",
+      ]).pipe(Effect.map((output) => output.exitCode === 0));
+      if (ready) {
+        yield* Effect.logInfo(`check stage: ${cacheVolume} ready after ${seconds(since)}`);
+        return { image, cacheVolume };
+      }
+    }
+
     yield* docker(["volume", "create", "--label", label, cacheVolume]);
     yield* docker(["volume", "create", "--label", label, isoVolume]);
 
     // Created by the fixture stack, so the scope (or the next run) alone removes it; started attached, so the build's
     // progress shows.
     const name = `${yield* containerPrefix(stageName)}-build`;
-    const stack = yield* FixtureStack.make(`check-pve-build-${stageName}`, Docker.providers());
     yield* stack.deploy(
       Docker.Container("build", {
         ...machine,
         name,
         image,
         command: ["build"],
+        tmpfs: [{ path: "/ram", size: "8g" }],
         volumes: [
           { hostPath: cacheVolume, containerPath: "/cache" },
           { hostPath: isoVolume, containerPath: "/iso" },
@@ -227,7 +256,10 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   const container = yield* stack
     .deployOnSubnet((subnet) =>
       Effect.gen(function* () {
-        const network = yield* Docker.Network("network", { name, ipam: { config: [{ subnet }] } });
+        const network = yield* Docker.Network("network", {
+          name,
+          ipam: { config: [{ subnet }] },
+        });
         return yield* Docker.Container("pve", {
           ...machine,
           name,
@@ -262,7 +294,10 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
       Stream.takeUntil((line) => line === "CHECK-PVE-RESUMED"),
       Stream.runLast,
       Effect.map(Option.contains("CHECK-PVE-RESUMED")),
-      Effect.timeoutOrElse({ duration: Duration.minutes(2), orElse: () => Effect.succeed(false) }),
+      Effect.timeoutOrElse({
+        duration: Duration.minutes(2),
+        orElse: () => Effect.succeed(false),
+      }),
       Effect.catchTag("PlatformError", () => Effect.succeed(false)),
     );
   if (!resumed) {

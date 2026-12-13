@@ -9,8 +9,9 @@
 #   API's, the node's SSH, and what `forward` adds). What the VM needs from the internet (the guests' templates, with
 #   the packages the lab installs) the image downloads and this container hands in.
 #
-# /cache: the install (pve.qcow2), the memory snapshot (state), what the stage returns (info.json), the key the node's
-#   root takes (node-key), and `ready` once all are complete. One volume per image, shared by every run and worktree.
+# /cache: the install (pve.qcow2), the shared RAM image (ram), the device-state snapshot (state), what the stage
+#   returns (info.json), the key the node's root takes (node-key), and `ready` once all are complete. One volume per
+#   image, shared by every run and worktree.
 # /iso: downloaded ISOs, named by their checksum. One volume shared by every image.
 set -euo pipefail
 
@@ -25,13 +26,18 @@ log() { echo "check-pve: $*" >&2; }
 
 # The VM. The install, the first boot and every resume use the same machine, so the snapshot fits it: its size is the
 # whole lab's (test/Lab), memory QEMU takes only as the VM touches it. `restrict=on` cuts the VM off from this
-# container and everything past it; forwarded ports still come in.
+# container and everything past it; forwarded ports still come in. When `ram_backend` is set, guest RAM is backed by
+# that memory-backend-file object so resumes map /cache/ram MAP_PRIVATE CoW instead of copying gigabytes per VM.
 qemu() {
-  local disk=$1 serial=$2 forward=$3
-  shift 3
+  local disk=$1 serial=$2 forward=$3 ram_backend=$4
+  shift 4
   rm -f "$qmp_socket"
+  local machine_args=(-machine "q35,accel=kvm")
+  if [[ -n $ram_backend ]]; then
+    machine_args=(-object "$ram_backend" -machine "q35,accel=kvm,memory-backend=pc.ram")
+  fi
   qemu-system-x86_64 \
-    -machine q35,accel=kvm -cpu host -smp 4 -m 8192 \
+    "${machine_args[@]}" -cpu host -smp 4 -m 8192 \
     -display none -serial "file:$serial" \
     -qmp "unix:$qmp_socket,server=on,wait=off" \
     -drive "if=none,id=disk0,file=$disk,format=qcow2,cache=unsafe" \
@@ -108,7 +114,7 @@ build() {
     log "cache is ready"
     return 0
   fi
-  rm -rf /cache/work /cache/pve.qcow2 /cache/state /cache/info.json /cache/node-key
+  rm -rf /cache/work /cache/pve.qcow2 /cache/state /cache/ram /cache/info.json /cache/node-key
   mkdir -p /cache/work
   local work=/cache/work started=$SECONDS
 
@@ -136,13 +142,21 @@ build() {
   xorriso -as mkisofs -quiet -V CHECK-PVE-TEMPLATE -o "$work/template.iso" "$share/templates"
 
   log "installing Proxmox VE"
-  qemu "$work/pve.qcow2" "$work/install-serial.log" 127.0.0.1 \
+  qemu "$work/pve.qcow2" "$work/install-serial.log" 127.0.0.1 "" \
     -drive "file=$work/auto.iso,media=cdrom,readonly=on" -boot once=d &
   wait_for_exit $! 2400
   rm "$work/auto.iso"
   log "installed in $((SECONDS - started)) s; first boot"
 
+  # Keep the shared RAM file on tmpfs (/ram) during first boot when mounted, so guest memory writes don't hit disk,
+  # then copy it sparsely into /cache/ram once paused.
+  local ram_work=$work/ram
+  if [[ -d /ram && -w /ram ]]; then
+    ram_work=/ram/ram
+    rm -f "$ram_work"
+  fi
   qemu "$work/pve.qcow2" "$work/serial.log" 127.0.0.1 \
+    "memory-backend-file,id=pc.ram,size=8192M,mem-path=$ram_work,share=on" \
     -drive "file=$work/template.iso,media=cdrom,readonly=on" &
   local pid=$! deadline=$((SECONDS + 1200))
   until grep -q '^CHECK-PVE-DONE' "$work/serial.log" 2>/dev/null; do
@@ -178,8 +192,9 @@ build() {
 
   log "booted in $((SECONDS - started)) s; saving the memory snapshot"
   wait_for_socket
+  # RAM already lives in $ram_work (share=on), so x-ignore-shared writes only ~1 MB of device state.
   qmp '{"execute":"stop"}' \
-    '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"mapped-ram","state":true}]}}' \
+    '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"x-ignore-shared","state":true}]}}' \
     "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"file:$work/state\"}}" >/dev/null
   local status=""
   until [[ $status == completed ]]; do
@@ -190,8 +205,12 @@ build() {
   qmp '{"execute":"quit"}' >/dev/null 2>&1 || true
   wait "$pid" || true
 
+  if [[ $ram_work != "$work/ram" ]]; then
+    cp --sparse=always "$ram_work" "$work/ram"
+    rm -f "$ram_work"
+  fi
   rm "$work/template.iso"
-  mv "$work/pve.qcow2" "$work/state" "$work/info.json" "$work/node-key" /cache/
+  mv "$work/pve.qcow2" "$work/state" "$work/ram" "$work/info.json" "$work/node-key" /cache/
   touch /cache/ready
   log "cache ready in $((SECONDS - started)) s"
 }
@@ -226,19 +245,22 @@ resume() {
   [[ -f /cache/ready ]] || { log "no cache: run check-pve build first"; return 1; }
   mkdir -p /run/check-pve
   qemu-img create -q -f qcow2 -b /cache/pve.qcow2 -F qcow2 /run/check-pve/overlay.qcow2
-  qemu /run/check-pve/overlay.qcow2 /run/check-pve/serial.log "" -incoming defer &
+  # Map /cache/ram MAP_PRIVATE CoW (share=off,readonly=on,rom=off,reserve=off): concurrent VMs share read-only
+  # guest pages in the host page cache and only allocate private pages for writes.
+  qemu /run/check-pve/overlay.qcow2 /run/check-pve/serial.log "" \
+    "memory-backend-file,id=pc.ram,size=8192M,mem-path=/cache/ram,share=off,readonly=on,rom=off,reserve=off" \
+    -incoming defer &
   local pid=$!
   trap 'kill $pid 2>/dev/null' TERM INT
   wait_for_socket
-  # One connection for the whole load, without a timeout. QEMU loads the snapshot in its main loop, so its monitor
-  # answers nothing until the load is done: 3 s on an idle computer, more under load. Its MIGRATION event says when.
+  # One connection for the whole load, without a timeout. Its MIGRATION event says when device state is loaded.
   coproc monitor { socat - "UNIX-CONNECT:$qmp_socket"; }
   # Moved to fds 3 and 4, which subshells keep: bash closes a coprocess's own descriptors in them. Closing 3 and 4
   # then ends the connection, and frees QEMU's monitor for the next client.
   local monitor_in=${monitor[0]} monitor_out=${monitor[1]}
   exec 3<&"$monitor_in" 4>&"$monitor_out" {monitor_in}<&- {monitor_out}>&-
   monitor_execute '{"execute":"qmp_capabilities"}'
-  monitor_execute '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"mapped-ram","state":true},{"capability":"events","state":true}]}}'
+  monitor_execute '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"x-ignore-shared","state":true},{"capability":"events","state":true}]}}'
   # Its reply may come before or after the events: only the last event counts.
   printf '%s\n' '{"execute":"migrate-incoming","arguments":{"uri":"file:/cache/state"}}' >&4
   local status

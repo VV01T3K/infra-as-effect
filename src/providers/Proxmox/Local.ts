@@ -16,6 +16,7 @@ import * as Record from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import * as DockerImage from "../../lib/DockerImage.ts";
 import * as Owner from "../../lib/Owner.ts";
 import * as Process from "../../lib/Process.ts";
 import { onlyBackupDiffers } from "./Config.ts";
@@ -191,7 +192,9 @@ export const LocalNode: Layer.Layer<
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const options = yield* LocalNodeOptions;
-    const context = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
+    const context = yield* Effect.context<
+      ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+    >();
     const directory = yield* fs
       .makeTempDirectoryScoped({ prefix: yield* Owner.prefix("iae-pve-local").pipe(Effect.orDie) })
       .pipe(Effect.orDie);
@@ -199,8 +202,12 @@ export const LocalNode: Layer.Layer<
     const docker = (args: ReadonlyArray<string>) =>
       Process.run("docker", args).pipe(Effect.map(Str.trim), Effect.provideContext(context));
 
-    // Built once per provider, by ID: a concurrent build of another image changes nothing here.
-    const image = yield* Effect.cached(docker(["build", "--quiet", imageDirectory]));
+    // Built once per content hash across parallel workers, returned by ID so other checkouts never collide.
+    const image = yield* Effect.cached(
+      DockerImage.buildOnce({ name: "dev-guest", directory: imageDirectory }).pipe(
+        Effect.provideContext(context),
+      ),
+    );
 
     /** The container's state, or `undefined` when there is no container for the guest. */
     const inspect = (guest: Guest) =>

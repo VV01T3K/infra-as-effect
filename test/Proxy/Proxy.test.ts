@@ -20,6 +20,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Inventory from "../../src/Inventory.ts";
+import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
@@ -120,7 +121,7 @@ const fixture = beforeAll(
     yield* Deferred.succeed(dockerConfig, config);
 
     // Pebble's test CA, which signs the certificate its ACME API serves: read from its image.
-    yield* Process.run("docker", ["pull", "--quiet", ref(pebble)]);
+    yield* DockerImage.ensurePulled(ref(pebble));
     const created = yield* Effect.acquireRelease(
       Process.run("docker", ["create", ref(pebble)]).pipe(Effect.map(Str.trim)),
       (id) => Process.run("docker", ["rm", id]).pipe(Effect.orDie),
@@ -137,14 +138,7 @@ const fixture = beforeAll(
 
 /** Makes `edgeZone` the guest's resolver: CoreDNS on the guest's own network, before anything the lab starts. */
 const resolveEdge = Effect.fnUntraced(function* (guest: Dev.Guest) {
-  yield* Process.run("docker", ["pull", "--quiet", ref(coredns)]);
-  const image = yield* Process.run("docker", [
-    "image",
-    "inspect",
-    "--format",
-    "{{.Id}}",
-    ref(coredns),
-  ]).pipe(Effect.map(Str.trim));
+  const image = yield* DockerImage.ensurePulled(ref(coredns));
   yield* Process.run("sh", [
     "-c",
     `docker save ${ref(coredns)} | docker exec --interactive ${guest.name} docker load --quiet`,

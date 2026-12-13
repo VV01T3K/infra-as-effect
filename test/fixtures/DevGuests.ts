@@ -1,7 +1,6 @@
 // Dev guests: the local Proxmox node's guests (privileged containers of images/dev-guest) on an internal network,
 // searching no domain and publishing no ports, so nothing reaches the lab. This computer reaches them on the
 // network's bridge.
-import * as os from "node:os";
 import * as Docker from "@alchemy.run/docker";
 import * as PveApi from "@distilled.cloud/proxmox";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
@@ -15,7 +14,7 @@ import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import * as Proxmox from "../../src/providers/Proxmox/index.ts";
 import { containerName } from "../../src/providers/Proxmox/Local.ts";
-import { docker, eventually, hex } from "./Docker.ts";
+import { defaultGuestCpus, docker, eventually, hex } from "./Docker.ts";
 import * as FixtureStack from "./Stack.ts";
 
 export class DevStageError extends Schema.TaggedError<
@@ -102,9 +101,18 @@ export const bindMount = Effect.fn("Dev.bindMount")(function* (
  * the `CertificateAuthority`'s certificates, dockerd running. Closing the scope removes them; after a killed run, the
  * next run of the same name does. Stages that may run at once need names of their own.
  */
+/** Default per-guest memory limit: enough for DinD services without claiming all host RAM. */
+const defaultMemoryMb = 1024;
+
 export const make = Effect.fn("Dev.make")(
-  function* (options: { readonly name: string; readonly guests: number }) {
+  function* (options: {
+    readonly name: string;
+    readonly guests: number;
+    readonly cores?: number;
+    readonly memory?: number;
+  }) {
     const ca = yield* CertificateAuthority;
+    const cores = options.cores ?? (yield* defaultGuestCpus);
     const worktree = yield* FixtureStack.worktree;
     const id = hex(Hash.string(options.name));
     const network = `iae-dev-${worktree}-${id}`;
@@ -142,9 +150,8 @@ export const make = Effect.fn("Dev.make")(
               vmid,
               hostname: containerName({ node, vmid }),
               template: "local:vztmpl/dev-guest",
-              // Every CPU and all memory: limits only a real guest has.
-              cores: os.availableParallelism(),
-              memory: Math.floor(os.totalmem() / 2 ** 20),
+              cores,
+              memory: options.memory ?? defaultMemoryMb,
               disk: 1,
               // The bridge orders the guest after the network it joins (`LocalNodeOptions`).
               network: { bridge: bridge.name, address: "dhcp" },

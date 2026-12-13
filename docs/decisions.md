@@ -83,6 +83,23 @@ record the new reason here.
 
 ## Tests
 
+- **Check-stage VMs share guest RAM copy-on-write via `memory-backend-file` (`MAP_PRIVATE`)** (2026-12-12). With
+  `mapped-ram`, every resumed Proxmox VE VM read ~2.8 GiB into private anonymous memory (~3.2 GiB anon each), so 3–5
+  concurrent check-stage files took ~10–14 GiB, thrashed swap and disk I/O (25–125 s resumes), and timed out. Saving
+  the first boot's RAM into `/cache/ram` (`share=on` on a build-only `/ram` tmpfs, copied sparsely after pausing) with
+  `x-ignore-shared` writes ~1 MB of device state (`/cache/state`), and each resume maps `/cache/ram` with
+  `share=off,readonly=on,rom=off,reserve=off`: resumes answer in ~1.5 s, clean guest pages stay shared once in the host
+  page cache (~530 MB), and each VM allocates only its private dirty writes (~200 MB idle, ~1.2 GiB while running LXC
+  tests). Rejected: one shared Proxmox VE VM across test files (would couple tests through shared tokens, SSH CA,
+  network attachments, and leftover guests on failure, and would need an external lifecycle daemon across `bun test`
+  workers), disabling PVE daemons or enabling `virtio-balloon-pci,free-page-reporting` on `readonly=on` (saved only
+  ~0.1% idle CPU and ~240 MB of already-shared clean pages; `free-page-reporting` fails `ram_block_discard_range` on a
+  read-only backing file).
+- **Test concurrency is capped with longest-first scheduling; fixture images build once and dev guests are capped**
+  (2026-12-12). `bun test --parallel=6 --timings=test/timings.json` avoids spawning 20+ workers and 28 concurrent
+  `docker build` processes at once; `src/lib/DockerImage.ts` caches local image builds by content hash with a file lock
+  so parallel workers build once; Alpine and Debian dev guests default to 2 CPUs / 1024 MB instead of claiming all host
+  threads and RAM.
 - **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
   a load of 25 on the development laptop; two at once swap and time out. Agents sharing a computer run at most one
   focused test file each while another check runs. No lock enforces it: a broken overlap only fails, and is re-run.

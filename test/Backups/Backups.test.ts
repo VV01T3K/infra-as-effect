@@ -21,6 +21,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Backups from "../../src/Backups/index.ts";
+import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
@@ -31,7 +32,6 @@ import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts"
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker } from "../fixtures/Docker.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
-import * as FixtureStack from "../fixtures/Stack.ts";
 
 const { Data, Restic } = Backups;
 
@@ -141,15 +141,11 @@ const fixture = beforeAll(
     const resticPassword = yield* read("services/backups", "restic_password");
     const sambaPassword = yield* read("services/samba", "samba_wojtek_password");
 
-    // smbclient, in a container on this computer, built here: Alpine's samba-client. The label names the checkout:
-    // another checkout's identical build would get the same image id, and remove it with its run.
-    const worktree = yield* FixtureStack.worktree;
-    const smbclient = yield* Effect.acquireRelease(
-      docker(["build", "--quiet", "--label", `infra-as-effect.test=backups-${worktree}`, "-"], {
-        stdin: `FROM ${ref(alpine)}\nRUN apk add --no-cache samba-client\n`,
-      }),
-      (image) => docker(["image", "rm", image]).pipe(Effect.ignore),
-    );
+    // smbclient, in a container on this computer, built once per content hash: Alpine's samba-client.
+    const smbclient = yield* DockerImage.buildInlineOnce({
+      name: "smbclient",
+      dockerfile: `FROM ${ref(alpine)}\nRUN apk add --no-cache samba-client\n`,
+    });
     const ssh = yield* SshClient.make(options);
     return {
       stage,

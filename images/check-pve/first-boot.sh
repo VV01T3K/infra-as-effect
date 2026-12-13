@@ -20,6 +20,9 @@ template=$(basename /mnt/template/alpine-*.tar.xz)
 debian=$(basename /mnt/template/debian-*.tar.zst)
 cp "/mnt/template/$template" "/mnt/template/$debian" /var/lib/vz/template/cache/
 umount /mnt/template
+# Flush disk writes and drop the template-copy page cache so dead buffers aren't frozen into /cache/ram.
+sync
+echo 3 >/proc/sys/vm/drop_caches
 
 # The stage's way in for root: `check-pve build` made the key and keeps it in its cache. Each run brings its own SSH CA
 # in with it (test/fixtures/ProxmoxVe.ts).
