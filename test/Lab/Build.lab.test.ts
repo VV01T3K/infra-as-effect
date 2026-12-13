@@ -64,7 +64,7 @@ import * as Fake from "../providers/Cloudflare/Fake.ts";
 import * as Nodes from "../providers/Technitium/nodes.ts";
 import * as Lab from "./lab.ts";
 
-const { zoltan, engi, nas } = Lab.guests;
+const { zoltan, engi, nas, mantis } = Lab.guests;
 /** The guest ports this computer calls: the providers' APIs, Traefik, Samba. */
 const forwarded = [
   [zoltan.address, 8200],
@@ -280,6 +280,11 @@ const fixture = beforeAll(
       name: "engi",
       addresses: [engi.address],
     });
+    const appsProxy = yield* Tls.certificate({
+      directory: tls,
+      name: Lab.appsProxyName,
+      addresses: [mantis.address],
+    });
     const table = yield* GuestReach.forwards({ stage, ports: forwarded });
     const pebbleCa = yield* Acme.pebbleCa;
     // Cloudflare's API, a fake on this computer: the providers call it from here.
@@ -337,6 +342,7 @@ const fixture = beforeAll(
       tls: {
         forgejo: { certificate: forgejo.certificate, key: forgejo.key, ca: caPem },
         technitium: { zoltan: dnsZoltan.pfx, engi: dnsEngi.pfx },
+        appsProxy: { certificate: appsProxy.certificate, key: appsProxy.key, ca: caPem },
       },
     };
     // A first run builds the check stage's image too.
@@ -435,7 +441,14 @@ const forwardOf = (f: Fixture, address: string, port: number) => {
  * OpenBao's health through Traefik's LAN route, over the certificate Traefik got from Pebble, trusting Pebble's root
  * alone: Pebble makes it anew at each start, read through Traefik's container, the only client on Pebble's network.
  */
-const throughTraefik = (f: Fixture, hosts: Lab.Hosts, traefik: string) =>
+/** `https://<name><path>` through zoltan's Traefik, over Pebble's certificate: what it answers. */
+const throughTraefik = (
+  f: Fixture,
+  hosts: Lab.Hosts,
+  traefik: string,
+  name: string,
+  path: string,
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const root = yield* f.client
@@ -446,7 +459,6 @@ const throughTraefik = (f: Fixture, hosts: Lab.Hosts, traefik: string) =>
       .pipe(eventually({ within: "2 minutes" }));
     const rootFile = `${f.directory}/pebble-root.pem`;
     yield* fs.writeFileString(rootFile, `${root}\n`);
-    const name = `bao.${Lab.domains.lan}`;
     const to = forwardOf(f, zoltan.address, 443);
     return yield* Process.run("curl", [
       "--silent",
@@ -458,7 +470,7 @@ const throughTraefik = (f: Fixture, hosts: Lab.Hosts, traefik: string) =>
       rootFile,
       "--resolve",
       `${name}:${to.port}:${to.host}`,
-      `https://${name}:${to.port}/v1/sys/health`,
+      `https://${name}:${to.port}${path}`,
     ]).pipe(eventually({ within: "3 minutes" }));
   });
 
@@ -608,8 +620,18 @@ const answers = (f: Fixture, hosts: Lab.Hosts, traefik: string) =>
     );
     expect(forgejoHealth).toContain("pass");
     // Traefik routes to OpenBao, over Pebble's certificate.
-    const routed = yield* throughTraefik(f, hosts, traefik);
+    const routed = yield* throughTraefik(
+      f,
+      hosts,
+      traefik,
+      `bao.${Lab.domains.lan}`,
+      "/v1/sys/health",
+    );
     expect(routed).toContain('"sealed":false');
+    // A public app on mantis, through zoltan's Traefik and mantis's proxy (over HTTPS, its CA pinned).
+    const app = `${Lab.shop.name}.${Lab.domains.public}`;
+    const shop = yield* throughTraefik(f, hosts, traefik, app, "/");
+    expect(shop).toContain(`Host: ${app}`);
     // Samba serves its share; PDM runs.
     yield* smb(f, "ls").pipe(eventually({ within: "2 minutes" }));
     const pdm = yield* f.client.run(hosts.pdm.host, "systemctl is-active proxmox-datacenter-api");

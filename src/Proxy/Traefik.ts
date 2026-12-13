@@ -198,6 +198,9 @@ export interface Rendered {
   readonly routes: string;
 }
 
+/** The settings Traefik connects to an HTTPS backend with. */
+const transport = (backend: string) => `backend-${backend}`;
+
 /** The wildcard certificate for `domain`, as a router asks for it. */
 const wildcard = (domain: string) => ({ main: `*.${domain}` });
 
@@ -222,6 +225,19 @@ export const render = Effect.fn("Traefik.render")(function* (props: {
   const { bouncer, connector } = props;
   const { domains } = props.inventory.inventory;
   const routes = yield* Inventory.routes(props.inventory);
+  // A backend over HTTPS: its certificate must be for its name and come from its CA, and no other CA.
+  const transports = Record.fromEntries(
+    Arr.flatMap(routes, (route) =>
+      route.tls === undefined
+        ? []
+        : [
+            [
+              transport(route.backend),
+              { serverName: route.tls.serverName, rootCAs: [route.tls.ca] },
+            ] as const,
+          ],
+    ),
+  );
   const dynamic = {
     http: {
       routers: {
@@ -255,9 +271,15 @@ export const render = Effect.fn("Traefik.render")(function* (props: {
       services: Record.fromEntries(
         Arr.map(routes, (route) => [
           `route-${route.name}`,
-          { loadBalancer: { servers: [{ url: route.url }] } },
+          {
+            loadBalancer: {
+              servers: [{ url: route.url }],
+              ...(route.tls === undefined ? {} : { serversTransport: transport(route.backend) }),
+            },
+          },
         ]),
       ),
+      ...(Record.isEmptyRecord(transports) ? {} : { serversTransports: transports }),
     },
     // A name with no certificate is refused at the handshake: only names under the wildcards connect.
     tls: { options: { default: { sniStrict: true } } },

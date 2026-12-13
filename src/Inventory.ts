@@ -6,6 +6,7 @@ import * as Record from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import * as Pem from "./lib/Pem.ts";
 
 /**
  * Who reaches a route. `public`: from the internet, through the tunnel; CrowdSec refuses every request while it
@@ -19,11 +20,21 @@ export interface Host {
   readonly address: string;
 }
 
+/** How a backend served over HTTPS proves itself. */
+export interface BackendTls {
+  /** The name its certificate is for, checked whatever address the host has. */
+  readonly serverName: string;
+  /** PEM of the CA its certificate must come from: the only one trusted for it. */
+  readonly ca: string;
+}
+
 export interface Backend<HostName extends string> {
   /** The host it runs on. */
   readonly host: HostName;
-  /** The port it serves plain HTTP on. */
+  /** The port it serves on. */
   readonly port: number;
+  /** Served over HTTPS, with a certificate from `tls.ca`; none: plain HTTP. */
+  readonly tls?: BackendTls;
 }
 
 export interface Route<BackendName extends string> {
@@ -119,8 +130,12 @@ export interface ResolvedRoute {
   readonly hostName: string;
   /** Its exposure's domain. */
   readonly domain: string;
-  /** The backend's address: `http://<host's address>:<port>`. */
+  /** The backend's name. */
+  readonly backend: string;
+  /** The backend's address: `http://<host's address>:<port>`, or `https://` with `tls`. */
   readonly url: string;
+  /** How the backend proves itself, when it serves HTTPS. */
+  readonly tls?: BackendTls;
 }
 
 const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -157,6 +172,12 @@ const resolve = (
   if (label.test(name) && isDnsName(domain) && !isDnsName(hostName)) {
     problems.push(`"${hostName}" is longer than a DNS name may be (253)`);
   }
+  // Also a name in Traefik's settings (an HTTPS backend's transport), where `@` and `{{` mean something.
+  if (!label.test(route.backend)) {
+    problems.push(
+      `backend "${route.backend}" is not a DNS label (lowercase letters, digits, inner hyphens)`,
+    );
+  }
   const backend = Option.getOrUndefined(Record.get(inventory.backends, route.backend));
   if (backend === undefined) {
     return failure([...problems, `names no backend "${route.backend}"`]);
@@ -171,6 +192,15 @@ const resolve = (
   if (!ipv4.test(host.address) && !isDnsName(host.address)) {
     problems.push(`host "${backend.host}" has no valid address ("${host.address}")`);
   }
+  const { tls } = backend;
+  if (tls !== undefined && !isDnsName(tls.serverName)) {
+    problems.push(`backend "${route.backend}" has no valid tls.serverName ("${tls.serverName}")`);
+  }
+  // Rendered anew: Traefik drops a CA it can't read whole and trusts nothing, which only shows at the first request.
+  const ca = tls === undefined ? Option.none() : Pem.certificates(tls.ca);
+  if (tls !== undefined && Option.isNone(ca)) {
+    problems.push(`backend "${route.backend}" has no PEM certificates alone in tls.ca`);
+  }
   return Arr.isArrayNonEmpty(problems)
     ? failure(problems)
     : Result.succeed({
@@ -178,7 +208,9 @@ const resolve = (
         exposure: route.exposure,
         hostName,
         domain,
-        url: `http://${host.address}:${backend.port}`,
+        backend: route.backend,
+        url: `${tls === undefined ? "http" : "https"}://${host.address}:${backend.port}`,
+        ...(tls === undefined || Option.isNone(ca) ? {} : { tls: { ...tls, ca: ca.value } }),
       });
 };
 

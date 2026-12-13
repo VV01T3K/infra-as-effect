@@ -58,7 +58,7 @@ classified as a real tool limit, self-inflicted, or gone with Alchemy; the owner
 |---|---|---|
 | State | Alchemy's S3 bucket store on Cloudflare R2: a lease stops two deploys at once; secrets encrypted with a passphrase kept in OpenBao and the owner's password manager. A private bucket, a token for that bucket only, a test that a fake secret never lands unencrypted. Nightly copy in restic; in an outage, deploy from it and `alchemy state migrate` back | RustFS goes; state must survive losing the lab and lock against CI and agents. To verify first: R2's conditional writes and the custom endpoint |
 | DNS | Technitium cluster on zoltan and engi, role-agnostic: the code finds the current primary and applies there, promotes the secondary when the primary is lost, rebuilt nodes join as secondaries. DHCP hands out the two guests' own addresses | Keeps the single dashboard. The old "wipe engi's volume" came from always making zoltan primary. `.54/.55` and the `dns-address` script go |
-| Proxy | Traefik on zoltan, the only entry point. apps-proxy on mantis stays; zoltan lists each public app name (`*.wsiwiec.com` public, `*.lab.wsiwiec.com` private, so no wildcard). Routes rendered and validated in the program, written atomically | One broken file in Traefik's folder stops all of them loading |
+| Proxy | Traefik on zoltan, the only entry point. apps-proxy on mantis stays (`Proxy.AppsProxy`: routes by the apps' labels, keeps forwarded headers from zoltan only); zoltan lists each public app name (`*.wsiwiec.com` public, `*.lab.wsiwiec.com` private, so no wildcard) and forwards it over HTTPS, trusting only apps-proxy's CA (a backend's `tls`). Routes rendered and validated in the program, written atomically | One broken file in Traefik's folder stops all of them loading |
 | CrowdSec | Stays, on every route; fails open on LAN routes, closed on public ones | Today an outage of CrowdSec locks the owner out of Forgejo and OpenBao |
 | Backups | restic into a plain repository on `tank`; kestrel writes over SFTP with a pinned host key. Off-site deferred (later maybe Google Drive through rclone: restic encrypts before upload) | RustFS existed only for backups; backups no longer depend on Traefik, DNS or S3 keys |
 | Recovery order | No cycles: OpenBao comes up alone (its CI login is a separate resource after Forgejo, with a direct `jwks_url`); the router and restic are reached directly, not through zoltan's Traefik | Most of the old 13-step "Losing zoltan" came from these dependencies |
@@ -163,7 +163,7 @@ The owner's public apps deploy with Alchemy from their own repositories, which m
   them) and where the apps' secrets are in OpenBao (a kv-v2 path; an app's are at `<path>/<name>`). The values stay
   here and in the private state store, readable to whoever holds its keys, like the rest of the lab's state (only
   secrets are sealed with the passphrase); the app's own state holds what it derives from them. The live stage, with
-  mantis's apps-proxy and zoltan's names, comes with the whole lab; `test/Platform/platform.ts` is a stage on this
+  mantis's apps-proxy and zoltan's names, comes with the whole lab (the lab drill routes a stand-in app that way); `test/Platform/platform.ts` is a stage on this
   computer (a network and a Traefik routing by labels, as apps-proxy does).
 - **An app's `alchemy.run.ts`** declares only the app: `Platform.app(id, { name, image, port, environment, secrets,
   volumes })` and `state: Platform.state` (`test/Platform/app/alchemy.run.ts` is a stand-in). The stage decides:

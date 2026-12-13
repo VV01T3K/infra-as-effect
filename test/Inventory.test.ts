@@ -14,6 +14,27 @@ const lab = {
   },
 } as const;
 
+/** A CA certificate (EC P-256, self-signed), only for the tests. */
+const testCa = `${Arr.join(
+  [
+    "-----BEGIN CERTIFICATE-----",
+    "MIIBWTCCAQCgAwIBAgIUfJYVwyu95WKayri+l7vd20j7lkQwCgYIKoZIzj0EAwIw",
+    "EjEQMA4GA1UEAwwHdGVzdCBDQTAgFw0yNjEyMTMxNTAxNDZaGA8yMTI2MTExOTE1",
+    "MDE0NlowEjEQMA4GA1UEAwwHdGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH",
+    "A0IABJcLwDXiBeByL0ujv/DEv9X+B0KBRb3RDIPj7GAW38ZjlTCq1qTGFZO+ajzM",
+    "8qWz4feRO6WYpu0tyOrcx5n6z2CjMjAwMB0GA1UdDgQWBBQg0oJmM3993oJZRaWC",
+    "yMz/kE/eGzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIHkqLVwM",
+    "aqrLBtVpFuLCFSLmopj+SB0hiP8vYjEOocX4AiART/lP6yuybIXql+zwnpIU+Bvs",
+    "bcL6J1YR/0mqbl+0FQ==",
+    "-----END CERTIFICATE-----",
+  ],
+  "\n",
+)}\n`;
+/** Not a certificate: a PEM block with nothing that parses. */
+const brokenPem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+
+const bad = (backend: string) => `backend "${backend}" has no PEM certificates alone in tls.ca`;
+
 describe("Inventory", () => {
   test("a backend or route naming something the inventory lacks does not compile", () => {
     Inventory.make({
@@ -54,6 +75,7 @@ describe("Inventory", () => {
             exposure: "public",
             hostName: "blog.example.test",
             domain: "example.test",
+            backend: "blog",
             url: "http://10.0.0.5:8080",
           },
           {
@@ -61,6 +83,7 @@ describe("Inventory", () => {
             exposure: "lan",
             hostName: "files.lab.example.test",
             domain: "lab.example.test",
+            backend: "files",
             url: "http://nas.lab.example.test:80",
           },
         ]);
@@ -101,6 +124,93 @@ describe("Inventory", () => {
           { route: "www", problem: `"www.${long}" is longer than a DNS name may be (253)` },
           { route: "www", problem: `backend "blog" has no valid port (70000)` },
           { route: "www", problem: `host "web" has no valid address ("10.0.0.256")` },
+        ]);
+      }),
+    ));
+
+  test("an HTTPS backend's CA is rendered anew, one block per certificate, as Traefik reads it whole", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        // Traefik reads PEM as Go does: a space before a block or two blocks run together are not read.
+        const ca = ` ${Str.trimEnd(testCa)}${testCa}`;
+        const routes = yield* Inventory.routes(
+          Inventory.make({
+            ...lab,
+            hosts: { mantis: { address: "10.0.0.7" } },
+            backends: { apps: { host: "mantis", port: 443, tls: { serverName: "mantis", ca } } },
+            routes: { shop: { backend: "apps", exposure: "public" } },
+          }),
+        );
+        expect(Arr.map(routes, (route) => route.tls?.ca)).toEqual([`${testCa}${testCa}`]);
+      }),
+    ));
+
+  test("a backend over HTTPS resolves to https with its name and CA; a bad name or CA fails", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const tls = { serverName: "mantis.lab.example.test", ca: testCa };
+        const routes = yield* Inventory.routes(
+          Inventory.make({
+            ...lab,
+            hosts: { mantis: { address: "10.0.0.7" } },
+            backends: { apps: { host: "mantis", port: 443, tls } },
+            routes: { shop: { backend: "apps", exposure: "public" } },
+          }),
+        );
+        expect(routes).toEqual([
+          {
+            name: "shop",
+            exposure: "public",
+            hostName: "shop.example.test",
+            domain: "example.test",
+            backend: "apps",
+            url: "https://10.0.0.7:443",
+            tls,
+          },
+        ]);
+        const error = yield* Inventory.routes(
+          Inventory.make({
+            ...lab,
+            hosts: { mantis: { address: "10.0.0.7" } },
+            backends: {
+              apps: { host: "mantis", port: 443, tls: { serverName: "Mantis!", ca: "" } },
+              broken: { host: "mantis", port: 443, tls: { serverName: "mantis", ca: brokenPem } },
+              // A key beside the CA would land in the settings, readable to anyone on the host.
+              keyed: {
+                host: "mantis",
+                port: 443,
+                tls: {
+                  serverName: "mantis",
+                  ca: `${testCa}-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n`,
+                },
+              },
+              trailing: {
+                host: "mantis",
+                port: 443,
+                tls: { serverName: "mantis", ca: `${testCa}x` },
+              },
+              // In Traefik's settings `@` names a provider: `apps@file` is another service.
+              "apps@file": { host: "mantis", port: 443, tls: { serverName: "mantis", ca: testCa } },
+            },
+            routes: {
+              shop: { backend: "apps", exposure: "public" },
+              broken: { backend: "broken", exposure: "public" },
+              keyed: { backend: "keyed", exposure: "public" },
+              trailing: { backend: "trailing", exposure: "public" },
+              file: { backend: "apps@file", exposure: "public" },
+            },
+          }),
+        ).pipe(Effect.flip);
+        expect(error.problems).toEqual([
+          { route: "broken", problem: bad("broken") },
+          {
+            route: "file",
+            problem: `backend "apps@file" is not a DNS label (lowercase letters, digits, inner hyphens)`,
+          },
+          { route: "keyed", problem: bad("keyed") },
+          { route: "shop", problem: `backend "apps" has no valid tls.serverName ("Mantis!")` },
+          { route: "shop", problem: bad("apps") },
+          { route: "trailing", problem: bad("trailing") },
         ]);
       }),
     ));

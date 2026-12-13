@@ -1,6 +1,7 @@
 // The whole lab in the check stage (test/fixtures/ProxmoxVe.ts): the lab's guests on one Proxmox VE node, shrunk to
 // fit its 8 GiB, then its services as stacks of their own in the plan's recovery order. OpenBao comes up alone;
 // everything that reads a secret comes after it is opened and given a deploy token.
+import * as Docker from "@alchemy.run/docker";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as Output from "alchemy/Output";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
@@ -18,21 +19,22 @@ import * as Guests from "../../src/Guests/index.ts";
 import * as Inventory from "../../src/Inventory.ts";
 import { LabGuests, type LabGuest } from "../../src/Lab/index.ts";
 import { Pdm, PdmAccess } from "../../src/Pdm/index.ts";
+import * as Platform from "../../src/Platform/Contract.ts";
 import * as Forgejo from "../../src/providers/Forgejo/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import * as Technitium from "../../src/providers/Technitium/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
 import * as Secrets from "../../src/Secrets/index.ts";
 import { Tailscale } from "../../src/Tailscale/index.ts";
-import type { PinnedImage, Target } from "../../src/Target.ts";
+import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
 import * as Acme from "../fixtures/Acme.ts";
 import * as Headscale from "../fixtures/Headscale.ts";
 import type * as Check from "../fixtures/ProxmoxVe.ts";
 
 /**
  * The lab's guests, with the live vmids, on the stage's bridge, each MAC Proxmox VE's prefix and the vmid. Memory is
- * shrunk from the live sizes (in MiB: zoltan 8192, pdm 2048, engi 2048, ci 4096, deploy 2048, nas 1024, interloper
- * 512) to what each needs with no load, so all of them run at once in the stage's VM.
+ * shrunk from the live sizes (in MiB: zoltan 8192, pdm 2048, engi 2048, ci 4096, deploy 2048, nas 1024, mantis
+ * 6144, interloper 512) to what each needs with no load, so all of them run at once in the stage's VM.
  */
 export const guests = {
   zoltan: {
@@ -90,6 +92,15 @@ export const guests = {
     disk: 2,
     // `tank`'s files dataset, a directory on the stage's node.
     bindMounts: [{ source: "/tank/files", path: "/srv/files" }],
+  },
+  mantis: {
+    vmid: 2050,
+    address: "10.0.2.150",
+    mac: "BC:24:11:00:20:50",
+    os: "alpine",
+    memory: 384,
+    disk: 4,
+    docker: true,
   },
   interloper: {
     vmid: 105,
@@ -225,6 +236,8 @@ export interface ServicesProps {
     readonly forgejo: Git.ForgejoTls;
     /** Each DNS server's web certificate, PKCS#12 without a password, in base64. */
     readonly technitium: { readonly zoltan: Redacted.Redacted; readonly engi: Redacted.Redacted };
+    /** The apps' proxy's certificate on mantis, for `appsProxyName`, and the CA zoltan's Traefik trusts for it. */
+    readonly appsProxy: Proxy.AppsProxyTls & { readonly ca: string };
   };
   readonly technitiumPassword: Redacted.Redacted;
   readonly sambaPassword: Redacted.Redacted;
@@ -247,6 +260,15 @@ export const ingress = {
 export const tunnelEdge = ["192.0.2.1:7844"];
 /** interloper's tag, and the routes it offers the tailnet: the lab's network. */
 export const tailnet = { tag: "tag:interloper", routes: ["10.0.2.0/24"] } as const;
+/** The name zoltan's Traefik asks the apps' proxy for: what its certificate is for. */
+export const appsProxyName = "mantis";
+/** A public app on mantis, standing in for the owner's: whoami, answering with the request it got. */
+export const shop = { name: "shop", port: 80 } as const;
+const whoami: PinnedImage = {
+  name: "docker.io/traefik/whoami",
+  tag: "v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44",
+};
+
 /** Where Headscale is published on zoltan: Traefik holds 443. */
 export const headscalePort = 8443;
 
@@ -283,6 +305,7 @@ export const labServices = (props: ServicesProps) =>
     const engi = yield* Guests.target("engi-engine", hosts.engi.host);
     const ci = yield* Guests.target("ci-engine", hosts.ci.host);
     const deploy = yield* Guests.target("deploy-engine", hosts.deploy.host);
+    const mantis = yield* Guests.target("mantis-engine", hosts.mantis.host);
     /** A machine's restic client, as `labCore` made it. */
     const backups = (name: "zoltan" | "engi", target: Target): Restic.Client => ({
       target,
@@ -324,12 +347,53 @@ export const labServices = (props: ServicesProps) =>
     });
     yield* Technitium.Zone("lan-zone", { cluster, name: domains.lan, type: "Primary" });
 
-    // The proxy: Cloudflare's edge and its tunnel, CrowdSec, Traefik, and Pebble for its certificates.
+    // The public apps' proxy on mantis, and an app on it with the Platform's route labels.
+    const appsProxy = yield* Proxy.AppsProxy("apps-proxy", {
+      target: mantis,
+      tls: props.tls.appsProxy,
+      front: guests.zoltan.address,
+    });
+    /** The Platform's outputs at this stage, as an app's labels take them. */
+    const platform = (network: string): Platform.Outputs => ({
+      docker: `host=ssh://root@${guests.mantis.address}`,
+      network,
+      domain: domains.public,
+      scheme: "https",
+      router: appsProxy.router,
+      secrets: { address: `http://${guests.zoltan.address}:8200`, path: "kv/data/apps" },
+    });
+    yield* Docker.Container("shop", {
+      context: mantis.context,
+      image: yield* pinnedImage("shop-image", whoami, mantis),
+      networks: [{ name: appsProxy.network }],
+      labels: appsProxy.network.pipe(
+        Output.map((network) => Platform.routeLabels(platform(network), shop.name, shop.port)),
+      ),
+      restart: "unless-stopped",
+      dnsSearch: ["."],
+      start: true,
+    });
+
+    // The proxy: Cloudflare's edge and its tunnel, CrowdSec, Traefik, and Pebble for its certificates. zoltan lists
+    // each public app's name, forwarded to mantis's proxy over HTTPS, trusting only its CA.
     const inventory = Inventory.make({
       domains,
-      hosts: { zoltan: { address: guests.zoltan.address } },
-      backends: { openbao: { host: "zoltan", port: 8200 } },
-      routes: { bao: { backend: "openbao", exposure: "lan" } },
+      hosts: {
+        zoltan: { address: guests.zoltan.address },
+        mantis: { address: guests.mantis.address },
+      },
+      backends: {
+        openbao: { host: "zoltan", port: 8200 },
+        apps: {
+          host: "mantis",
+          port: 443,
+          tls: { serverName: appsProxyName, ca: props.tls.appsProxy.ca },
+        },
+      },
+      routes: {
+        bao: { backend: "openbao", exposure: "lan" },
+        [shop.name]: { backend: "apps", exposure: "public" },
+      },
     });
     const edge = yield* Proxy.Edge("edge", {
       inventory,

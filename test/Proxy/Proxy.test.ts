@@ -31,6 +31,7 @@ import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts"
 import * as Acme from "../fixtures/Acme.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { eventually } from "../fixtures/Docker.ts";
+import * as Tls from "../fixtures/Tls.ts";
 
 /** How long LAN routes trust a clean answer from CrowdSec in this test. */
 const lanCacheSeconds = 10;
@@ -113,7 +114,30 @@ const fixture = beforeAll(
     yield* Deferred.succeed(dockerConfig, config);
 
     const pebbleCa = yield* Acme.pebbleCa;
-    return { guest, directory, pebbleCa };
+
+    // A backend over HTTPS: whoami with a certificate from a CA of the run's, its files in the guest.
+    const tls = path.join(directory, "tls");
+    yield* fs.makeDirectory(tls);
+    const backendCa = yield* Tls.makeCa(tls);
+    const backend = yield* Tls.certificate({ directory: tls, name: secureName, addresses: [] });
+    for (const [file, content] of [
+      ["cert.pem", backend.certificate],
+      ["key.pem", Redacted.value(backend.key)],
+    ] as const) {
+      yield* Process.run(
+        "docker",
+        [
+          "exec",
+          "-i",
+          guest.name,
+          "sh",
+          "-c",
+          `mkdir -p ${secureFiles} && cat > ${secureFiles}/${file}`,
+        ],
+        { stdin: content },
+      );
+    }
+    return { guest, directory, pebbleCa, backendCa };
   }),
   { timeout: 300_000 },
 );
@@ -146,19 +170,32 @@ const resolveEdge = Effect.fnUntraced(function* (guest: Dev.Guest) {
 
 const bouncerKey = Redacted.make(`test-${SecureRandom.uuidV4Unsafe()}`);
 
-/** Every route sends to whoami, which answers with the request it got (its headers too). */
-type Routes = Readonly<Record<string, Inventory.Route<"whoami">>>;
-const inventory = (routes: Routes) =>
+/** The HTTPS backend's name, and where its certificate and key are in the guest. */
+const secureName = "secure.backend.test";
+const secureFiles = "/root/secure-backend";
+
+/**
+ * Every route sends to whoami, which answers with the request it got (its headers too): over HTTP, or over HTTPS
+ * (`secure`) with a certificate from the run's CA, which `untrusted` names another CA for.
+ */
+type Routes = Readonly<Record<string, Inventory.Route<"whoami" | "secure" | "untrusted">>>;
+const inventory = (routes: Routes, backendCa: string, otherCa: string) =>
   Inventory.make({
     domains: { public: "example.test", lan: "lab.example.test" },
-    hosts: { apps: { address: "whoami" } },
-    backends: { whoami: { host: "apps", port: 80 } },
+    hosts: { apps: { address: "whoami" }, secure: { address: "secure" } },
+    backends: {
+      whoami: { host: "apps", port: 80 },
+      secure: { host: "secure", port: 443, tls: { serverName: secureName, ca: backendCa } },
+      untrusted: { host: "secure", port: 443, tls: { serverName: secureName, ca: otherCa } },
+    },
     routes,
   });
 
 const routes: Routes = {
   app: { backend: "whoami", exposure: "public" },
   admin: { backend: "whoami", exposure: "lan" },
+  secure: { backend: "secure", exposure: "lan" },
+  untrusted: { backend: "untrusted", exposure: "lan" },
 };
 
 /** The tunnel's private network in the guest, as the lab's `cloudflare_ingress`. */
@@ -180,7 +217,7 @@ const tunnelToken = Redacted.make(
  * The lab of this test in `guest`: Pebble and its DNS server, a backend, CrowdSec, Traefik. Its data goes with the
  * stack (`destroy`); real data stays (rule 7).
  */
-const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
+const lab = (guest: Dev.Guest, pebbleCa: string, backendCa: string, labRoutes: Routes) =>
   Effect.gen(function* () {
     const engine = yield* Docker.Context("engine", { docker: `host=ssh://root@${guest.address}` });
     const target: Target = { host: guest.address, context: engine };
@@ -188,10 +225,20 @@ const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
     const acme = yield* Acme.Pebble(target);
 
     const apps = yield* Docker.Network("apps", { context: engine, internal: true });
+    const whoamiImage = yield* pinnedImage("whoami-image", whoami, target);
     yield* Docker.Container("whoami", {
       context: engine,
-      image: yield* pinnedImage("whoami-image", whoami, target),
+      image: whoamiImage,
       networks: [{ name: apps.name, aliases: ["whoami"] }],
+      dnsSearch: ["."],
+      start: true,
+    });
+    yield* Docker.Container("secure", {
+      context: engine,
+      image: whoamiImage,
+      command: ["--port", "443", "--cert", "/certs/cert.pem", "--key", "/certs/key.pem"],
+      volumes: [{ hostPath: secureFiles, containerPath: "/certs", readOnly: true }],
+      networks: [{ name: apps.name, aliases: ["secure"] }],
       dnsSearch: ["."],
       start: true,
     });
@@ -205,7 +252,8 @@ const lab = (guest: Dev.Guest, pebbleCa: string, labRoutes: Routes) =>
     });
     const traefik = yield* Proxy.Traefik("traefik", {
       target,
-      inventory: inventory(labRoutes),
+      // Pebble's CA is the other CA: it never signed the backend's certificate.
+      inventory: inventory(labRoutes, backendCa, pebbleCa),
       acme: Acme.acme({ ca: pebbleCa, email: "admin@example.test" }),
       crowdsec: crowdsec.bouncer,
       networks: [acme.network, apps.name],
@@ -299,11 +347,11 @@ test.provider(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const { guest, directory, pebbleCa } = yield* fixture;
+      const { guest, directory, pebbleCa, backendCa } = yield* fixture;
       yield* stack.destroy();
       const before = yield* leftovers(guest);
 
-      const deployed = yield* stack.deploy(lab(guest, pebbleCa, routes));
+      const deployed = yield* stack.deploy(lab(guest, pebbleCa, backendCa, routes));
 
       // Each secret is a file in a folder only root may enter, mounted into its container, and in no environment.
       const secretFiles = yield* inGuest(
@@ -343,6 +391,11 @@ test.provider(
       expect(app.body).toContain("Host: app.example.test");
       const admin = yield* until(guest, rootFile, "admin.lab.example.test", "200");
       expect(admin.body).toContain("Host: admin.lab.example.test");
+      // Over HTTPS to a backend whose certificate comes from the CA its route trusts; another CA is refused.
+      const secure = yield* until(guest, rootFile, "secure.lab.example.test", "200");
+      expect(secure.body).toContain("Host: secure.lab.example.test");
+      const untrusted = yield* ask(guest, rootFile, "untrusted.lab.example.test");
+      expect(untrusted.status).toBe("500");
       const issuer = yield* Process.run("sh", [
         "-c",
         `openssl s_client -connect ${guest.address}:443 -servername app.example.test </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName`,
@@ -354,7 +407,7 @@ test.provider(
       expect(unknown.message).toContain("curl");
 
       // Nothing changed: the second plan is empty.
-      const again = yield* stack.plan(lab(guest, pebbleCa, routes));
+      const again = yield* stack.plan(lab(guest, pebbleCa, backendCa, routes));
       expect(changes(again)).toEqual({});
 
       // cloudflared runs, tries to reach Cloudflare's edge and can't (the guest has no way out), and reaches its
@@ -403,7 +456,7 @@ test.provider(
       const routesBefore = yield* routesOnGuest();
       const invalid: unknown = yield* Effect.flip(
         stack.plan(
-          lab(guest, pebbleCa, {
+          lab(guest, pebbleCa, backendCa, {
             ...routes,
             "New Route": { backend: "whoami", exposure: "public" },
           }),
@@ -421,9 +474,9 @@ test.provider(
         inGuest(guest, `docker inspect --format '{{.Id}}' ${deployed.traefik}`);
       const idBefore = yield* containerId();
       const withNew: Routes = { ...routes, new: { backend: "whoami", exposure: "public" } };
-      const adding = yield* stack.plan(lab(guest, pebbleCa, withNew));
+      const adding = yield* stack.plan(lab(guest, pebbleCa, backendCa, withNew));
       expect(changes(adding)).toEqual({ routes: "update" });
-      yield* stack.deploy(lab(guest, pebbleCa, withNew));
+      yield* stack.deploy(lab(guest, pebbleCa, backendCa, withNew));
       const added = yield* until(guest, rootFile, "new.example.test", "200");
       expect(added.body).toContain("Host: new.example.test");
       const idAfter = yield* containerId();
