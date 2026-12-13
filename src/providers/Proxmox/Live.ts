@@ -3,8 +3,9 @@ import * as Access from "@distilled.cloud/proxmox/access";
 import * as Lxc from "@distilled.cloud/proxmox/nodes_lxc";
 import * as Tasks from "@distilled.cloud/proxmox/nodes_tasks";
 import * as Arr from "effect/Array";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import type * as HttpClient from "effect/http/HttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Record from "effect/Record";
@@ -15,6 +16,7 @@ import * as Str from "effect/String";
 import { quote, SshClient } from "../../lib/Ssh/SshClient.ts";
 import { rootOnly, tags } from "./Config.ts";
 import { ProxmoxForbidden, ProxmoxRequestFailed } from "./Errors.ts";
+import { proxmoxHttpClient } from "./Http.ts";
 import { type Guest, type Pending, ProxmoxNode } from "./Node.ts";
 
 /** Keys Proxmox VE takes as numbers; the configuration model carries every value as text. */
@@ -101,7 +103,10 @@ export const LiveNode: Layer.Layer<
 > = Layer.effect(
   ProxmoxNode,
   Effect.gen(function* () {
-    const context = yield* Effect.context<Proxmox.Credentials | HttpClient.HttpClient>();
+    const rawContext = yield* Effect.context<Proxmox.Credentials | HttpClient.HttpClient>();
+    const rawHttp = Context.get(rawContext, HttpClient.HttpClient);
+    const http = rawHttp.pipe(proxmoxHttpClient());
+    const context = Context.add(rawContext, HttpClient.HttpClient, http);
     const sshClient = yield* Effect.serviceOption(SshClient);
 
     /**

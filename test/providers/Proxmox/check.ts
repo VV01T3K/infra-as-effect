@@ -16,6 +16,7 @@ import * as Ref from "effect/Ref";
 import { CertificateAuthority } from "../../../src/lib/Ssh/CertificateAuthority.ts";
 import { makeIdentity, SshClient } from "../../../src/lib/Ssh/SshClient.ts";
 import { tags } from "../../../src/providers/Proxmox/Config.ts";
+import { proxmoxHttpClient } from "../../../src/providers/Proxmox/Http.ts";
 import * as ProxmoxLxc from "../../../src/providers/Proxmox/index.ts";
 import { LiveNode } from "../../../src/providers/Proxmox/Live.ts";
 import { ProxmoxNode } from "../../../src/providers/Proxmox/Node.ts";
@@ -127,7 +128,8 @@ export const checkScenarios = (part: keyof typeof parts) => {
     Effect.gen(function* () {
       const pve = yield* Check.stage(`lxc-check-${part}`);
       const root: Token = { tokenId: Redacted.make(pve.tokenId), tokenSecret: pve.tokenSecret };
-      const http = yield* HttpClient.HttpClient;
+      const rawHttp = yield* HttpClient.HttpClient;
+      const http = rawHttp.pipe(proxmoxHttpClient());
       const authority = yield* CertificateAuthority.makeLocal;
       const reach = yield* pve.trust(authority);
       const identity = yield* makeIdentity({ principals: ["root"], validity: "2 hours" }).pipe(

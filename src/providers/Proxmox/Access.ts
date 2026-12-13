@@ -3,11 +3,12 @@ import type * as Proxmox from "@distilled.cloud/proxmox";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Function from "effect/Function";
-import type * as HttpClient from "effect/http/HttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { ProxmoxForbidden, ProxmoxRequestFailed } from "./Errors.ts";
+import { proxmoxHttpClient } from "./Http.ts";
 
 export type Requirements = Proxmox.Credentials | HttpClient.HttpClient;
 
@@ -20,18 +21,19 @@ export const call: {
     operation: string,
   ): <A, R>(
     effect: Effect.Effect<A, Proxmox.ProxmoxOpError, R>,
-  ) => Effect.Effect<A, ProxmoxForbidden | ProxmoxRequestFailed, R>;
+  ) => Effect.Effect<A, ProxmoxForbidden | ProxmoxRequestFailed, R | HttpClient.HttpClient>;
   <A, R>(
     effect: Effect.Effect<A, Proxmox.ProxmoxOpError, R>,
     operation: string,
-  ): Effect.Effect<A, ProxmoxForbidden | ProxmoxRequestFailed, R>;
+  ): Effect.Effect<A, ProxmoxForbidden | ProxmoxRequestFailed, R | HttpClient.HttpClient>;
 } = Function.dual(
   2,
   <A, R>(
     effect: Effect.Effect<A, Proxmox.ProxmoxOpError, R>,
     operation: string,
-  ): Effect.Effect<A, ProxmoxForbidden | ProxmoxRequestFailed, R> =>
+  ): Effect.Effect<A, ProxmoxForbidden | ProxmoxRequestFailed, R | HttpClient.HttpClient> =>
     effect.pipe(
+      Effect.updateService(HttpClient.HttpClient, proxmoxHttpClient()),
       Effect.catchTag("Forbidden", (error) =>
         Effect.fail(ProxmoxForbidden.make({ node, operation, reason: Str.trim(error.message) })),
       ),
