@@ -1,5 +1,5 @@
 // Guests are dev-guest containers. Real: hostname, memory, swap, CPU limits, running and restarts. Only recorded, in
-// /etc/pve-lxc.json in the container: network, nameservers, features, console mode and disks.
+// /etc/pve-lxc.json in the container: network, nameservers, features, console mode, disks, bind mounts and devices.
 import { fileURLToPath } from "node:url";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
@@ -80,6 +80,8 @@ const liveKey = (key: string, value: string | undefined, file: ConfigFile) => {
   if (["hostname", "cores", "memory", "swap", "onboot", "tags", "description"].includes(key))
     return true;
   if (/^net\d+$/.test(key)) return true;
+  // A new device reaches a running guest at once; a changed or removed one waits.
+  if (/^dev\d+$/.test(key)) return file.config[key] === undefined && value !== undefined;
   if (!/^mp\d+$/.test(key)) return false;
   const current = file.config[key];
   return current === undefined
@@ -100,10 +102,13 @@ const nextDisk = (guest: Guest, file: ConfigFile) => {
   return numbers.length === 0 ? 0 : Math.max(...numbers) + 1;
 };
 
-/** The configuration once `key` is deleted: a mount point's volume stays, as an unused disk (`unusedN`). */
+/**
+ * The configuration once `key` is deleted: a mount point's volume stays, as an unused disk (`unusedN`); a bind
+ * mount has none.
+ */
 const without = (config: Readonly<Record<string, string>>, key: string) => {
   const { [key]: removed, ...rest } = config;
-  if (removed === undefined || !/^mp\d+$/.test(key)) return rest;
+  if (removed === undefined || !/^mp\d+$/.test(key) || Str.startsWith("/")(removed)) return rest;
   const volume = Str.split(removed, ",")[0];
   let index = 0;
   while (rest[`unused${index}`] !== undefined) index++;

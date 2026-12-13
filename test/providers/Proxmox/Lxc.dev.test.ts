@@ -27,22 +27,23 @@ const nodeName = Effect.map(FixtureStack.worktree, (worktree) => `dev${worktree}
 /** Paths the local token is denied, as a deeper Proxmox VE permission that replaces the inherited one. */
 const denied = Ref.makeUnsafe<ReadonlyArray<string>>([]);
 
-/** Fails as Proxmox VE does when the token is denied the guest's path. */
-const check = (guest: Guest, operation: string) =>
-  Ref.get(denied).pipe(
-    Effect.flatMap((paths) => {
-      const guestPath = `/vms/${guest.vmid}`;
-      return paths.includes(guestPath) || paths.includes("/vms")
-        ? Effect.fail(
-            ProxmoxForbidden.make({
-              node: guest.node,
-              operation: `${operation} of guest ${guest.vmid}`,
-              reason: `Permission check failed (${guestPath}, VM.Audit)`,
-            }),
-          )
-        : Effect.void;
-    }),
-  );
+/** Paths the local token may only read, as PVEAuditor there. */
+const audited = Ref.makeUnsafe<ReadonlyArray<string>>([]);
+
+/** Fails as Proxmox VE does when the token is denied the guest's path, or may only read it and `change`s. */
+const check = (guest: Guest, operation: string, change = true) =>
+  Effect.gen(function* () {
+    const guestPath = `/vms/${guest.vmid}`;
+    const paths = yield* Ref.get(denied);
+    const readOnly = yield* Ref.get(audited);
+    const refused = paths.includes(guestPath) || paths.includes("/vms");
+    if (!refused && !(change && readOnly.includes(guestPath))) return yield* Effect.void;
+    return yield* ProxmoxForbidden.make({
+      node: guest.node,
+      operation: `${operation} of guest ${guest.vmid}`,
+      reason: `Permission check failed (${guestPath}, ${refused ? "VM.Audit" : "VM.Config.Disk"})`,
+    });
+  });
 
 /** The local node, refusing calls on the guests of denied paths as Proxmox VE does. */
 const refusingNode = Layer.effect(
@@ -51,25 +52,31 @@ const refusingNode = Layer.effect(
     const local = yield* ProxmoxNode;
     return ProxmoxNode.of({
       privileges: (name, path) =>
-        Ref.get(denied).pipe(
-          Effect.flatMap((paths) =>
-            paths.includes(path) ? Effect.succeed(new Set<string>()) : local.privileges(name, path),
+        Effect.all([Ref.get(denied), Ref.get(audited)], { concurrency: 1 }).pipe(
+          Effect.flatMap(([paths, readOnly]) =>
+            paths.includes(path)
+              ? Effect.succeed(new Set<string>())
+              : readOnly.includes(path)
+                ? Effect.succeed(new Set(["VM.Audit"]))
+                : local.privileges(name, path),
           ),
         ),
       config: (guest, options) =>
-        check(guest, "reading the configuration").pipe(
+        check(guest, "reading the configuration", false).pipe(
           Effect.andThen(local.config(guest, options)),
         ),
       pending: (guest) =>
-        check(guest, "reading the pending changes").pipe(Effect.andThen(local.pending(guest))),
+        check(guest, "reading the pending changes", false).pipe(
+          Effect.andThen(local.pending(guest)),
+        ),
       status: (guest) =>
-        check(guest, "reading the status").pipe(Effect.andThen(local.status(guest))),
+        check(guest, "reading the status", false).pipe(Effect.andThen(local.status(guest))),
       address: local.address,
       create: (guest, template, config) =>
         check(guest, "creating").pipe(Effect.andThen(local.create(guest, template, config))),
-      update: (guest, set, remove, revert) =>
+      update: (guest, set, remove, revert, digest) =>
         check(guest, "changing the configuration").pipe(
-          Effect.andThen(local.update(guest, set, remove, revert)),
+          Effect.andThen(local.update(guest, set, remove, revert, digest)),
         ),
       resize: (guest, disk, size) =>
         check(guest, `resizing ${disk}`).pipe(Effect.andThen(local.resize(guest, disk, size))),
@@ -156,8 +163,14 @@ const environment = beforeAll(
           };
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
       denyGuest: (vmid) => Ref.set(denied, [`/vms/${vmid}`]),
+      auditGuest: (vmid) => Ref.set(audited, [`/vms/${vmid}`]),
+      adminGuest: (vmid) =>
+        Ref.update(
+          audited,
+          Arr.filter((path) => path !== `/vms/${vmid}`),
+        ),
       denyAll: Ref.set(denied, ["/vms", "/storage", "/sdn/zones/localnetwork"]),
-      allowAll: Ref.set(denied, []),
+      allowAll: Ref.set(denied, []).pipe(Effect.andThen(Ref.set(audited, []))),
     };
     return env;
   }),
@@ -181,6 +194,7 @@ scenarios({
     adoptRestart: 209,
     pending: 210,
     pendingMounts: 211,
+    binds: 212,
   },
   // The check stage's budget: on a busy computer a guest's stop waits for sync(2) of every disk and Docker's teardown.
   timeout: 300_000,

@@ -10,6 +10,8 @@ import * as Record from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import { quote, SshClient } from "../../lib/Ssh/SshClient.ts";
+import { rootOnly, tags } from "./Config.ts";
 import { ProxmoxForbidden, ProxmoxRequestFailed } from "./Errors.ts";
 import { type Guest, type Pending, ProxmoxNode } from "./Node.ts";
 
@@ -43,6 +45,17 @@ const reasonOf = (error: CallError): string => {
 
 const describe = (operation: string, guest: Guest) => `${operation} of guest ${guest.vmid}`;
 
+/** Whether `key` names a device: only root@pam may set, delete or revert one. A bind mount's the token may delete. */
+const isDevice = (key: string) => /^dev\d+$/.test(key);
+
+/** `pct set` options setting each key. */
+const setArgs = (set: Readonly<Record<string, string>>) =>
+  Arr.map(Record.toEntries(set), ([key, value]) => `--${key} ${quote(value)}`);
+
+/**
+ * The Proxmox VE API with the stack's token; bind mounts and devices, which only root@pam may set, with `pct set`
+ * over the machine's root SSH, reached by its node name: the stack's `SshClient`, needed only for those.
+ */
 export const LiveNode: Layer.Layer<
   ProxmoxNode,
   never,
@@ -51,6 +64,7 @@ export const LiveNode: Layer.Layer<
   ProxmoxNode,
   Effect.gen(function* () {
     const context = yield* Effect.context<Proxmox.Credentials | HttpClient.HttpClient>();
+    const sshClient = yield* Effect.serviceOption(SshClient);
 
     /**
      * Runs a call with the stack's credentials: a refusal becomes `ProxmoxForbidden`, any other failure
@@ -87,24 +101,115 @@ export const LiveNode: Layer.Layer<
         ),
       ).pipe(Effect.asVoid);
 
-    return ProxmoxNode.of({
-      privileges: (node, path) =>
-        call(
-          node,
-          `reading the token's privileges on ${path}`,
-          Access.getAccessPermissions({ path }),
-        ).pipe(
-          Effect.map((byPath) => {
-            const privileges = byPath[path];
-            return new Set(
-              Predicate.isObject(privileges)
-                ? Arr.filterMap(Record.toEntries(privileges), ([name, granted]) =>
-                    granted === 1 || granted === true ? Result.succeed(name) : Result.failVoid,
-                  )
-                : [],
-            );
+    /** The token's privileges on `path`, each with whether it reaches the paths below (1) or not (0). */
+    const permissions = (node: string, path: string) =>
+      call(
+        node,
+        `reading the token's privileges on ${path}`,
+        Access.getAccessPermissions({ path }),
+      ).pipe(
+        Effect.map((byPath): ReadonlyArray<readonly [string, boolean]> => {
+          const held = byPath[path];
+          return Predicate.isObject(held)
+            ? Arr.filterMap(
+                Record.toEntries(held),
+                ([name, granted]): Result.Result<readonly [string, boolean], void> =>
+                  granted === 0 || granted === false
+                    ? Result.succeed([name, false])
+                    : granted === 1 || granted === true
+                      ? Result.succeed([name, true])
+                      : Result.failVoid,
+              )
+            : [];
+        }),
+      );
+
+    /** The privileges that reach the paths below `path` too: what the guests under `/vms` get. */
+    const privileges = (node: string, path: string) =>
+      permissions(node, path).pipe(
+        Effect.map(
+          (held): ReadonlySet<string> =>
+            new Set(
+              Arr.filterMap(held, ([name, inherited]) =>
+                inherited ? Result.succeed(name) : Result.failVoid,
+              ),
+            ),
+        ),
+      );
+
+    /** The machine's root SSH, for what only root@pam may change: refused before any change when the stack has none. */
+    const machineSsh = (guest: Guest, operation: string) =>
+      Effect.fromOption(sshClient).pipe(
+        Effect.mapError(() =>
+          ProxmoxRequestFailed.make({
+            node: guest.node,
+            operation,
+            reason:
+              "bind mounts and devices are set as root over the machine's SSH, and the stack provides no SshClient",
           }),
         ),
+      );
+
+    /**
+     * `pct set` as root on the guest's machine, for what only root@pam may change. Only for a token that may change
+     * the guest's disks (`VM.Config.Disk` on the guest itself, as Proxmox VE asks of a mount point), and only while
+     * the guest has the configuration `digest` names, the one the changes were worked out from: a concurrent change
+     * fails it instead.
+     */
+    const asRoot = Effect.fnUntraced(function* (
+      guest: Guest,
+      operation: string,
+      args: ReadonlyArray<string>,
+      digest: string,
+    ) {
+      const ssh = yield* machineSsh(guest, operation);
+      const path = `/vms/${guest.vmid}`;
+      const held = yield* permissions(guest.node, path);
+      if (!Arr.some(held, ([name]) => name === "VM.Config.Disk")) {
+        return yield* ProxmoxForbidden.make({
+          node: guest.node,
+          operation,
+          reason: `the token lacks VM.Config.Disk on ${path}`,
+        });
+      }
+      return yield* ssh
+        .run(guest.node, `pct set ${guest.vmid} --digest ${quote(digest)} ${Arr.join(args, " ")}`)
+        .pipe(
+          Effect.mapError((error) =>
+            ProxmoxRequestFailed.make({ node: guest.node, operation, reason: error.message }),
+          ),
+          Effect.asVoid,
+        );
+    });
+
+    /**
+     * The digest of the guest's configuration as the token reads it now, from the same read that shows the guest
+     * still carries `tag`: the one this stack made, not another made at its vmid since.
+     */
+    const digestOf = Effect.fnUntraced(function* (guest: Guest, operation: string, tag: string) {
+      const config = yield* call(
+        guest.node,
+        operation,
+        Lxc.getNodesByNodeLxcByVmidConfig({ ...guest, current: false }),
+      );
+      if (!tags({ ...config }).includes(tag)) {
+        return yield* ProxmoxRequestFailed.make({
+          node: guest.node,
+          operation,
+          reason: `the guest no longer carries the tag ${tag} it was made with`,
+        });
+      }
+      const digest = Predicate.hasProperty(config, "digest") ? config.digest : undefined;
+      if (typeof digest === "string") return digest;
+      return yield* ProxmoxRequestFailed.make({
+        node: guest.node,
+        operation,
+        reason: "the configuration came without its digest",
+      });
+    });
+
+    return ProxmoxNode.of({
+      privileges,
 
       config: (guest, options) =>
         call(
@@ -152,23 +257,81 @@ export const LiveNode: Layer.Layer<
         ),
 
       create: (guest, template, config) =>
-        task(
-          guest.node,
-          describe("creating", guest),
-          Lxc.postNodesByNodeLxc({ ...wire(config), ...guest, ostemplate: template, start: false }),
-        ),
+        Effect.gen(function* () {
+          const api = Record.filter(config, (value, key) => !rootOnly({ key, value: `${value}` }));
+          const root = Record.filter(config, (value, key) => rootOnly({ key, value: `${value}` }));
+          const create = task(
+            guest.node,
+            describe("creating", guest),
+            Lxc.postNodesByNodeLxc({ ...wire(api), ...guest, ostemplate: template, start: false }),
+          );
+          if (Record.isEmptyRecord(root)) return yield* create;
+          // Checked before anything is made: a guest with only part of its configuration would be left behind.
+          const operation = describe("setting bind mounts and devices", guest);
+          yield* machineSsh(guest, operation);
+          const owner = config["tags"];
+          const tag = yield* Effect.fromNullishOr(
+            typeof owner === "string" ? owner : undefined,
+          ).pipe(
+            Effect.mapError(() =>
+              ProxmoxRequestFailed.make({
+                node: guest.node,
+                operation,
+                reason: "a new guest with bind mounts or devices needs its owner tag",
+              }),
+            ),
+          );
+          yield* create;
+          // The guest this call just made, and no other since.
+          const digest = yield* digestOf(guest, operation, tag);
+          return yield* asRoot(
+            guest,
+            operation,
+            setArgs(Record.map(root, (value) => `${value}`)),
+            digest,
+          );
+        }),
 
-      update: (guest, set, remove, revert) =>
-        call(
-          guest.node,
-          describe("changing the configuration", guest),
-          Lxc.putNodesByNodeLxcByVmidConfig({
-            ...wire(set),
-            ...guest,
-            ...(remove.length === 0 ? {} : { delete: Arr.join(remove, ",") }),
-            ...(revert.length === 0 ? {} : { revert: Arr.join(revert, ",") }),
-          }),
-        ).pipe(Effect.asVoid),
+      update: (guest, set, remove, revert, digest) =>
+        Effect.gen(function* () {
+          const operation = describe("changing the configuration", guest);
+          const apiSet = Record.filter(set, (value, key) => !rootOnly({ key, value }));
+          const rootSet = Record.filter(set, (value, key) => rootOnly({ key, value }));
+          const apiRemove = Arr.filter(remove, (key) => !isDevice(key));
+          const rootRemove = Arr.filter(remove, isDevice);
+          const apiRevert = Arr.filter(revert, (key) => !isDevice(key));
+          const rootRevert = Arr.filter(revert, isDevice);
+          const rootArgs = [
+            ...setArgs(rootSet),
+            ...(rootRemove.length === 0 ? [] : [`--delete ${quote(Arr.join(rootRemove, ","))}`]),
+            ...(rootRevert.length === 0 ? [] : [`--revert ${quote(Arr.join(rootRevert, ","))}`]),
+          ];
+          // Root's first, while the guest still has the configuration the changes come from.
+          if (rootArgs.length > 0) {
+            const known = yield* Effect.fromNullishOr(digest).pipe(
+              Effect.mapError(() =>
+                ProxmoxRequestFailed.make({
+                  node: guest.node,
+                  operation,
+                  reason: "no digest of the configuration the changes come from",
+                }),
+              ),
+            );
+            yield* asRoot(guest, operation, rootArgs, known);
+          }
+          if (!Record.isEmptyRecord(apiSet) || apiRemove.length > 0 || apiRevert.length > 0) {
+            yield* call(
+              guest.node,
+              operation,
+              Lxc.putNodesByNodeLxcByVmidConfig({
+                ...wire(apiSet),
+                ...guest,
+                ...(apiRemove.length === 0 ? {} : { delete: Arr.join(apiRemove, ",") }),
+                ...(apiRevert.length === 0 ? {} : { revert: Arr.join(apiRevert, ",") }),
+              }),
+            );
+          }
+        }),
 
       resize: (guest, disk, size) =>
         task(

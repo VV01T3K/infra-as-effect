@@ -27,6 +27,32 @@ export interface MountPoint {
   backup?: boolean;
 }
 
+/**
+ * A directory of the guest's machine, mounted into the guest. Only root@pam may set one: the live node applies it
+ * with `pct set` over the machine's root SSH. A new one reaches a running guest at once; a change or removal waits
+ * for the next restart.
+ */
+export interface BindMount {
+  /** Absolute path of the directory on the machine, e.g. `/tank/files`. */
+  source: string;
+  /** Absolute path in the guest; it identifies the mount, as a mount point's path does. */
+  path: string;
+  /**
+   * Whether the guest may only read it.
+   * @default false
+   */
+  readOnly?: boolean;
+}
+
+/**
+ * A device of the guest's machine, passed into the guest (e.g. `/dev/net/tun`). Only root@pam may set one, as for
+ * bind mounts. A new one reaches a running guest at once; a removal waits for the next restart.
+ */
+export interface Device {
+  /** Its path on the machine and in the guest, below `/dev/`. */
+  path: string;
+}
+
 export interface Network {
   /** The node's bridge, e.g. `vmbr0`. */
   bridge: string;
@@ -77,6 +103,8 @@ export interface LxcProps {
   /** Only nesting: Proxmox VE lets only root@pam set the others. */
   features?: { nesting?: boolean };
   mountPoints?: ReadonlyArray<MountPoint>;
+  bindMounts?: ReadonlyArray<BindMount>;
+  devices?: ReadonlyArray<Device>;
   /**
    * What the Proxmox VE web console opens: a login prompt (`tty`), a root shell (`shell`) or /dev/console.
    * @default "tty"
@@ -136,20 +164,27 @@ const text = (value: unknown): string | undefined =>
 
 const flag = (value: boolean) => (value ? "1" : "0");
 
-/** `a=1,b=2` as `{ a: "1", b: "2" }`; a leading item without `=` is returned as `volume`. */
+/** Whether a mount point's volume is a directory of the machine: a bind mount's. */
+const isBindVolume = (volume: string | undefined) =>
+  volume !== undefined && Str.startsWith("/")(volume);
+
+/**
+ * `a=1,b=2` as `{ a: "1", b: "2" }`; the volume, a leading item without `=` or a `volume=` item (Proxmox VE takes
+ * both), is returned as `volume` and not among the options.
+ */
 const parseOptions = (value: string) => {
   const items = Str.split(value, ",");
   const head = Arr.head(items).pipe(Option.getOrElse(() => ""));
-  const volume = Str.includes("=")(head) ? undefined : head;
-  const options = Record.fromEntries(
-    Arr.filterMap(volume === undefined ? items : Arr.drop(items, 1), (item) => {
+  const positional = Str.includes("=")(head) ? undefined : head;
+  const { volume: named, ...options } = Record.fromEntries(
+    Arr.filterMap(positional === undefined ? items : Arr.drop(items, 1), (item) => {
       const match = /^([^=]*)=(.*)$/.exec(item);
       return match === null
         ? Result.failVoid
         : Result.succeed([match[1] ?? "", match[2] ?? ""] as const);
     }),
   );
-  return { volume, options };
+  return { volume: positional ?? named, options };
 };
 
 const formatOptions = (entries: ReadonlyArray<readonly [string, string | undefined]>) =>
@@ -185,6 +220,40 @@ const networkOptions = (network: Network, hwaddr: string | undefined) =>
     ["tag", network.vlan === undefined ? undefined : `${network.vlan}`],
     ["hwaddr", network.mac ?? hwaddr],
   ]);
+
+const bindOptions = (bind: BindMount): string =>
+  `${bind.source},${formatOptions([
+    ["mp", bind.path],
+    ["ro", bind.readOnly === true ? "1" : undefined],
+  ])}`;
+
+/** Whether `value` (a mount point key's) mounts `bind` as the props describe it; other options may differ. */
+const sameBind = (value: string, bind: BindMount) => {
+  const parsed = parseOptions(value);
+  return (
+    parsed.volume === bind.source &&
+    parsed.options["mp"] === bind.path &&
+    (parsed.options["ro"] ?? "0") === flag(bind.readOnly ?? false)
+  );
+};
+
+/** `bind` with the other options of an entry that mounts at its path (`mountoptions`, ...), which stay. */
+const withBind = (options: Readonly<Record<string, string>>, bind: BindMount): string =>
+  `${bind.source},${formatOptions(
+    Record.toEntries({ ...options, mp: bind.path, ro: bind.readOnly === true ? "1" : undefined }),
+  )}`;
+
+/** A path `pct set` takes as it is: absolute, without spaces, commas or quotes. */
+const plainPath = /^\/[A-Za-z0-9._/-]+$/;
+
+/** An absolute path below / that names its place one way only: no empty, `.` or `..` parts, no trailing slash. */
+const canonicalPath = (path: string) =>
+  Str.startsWith("/")(path) &&
+  path !== "/" &&
+  Arr.every(
+    Arr.drop(Str.split(path, "/"), 1),
+    (part) => part !== "" && part !== "." && part !== "..",
+  );
 
 const mountOptions = (volume: string, mount: MountPoint, size: string | undefined): string =>
   `${volume},${formatOptions([
@@ -247,16 +316,80 @@ export const validate = (props: LxcProps) =>
       if (!isIpv4(server, false))
         return yield* invalid("nameservers", `${server} is not an IPv4 address`);
     }
+    // Proxmox VE's storage IDs; anything else could name a directory of the machine, which it mounts as a bind.
+    const storageId = /^[a-zA-Z][a-zA-Z0-9._-]*[a-zA-Z0-9]$/;
+    if (props.storage !== undefined && !storageId.test(props.storage)) {
+      return yield* invalid("storage", `${props.storage} is not a storage ID`);
+    }
     const mounts = props.mountPoints ?? [];
     for (const mount of mounts) {
-      if (!Str.startsWith("/")(mount.path) || mount.path === "/") {
-        return yield* invalid("mountPoints", `${mount.path} is not an absolute path below /`);
+      if (!storageId.test(mount.storage)) {
+        return yield* invalid("mountPoints", `${mount.path}: ${mount.storage} is not a storage ID`);
+      }
+      if (!canonicalPath(mount.path)) {
+        return yield* invalid(
+          "mountPoints",
+          `${mount.path} is not an absolute path below / without empty, . or .. parts`,
+        );
       }
       if (!positive(mount.size))
         return yield* invalid("mountPoints", `${mount.path}: size must be above 0`);
     }
     if (Arr.dedupe(Arr.map(mounts, (mount) => mount.path)).length !== mounts.length) {
       return yield* invalid("mountPoints", "two mount points have the same path");
+    }
+    const binds = props.bindMounts ?? [];
+    for (const bind of binds) {
+      // Proxmox VE takes a source below /dev/ for a device, not a directory to bind.
+      if (bind.source === "/dev" || Str.startsWith("/dev/")(bind.source)) {
+        return yield* invalid("bindMounts", `${bind.source} is a device path: pass it as a device`);
+      }
+      for (const path of [bind.source, bind.path]) {
+        if (!plainPath.test(path) || !canonicalPath(path)) {
+          return yield* invalid(
+            "bindMounts",
+            `${path} is not an absolute path below / of letters, digits, . _ - / without empty, . or .. parts`,
+          );
+        }
+      }
+    }
+    const paths = [
+      ...Arr.map(mounts, (mount) => mount.path),
+      ...Arr.map(binds, (bind) => bind.path),
+    ];
+    if (Arr.dedupe(paths).length !== paths.length) {
+      return yield* invalid("bindMounts", "a bind mount has the path of another mount");
+    }
+    const devices = props.devices ?? [];
+    for (const device of devices) {
+      if (
+        !plainPath.test(device.path) ||
+        !canonicalPath(device.path) ||
+        !Str.startsWith("/dev/")(device.path)
+      ) {
+        return yield* invalid("devices", `${device.path} is not a path below /dev/`);
+      }
+    }
+    if (Arr.dedupe(Arr.map(devices, (device) => device.path)).length !== devices.length) {
+      return yield* invalid("devices", "two devices have the same path");
+    }
+    // Proxmox VE mounts in path order only at start, and passes devices in before mounts: one added to a running
+    // guest above another hides it.
+    const destinations = [...paths, ...Arr.map(devices, (device) => device.path)];
+    for (const outer of destinations) {
+      const inner = Arr.findFirst(destinations, (path) => Str.startsWith(`${outer}/`)(path));
+      if (Option.isSome(inner)) {
+        return yield* invalid(
+          "mountPoints, bindMounts, devices",
+          `${inner.value} is below ${outer}: mount points and devices may not nest`,
+        );
+      }
+    }
+    if (Arr.dedupe(destinations).length !== destinations.length) {
+      return yield* invalid(
+        "mountPoints, bindMounts, devices",
+        "a device has the path of a mount point",
+      );
     }
     return props;
   });
@@ -279,13 +412,32 @@ export const createConfig = (props: LxcProps): Record<string, string | number> =
   }
   if (props.features?.nesting === true) config["features"] = "nesting=1";
   if ((props.console ?? "tty") !== "tty") config["cmode"] = props.console ?? "tty";
-  Arr.forEach(props.mountPoints ?? [], (mount, index) => {
+  const mounts = props.mountPoints ?? [];
+  Arr.forEach(mounts, (mount, index) => {
     config[`mp${index}`] = mountOptions(`${mount.storage}:${mount.size}`, mount, undefined);
+  });
+  Arr.forEach(props.bindMounts ?? [], (bind, index) => {
+    config[`mp${mounts.length + index}`] = bindOptions(bind);
+  });
+  Arr.forEach(props.devices ?? [], (device, index) => {
+    config[`dev${index}`] = device.path;
   });
   return config;
 };
 
 const mountKey = /^mp(\d+)$/;
+const deviceKey = /^dev(\d+)$/;
+
+/** Whether a key's value only root@pam may set: a bind mount (its volume is a path) or a device. */
+export const rootOnly = ({
+  key,
+  value,
+}: {
+  readonly key: string;
+  readonly value: string | undefined;
+}): boolean =>
+  deviceKey.test(key) ||
+  (mountKey.test(key) && value !== undefined && isBindVolume(parseOptions(value).volume));
 
 /**
  * Whether two values of a mount point key differ in nothing but the backup flag: a change Proxmox VE 9 applies to a
@@ -426,6 +578,13 @@ export const changes = ({
   const kept = new Set(
     Arr.flatMap(fromRunning, (match) => Option.toArray(Option.map(match, (m) => m.key))),
   );
+  // The running guest's bind mounts keep their keys too, before any pending volume is matched to one.
+  const binds = props.bindMounts ?? [];
+  const bindsRunning = Arr.map(binds, (bind) => {
+    const match = atPath(runningMounts, bind.path, (key) => !kept.has(key));
+    Option.map(match, (m) => kept.add(m.key));
+    return match;
+  });
   const taken = new Set([
     ...kept,
     ...Arr.map([...observedMounts, ...runningMounts], (mount) => mount.key),
@@ -488,6 +647,39 @@ export const changes = ({
     if (haveSize < mount.size)
       found.push({ key, kind: "resize", from: pending, to: `${mount.size}G` });
   });
+  // Bind mounts, by path as mount points are: a new one is mounted at once, a changed one at the restart.
+  Arr.forEach(binds, (bind, index) => {
+    const existing = Option.orElse(Arr.get(bindsRunning, index).pipe(Option.flatten), () =>
+      atPath(observedMounts, bind.path, (key) => !kept.has(key)),
+    );
+    if (Option.isNone(existing)) {
+      // Pending at a key another one keeps: moved to a free key with the options it has there.
+      const elsewhere = Option.filter(
+        atPath(observedMounts, bind.path, () => true),
+        (pending) => isBindVolume(pending.parsed.volume),
+      );
+      const to = Option.match(elsewhere, {
+        onNone: () => bindOptions(bind),
+        onSome: (pending) => withBind(pending.parsed.options, bind),
+      });
+      found.push({ key: freeKey(), kind: "live", from: undefined, to });
+      return;
+    }
+    const { key, parsed } = existing.value;
+    kept.add(key);
+    const pending = text(observed[key]);
+    if (pending !== undefined && sameBind(pending, bind)) return;
+    // Options the props do not describe stay, a pending bind's too when it keeps the path.
+    const waiting = pending === undefined ? undefined : parseOptions(pending);
+    const basis =
+      waiting !== undefined && isBindVolume(waiting.volume) && waiting.options["mp"] === bind.path
+        ? waiting.options
+        : isBindVolume(parsed.volume)
+          ? parsed.options
+          : {};
+    const to = withBind(basis, bind);
+    found.push({ key, kind: "restart", from: pending, to });
+  });
   const removed = Arr.filter(observedMounts, (mount) => !kept.has(mount.key));
   Arr.forEach(
     Arr.sort(
@@ -499,6 +691,62 @@ export const changes = ({
       found.push({ key, kind: "restart", from: value(key), to: undefined });
     },
   );
+
+  // Devices, by path: a new one is passed in at once; a changed or removed one at the restart. The running guest's
+  // come first, so a pending change can't move one to a second key.
+  const devicesOf = (config: Observed) =>
+    Arr.filterMap(Record.toEntries(config), ([key, raw]) => {
+      const have = text(raw);
+      if (!deviceKey.test(key) || have === undefined) return Result.failVoid;
+      const parsed = parseOptions(have);
+      return Result.succeed({ key, have, path: parsed.volume ?? parsed.options["path"] });
+    });
+  const observedDevices = devicesOf(observed);
+  const runningDevices = running === undefined ? observedDevices : devicesOf(running);
+  const keptDevices = new Set<string>();
+  const devicesAt = (list: typeof observedDevices, path: string) =>
+    Arr.findFirst(list, (item) => item.path === path && !keptDevices.has(item.key));
+  const devices = props.devices ?? [];
+  const devicesRunning = Arr.map(devices, (device) => {
+    const match = devicesAt(runningDevices, device.path);
+    Option.map(match, (m) => keptDevices.add(m.key));
+    return match;
+  });
+  const takenDevices = new Set(
+    Arr.map([...observedDevices, ...runningDevices], (device) => device.key),
+  );
+  let nextDevice = 0;
+  Arr.forEach(devices, (device, index) => {
+    const existing = Option.orElse(Arr.get(devicesRunning, index).pipe(Option.flatten), () =>
+      devicesAt(observedDevices, device.path),
+    );
+    if (Option.isNone(existing)) {
+      while (takenDevices.has(`dev${nextDevice}`)) nextDevice++;
+      const key = `dev${nextDevice}`;
+      takenDevices.add(key);
+      keptDevices.add(key);
+      // Pending at a key another one keeps: moved to a free key with the options it has there (`deny-write`, ...).
+      const elsewhere = Arr.findFirst(observedDevices, (item) => item.path === device.path);
+      const to = Option.match(elsewhere, {
+        onNone: () => device.path,
+        onSome: (pending) => pending.have,
+      });
+      found.push({ key, kind: "live", from: undefined, to });
+      return;
+    }
+    const { key, have } = existing.value;
+    keptDevices.add(key);
+    const pending = value(key);
+    const waiting = pending === undefined ? undefined : parseOptions(pending);
+    if (waiting !== undefined && (waiting.volume ?? waiting.options["path"]) === device.path)
+      return;
+    // Back to the running device, with the options it has there: only its path is the props'.
+    found.push({ key, kind: "restart", from: pending, to: have });
+  });
+  for (const { key } of observedDevices) {
+    if (!keptDevices.has(key))
+      found.push({ key, kind: "restart", from: value(key), to: undefined });
+  }
   return found;
 };
 

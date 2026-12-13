@@ -68,10 +68,11 @@ classified as a real tool limit, self-inflicted, or gone with Alchemy; the owner
 | Kept as is | OpenBao, Forgejo (main copy), PDM, Samba, ZFS + sanoid, disk alerts, two CI runners | Each earned its place |
 | Dropped | RustFS, Arcane, the OpenTofu state database and CI plan/apply logins, test fixtures (`ci-smoke`, `kv/staging/hello`), old names (`caddy`, `komodo`) | Only there for the old tools |
 
-Real limits carried over (from the audit): only root@pam makes bind mounts or features beyond nesting; a deeper
-Proxmox permission replaces the inherited one; Technitium's cluster domain never changes; Alpine asks every DNS
-server at once (guests ask only the two lab servers); Docker in an Alpine LXC needs the cgroup delegation script;
-OpenBao role writes keep omitted fields, an empty `allowed_critical_options` allows any; the USB bridge quirk.
+Real limits carried over (from the audit): only root@pam makes bind mounts, devices or features beyond nesting (the
+provider sets the first two over the machine's root SSH, docs/decisions.md); a deeper Proxmox permission replaces
+the inherited one; Technitium's cluster domain never changes; Alpine asks every DNS server at once (guests ask only
+the two lab servers); Docker in an Alpine LXC needs the cgroup delegation script; OpenBao role writes keep omitted
+fields, an empty `allowed_critical_options` allows any; the USB bridge quirk.
 
 ## Design
 

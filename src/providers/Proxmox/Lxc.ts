@@ -4,7 +4,7 @@ import type { LxcProps } from "./Config.ts";
 import { LxcGuest } from "./LxcGuest.ts";
 import { LxcRestart } from "./LxcRestart.ts";
 
-export type { LxcProps, MountPoint, Network } from "./Config.ts";
+export type { BindMount, Device, LxcProps, MountPoint, Network } from "./Config.ts";
 
 /**
  * A container guest: its configuration (`id`) and the restart step its changes may need (`<id>-restart`).

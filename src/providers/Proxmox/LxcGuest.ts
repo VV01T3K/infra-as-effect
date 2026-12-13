@@ -195,7 +195,8 @@ export const LxcGuestProvider = Provider.effect(
 
         const observed = yield* pve.config(guest, { current: false });
         // Our guest always carries the tag: one without it took the vmid after the plan. Only a create, after the
-        // engine's adoption gate, takes a guest over.
+        // engine's adoption gate, takes a guest over: the engine admits an adopted delete-first replacement without
+        // handing over what it found, so a create can't tell an adopted guest from one that came after the plan.
         if (olds !== undefined && observed !== undefined && !tags(observed).includes(tag)) {
           return yield* new OwnedBySomeoneElse({
             message: `guest ${guest.vmid} on ${guest.node} does not carry this resource's tag: another guest took the vmid after the plan. Plan again.`,
@@ -214,6 +215,15 @@ export const LxcGuestProvider = Provider.effect(
             node: guest.node,
             operation: `creating guest ${guest.vmid}`,
             reason: "the guest does not exist after it was created",
+          });
+        }
+        // The guest just made carries the tag; one without it took the vmid since.
+        if (observed === undefined && !tags(config).includes(tag)) {
+          return yield* new OwnedBySomeoneElse({
+            message: `guest ${guest.vmid} on ${guest.node} does not carry this resource's tag right after it was made: another guest took the vmid. Plan again.`,
+            resourceType: "Proxmox.Lxc",
+            logicalId: fqn,
+            physicalName: `${guest.node}/${guest.vmid}`,
           });
         }
 
@@ -249,7 +259,14 @@ export const LxcGuestProvider = Provider.effect(
         const changed = [...Record.keys(set), ...remove, ...revert];
         if (changed.length > 0) {
           yield* session.note(`changing ${Arr.join(changed, ", ")} of guest ${guest.vmid}`);
-          yield* pve.update(guest, set, remove, revert);
+          const digest = config["digest"];
+          yield* pve.update(
+            guest,
+            set,
+            remove,
+            revert,
+            typeof digest === "string" ? digest : undefined,
+          );
         }
         for (const change of ofKind(found, "resize")) {
           if (change.to !== undefined) yield* pve.resize(guest, change.key, change.to);

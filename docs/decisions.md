@@ -75,7 +75,39 @@ record the new reason here.
   So `host` stays out of the Host, Pdm and Tailscale resources' `stables`, and `roleid` and `userid` out of
   Proxmox's Role and User; a dependent of a resource that updates plans an update too, which changes nothing when
   nothing differs. A whole resource handed on as a prop reaches its dependent as its stable attributes too (2026-12-07):
-  `Guests.lxc` maps it (`Output.map(Output.of(guest), …)`) so the SSH setup waits for the guest's update.
+  `Guests.lxc` maps it (`Output.map(Output.of(guest), …)`) so the SSH setup waits for the guest's update. The
+  edge itself stays while a resource with attributes that aren't stable updates: `Proxmox.LxcRestart` takes the
+  guest whole and its plan still waits for the guest (checked 2026-12-12); it plans from its own props, so it needs
+  no more. The edge is lost when every attribute is stable, as with the restart's `node` and `vmid`.
+- **Bind mounts and device passthrough go through `pct set` over the machine's root SSH** (2026-12-12, owner). Proxmox
+  VE allows both only to `root@pam` ("mount point type bind is only allowed for root@pam"), so an API token can't set
+  them. A guest's `bindMounts` and `devices` are sent as `pct set` over the SSH connection that `Proxmox.LxcSsh` already
+  uses as the machine's root; everything else still goes through the token, a bind mount's removal or revert too
+  (Proxmox VE checks only `VM.Config.Disk` for those). A device's removal or revert is root's. Root acts only where
+  the token could have: it needs `VM.Config.Disk` on the guest itself, propagated or not (as Proxmox VE asks of a
+  mount point). Root's part goes first and `pct set` carries the digest of the configuration the changes were worked
+  out from, so a guest changed in the meantime fails instead of changing. The digest is a concurrency check, not proof
+  of which machine the SSH connection reached: that rests on the SSH client's host list and the lab CA's host
+  certificates, as for `Proxmox.LxcSsh`. A new guest gets them right after the token makes it, from the read that
+  shows it still carries the stack's tag. The stack's `SshClient` is needed only for these: a stack without one plans
+  and changes other guests, and one with bind mounts or devices fails before anything is made. Options the props
+  don't describe (a bind's `mountoptions`, a device's `mode` or `deny-write`) stay, a pending bind's too, never a
+  storage volume's. On a running guest, adding a bind mount or a device applies at once; changing or removing one
+  waits for the restart, as other keys do. Mount points and devices may not nest: Proxmox VE mounts in path order
+  only at start and passes devices in before mounts, so one added to a running guest above another would hide it.
+  Storage names must be storage IDs: a path there would mount the machine's directory as a bind. Accepted
+  (2026-12-12, owner): swapping a running mount for one at a parent path (a volume at `/srv/media` for a bind at
+  `/srv`) mounts the new one at once, hiding the old until the restart step; if another change of that deploy fails,
+  until the next successful deploy restarts the guest. Rare and recoverable, and writes meanwhile land where the
+  props ask, so no machinery for it. Rejected: a root@pam password login for the
+  API (a password where certificates suffice). Open (2026-12-13, engine gap): a guest someone makes at the vmid
+  between the plan and the apply of a create is taken over as if adopted, root's part included. Alchemy checks
+  ownership at plan time for a create and doesn't check again at apply; for an adopted delete-first replacement it
+  admits the guest without handing over what it found, so the provider can't tell the two apart. A provider-side
+  refusal broke adoption; the fix belongs in the engine (admit at apply, and pass the admitted observation on).
+  The same holds, with no race, for a guest declared at an id another one left with `renamedFrom`: Alchemy skips
+  the adoption probe for it, so a guest already at its vmid is taken over at the first deploy. Until the engine
+  probes it, a renamed guest's old id is not used again.
 
 ## Proxy
 

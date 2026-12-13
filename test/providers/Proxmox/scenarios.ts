@@ -42,6 +42,10 @@ export interface Environment {
   readonly outside: ProxmoxNode["Service"];
   /** From now on the token may not see `/vms/<vmid>`: a deeper permission that replaces the inherited one. */
   readonly denyGuest: (vmid: number) => Effect.Effect<void, unknown>;
+  /** From now on the token may only read `/vms/<vmid>` (PVEAuditor there): every change to that guest is refused. */
+  readonly auditGuest: (vmid: number) => Effect.Effect<void, unknown>;
+  /** From now on the token may also administer `/vms/<vmid>` (PVEVMAdmin there, granted without propagation). */
+  readonly adminGuest: (vmid: number) => Effect.Effect<void, unknown>;
   /** From now on the token has no privileges at all. */
   readonly denyAll: Effect.Effect<void, unknown>;
   /** From now on the token has every privilege again. */
@@ -161,6 +165,7 @@ export interface Vmids {
   readonly adoptRestart: number;
   readonly pending: number;
   readonly pendingMounts: number;
+  readonly binds: number;
 }
 
 export type Scenario = keyof Vmids;
@@ -488,7 +493,13 @@ export const scenarios = ({
         expect(volumeB).toBeDefined();
         // Someone mounts /srv/b read-only: an option the props do not describe, which stays.
         const keyB = mountKeyAt(first, "/srv/b");
-        yield* env.outside.update(id, { [keyB]: `${mountAt(first, "/srv/b") ?? ""},ro=1` }, [], []);
+        yield* env.outside.update(
+          id,
+          { [keyB]: `${mountAt(first, "/srv/b") ?? ""},ro=1` },
+          [],
+          [],
+          undefined,
+        );
         yield* env.outside.reboot(id);
         const before = yield* observed(env, vmid);
 
@@ -513,6 +524,73 @@ export const scenarios = ({
         // Proxmox VE keeps the detached volume as an unused disk.
         expect(Record.values(after ?? {})).toContain(volumeA);
         const settled = yield* stack.plan(guest([{ ...b, backup: true }]));
+        expect(actions(settled)).toEqual({ guest: "noop", "guest-restart": "noop" });
+        yield* stack.destroy();
+        const gone = yield* exists(env, vmid);
+        expect(gone).toBe(false);
+      }),
+    { timeout },
+  );
+
+  provider(
+    "binds",
+    "mounts a machine's directory and passes a device in, adds one to a running guest at once, and changes or removes one at a restart",
+    (stack) =>
+      Effect.gen(function* () {
+        const env = yield* environment;
+        const vmid = vmids.binds;
+        const id = { node: env.node, vmid };
+        // Directories every Proxmox VE machine and dev guest has.
+        const srv = { source: "/srv", path: "/mnt/srv" };
+        const opt = { source: "/opt", path: "/mnt/opt", readOnly: true };
+        const tun = { path: "/dev/net/tun" };
+        const guest = (
+          bindMounts: ReadonlyArray<Proxmox.BindMount>,
+          devices: ReadonlyArray<Proxmox.Device>,
+        ) =>
+          Proxmox.Lxc("guest", props(env, vmid, { bindMounts, devices })).pipe(
+            RemovalPolicy.destroy(),
+          );
+        yield* stack.destroy();
+        yield* stack.deploy(guest([srv], [tun]));
+        const first = yield* env.outside.config(id, { current: true });
+        expect(mountAt(first, "/mnt/srv")).toBe("/srv,mp=/mnt/srv");
+        expect(Record.values(first ?? {})).toContain("/dev/net/tun");
+        const before = yield* observed(env, vmid);
+        expect(before.running).toBe(true);
+
+        // A token that may only read the guest changes no bind mount, though root on the machine could.
+        yield* env.auditGuest(vmid);
+        const refused: unknown = yield* Effect.flip(stack.deploy(guest([srv, opt], [tun])));
+        expect(refused).toBeInstanceOf(Proxmox.ProxmoxForbidden);
+        const unchanged = yield* env.outside.config(id, { current: false });
+        expect(mountAt(unchanged, "/mnt/opt")).toBeUndefined();
+
+        // Another bind mount reaches the running guest at once, for a token granted the guest alone.
+        yield* env.adminGuest(vmid);
+        const added = yield* stack.plan(guest([srv, opt], [tun]));
+        expect(actions(added)).toEqual({ guest: "update", "guest-restart": "noop" });
+        yield* stack.deploy(guest([srv, opt], [tun]));
+        yield* env.allowAll;
+        const afterAdd = yield* observed(env, vmid);
+        expect(afterAdd.pid).toBe(before.pid);
+        const running = yield* env.outside.config(id, { current: true });
+        expect(mountAt(running, "/mnt/opt")).toBe("/opt,mp=/mnt/opt,ro=1");
+
+        // Making one read-only, and taking the device away, wait for the restart step.
+        const changed = [{ ...srv, readOnly: true }, opt];
+        const restart = yield* stack.plan(guest(changed, []));
+        expect(actions(restart)).toEqual({ guest: "update", "guest-restart": "update" });
+        yield* stack.deploy(guest(changed, []));
+        const afterRestart = yield* observed(env, vmid);
+        expect(afterRestart.pid).not.toBe(before.pid);
+        const restarted = yield* env.outside.config(id, { current: true });
+        expect(mountAt(restarted, "/mnt/srv")).toBe("/srv,mp=/mnt/srv,ro=1");
+        expect(Record.values(restarted ?? {})).not.toContain("/dev/net/tun");
+        const waiting = yield* env.outside.pending(id);
+        expect(waiting).toEqual([]);
+
+        const settled = yield* stack.plan(guest(changed, []));
         expect(actions(settled)).toEqual({ guest: "noop", "guest-restart": "noop" });
         yield* stack.destroy();
         const gone = yield* exists(env, vmid);
@@ -575,6 +653,7 @@ export const scenarios = ({
           { mp0: Str.replace("mp=/srv/a", "mp=/srv/b")(mount) },
           [],
           [],
+          undefined,
         );
         const waiting = yield* env.outside.pending(id);
         expect(Arr.map(waiting, (item) => item.key)).toEqual(["mp0"]);
@@ -588,7 +667,7 @@ export const scenarios = ({
           "guest",
           props(env, vmid, { mountPoints: [{ path: "/srv/b", storage: "local-lvm", size: 2 }] }),
         ).pipe(RemovalPolicy.destroy());
-        yield* env.outside.update(id, { features: "nesting=1" }, [], []);
+        yield* env.outside.update(id, { features: "nesting=1" }, [], [], undefined);
         const feature = yield* env.outside.pending(id);
         expect(Arr.map(feature, (item) => item.key)).toEqual(["features"]);
         yield* stack.deploy(guest);
@@ -603,11 +682,11 @@ export const scenarios = ({
         const volume = volumeAt(kept, "/srv/b");
         const key = mountKeyAt(kept, "/srv/b");
         const moved = Str.replace("mp=/srv/b", "mp=/srv/c")(mountAt(kept, "/srv/b") ?? "");
-        yield* env.outside.update(id, { [key]: moved }, [], []);
+        yield* env.outside.update(id, { [key]: moved }, [], [], undefined);
         yield* stack.deploy(guest);
         const afterMove = yield* env.outside.pending(id);
         expect(afterMove).toEqual([]);
-        yield* env.outside.update(id, {}, [key], []);
+        yield* env.outside.update(id, {}, [key], [], undefined);
         yield* stack.deploy(guest);
         const afterDetach = yield* env.outside.pending(id);
         expect(afterDetach).toEqual([]);
@@ -644,7 +723,7 @@ export const scenarios = ({
 
         // Someone moves /srv/a's volume onto /srv/b, pending: the deploy takes it back and keeps /srv/b's.
         const onto = Str.replace("mp=/srv/a", "mp=/srv/b")(mountAt(first, "/srv/a") ?? "");
-        yield* env.outside.update(id, { [keyA]: onto }, [], []);
+        yield* env.outside.update(id, { [keyA]: onto }, [], [], undefined);
         yield* stack.deploy(guest([a, b]));
         const afterOnto = yield* env.outside.pending(id);
         expect(afterOnto).toEqual([]);
@@ -657,7 +736,7 @@ export const scenarios = ({
 
         // Someone moves /srv/b's volume away, pending, while the props grow it and back it up: one deploy does all.
         const away = Str.replace("mp=/srv/b", "mp=/srv/c")(mountAt(restarted, "/srv/b") ?? "");
-        yield* env.outside.update(id, { [keyB]: away }, [], []);
+        yield* env.outside.update(id, { [keyB]: away }, [], [], undefined);
         const grown = [a, { ...b, size: 2, backup: true }];
         yield* stack.deploy(guest(grown));
         const settled = yield* stack.plan(guest(grown));
@@ -669,7 +748,13 @@ export const scenarios = ({
         expect(mountAt(last, "/srv/b")).toContain("backup=1");
 
         // Someone mounts /srv/a read-only, pending: an option the props do not describe, which the deploy keeps.
-        yield* env.outside.update(id, { [keyA]: `${mountAt(last, "/srv/a") ?? ""},ro=1` }, [], []);
+        yield* env.outside.update(
+          id,
+          { [keyA]: `${mountAt(last, "/srv/a") ?? ""},ro=1` },
+          [],
+          [],
+          undefined,
+        );
         yield* stack.deploy(guest(grown));
         const readOnly = yield* env.outside.pending(id);
         expect(Arr.map(readOnly, (item) => item.key)).toEqual([keyA]);

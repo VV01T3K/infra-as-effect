@@ -13,6 +13,8 @@ import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
+import { CertificateAuthority } from "../../../src/lib/Ssh/CertificateAuthority.ts";
+import { makeIdentity, SshClient } from "../../../src/lib/Ssh/SshClient.ts";
 import { tags } from "../../../src/providers/Proxmox/Config.ts";
 import * as ProxmoxLxc from "../../../src/providers/Proxmox/index.ts";
 import { LiveNode } from "../../../src/providers/Proxmox/Live.ts";
@@ -35,6 +37,8 @@ interface Stage {
   readonly none: Token;
   /** The token the stack's provider calls with. */
   readonly current: Ref.Ref<Token>;
+  /** Root on the node over SSH, with the run's certificates: what bind mounts and devices are set with. */
+  readonly ssh: SshClient["Service"];
 }
 
 /** The scenarios each check-stage test file runs: the slow mount scenarios, and the rest. */
@@ -49,7 +53,7 @@ const parts = {
     "privileges",
     "adoptRestart",
   ],
-  mounts: ["mounts", "pending", "pendingMounts"],
+  mounts: ["mounts", "pending", "pendingMounts", "binds"],
 } as const;
 
 /**
@@ -68,6 +72,7 @@ const vmids: { readonly [K in (typeof parts)[keyof typeof parts][number]]: numbe
   adoptRestart: 209,
   pending: 210,
   pendingMounts: 211,
+  binds: 212,
 };
 
 /** Registers the tests of `part` against a check stage of the file's own. */
@@ -95,6 +100,7 @@ export const checkScenarios = (part: keyof typeof parts) => {
       FetchHttpClient.RequestInit,
       Deferred.await(stageReady).pipe(Effect.map((stage) => Check.requestInit(stage.pve))),
     ),
+    Layer.effect(SshClient, Deferred.await(stageReady).pipe(Effect.map((stage) => stage.ssh))),
   );
 
   const { test, beforeAll } = Test.make({
@@ -117,7 +123,13 @@ export const checkScenarios = (part: keyof typeof parts) => {
       const pve = yield* Check.stage(`lxc-check-${part}`);
       const root: Token = { tokenId: Redacted.make(pve.tokenId), tokenSecret: pve.tokenSecret };
       const http = yield* HttpClient.HttpClient;
-      const stage = { pve, root, http, current: yield* Ref.make(root) };
+      const authority = yield* CertificateAuthority.makeLocal;
+      const reach = yield* pve.trust(authority);
+      const identity = yield* makeIdentity({ principals: ["root"], validity: "2 hours" }).pipe(
+        Effect.provideService(CertificateAuthority, authority),
+      );
+      const ssh = yield* SshClient.make({ identity, user: "root", ...reach });
+      const stage = { pve, root, http, ssh, current: yield* Ref.make(root) };
       const makeToken = Effect.fnUntraced(function* (name: string) {
         const token = yield* asRoot(stage)(
           Access.postAccessUsersByUseridTokenByTokenid({
@@ -147,6 +159,7 @@ export const checkScenarios = (part: keyof typeof parts) => {
         Effect.map((context) => Context.get(context, ProxmoxNode)),
         Effect.provideService(Proxmox.Credentials, credentials(ready, Effect.succeed(root))),
         Effect.provideService(FetchHttpClient.RequestInit, Check.requestInit(pve)),
+        Effect.provideService(SshClient, ssh),
       );
       const guest = (vmid: number) => ({ node: pve.node, vmid });
 
@@ -179,6 +192,23 @@ export const checkScenarios = (part: keyof typeof parts) => {
             Access.putAccessAcl({
               path: `/vms/${vmid}`,
               roles: "NoAccess",
+              tokens: Redacted.value(limited.tokenId),
+            }),
+          ).pipe(Effect.andThen(Ref.set(ready.current, limited))),
+        auditGuest: (vmid) =>
+          asRoot(ready)(
+            Access.putAccessAcl({
+              path: `/vms/${vmid}`,
+              roles: "PVEAuditor",
+              tokens: Redacted.value(limited.tokenId),
+            }),
+          ).pipe(Effect.andThen(Ref.set(ready.current, limited))),
+        adminGuest: (vmid) =>
+          asRoot(ready)(
+            Access.putAccessAcl({
+              path: `/vms/${vmid}`,
+              roles: "PVEVMAdmin",
+              propagate: 0,
               tokens: Redacted.value(limited.tokenId),
             }),
           ).pipe(Effect.andThen(Ref.set(ready.current, limited))),
