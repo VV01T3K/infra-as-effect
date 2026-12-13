@@ -1,4 +1,5 @@
 export * from "./Credentials.ts";
+export * from "./DevicePort.ts";
 export * from "./Errors.ts";
 export * as Fake from "./Fake.ts";
 export * from "./FirewallPolicy.ts";

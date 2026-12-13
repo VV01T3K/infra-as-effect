@@ -1,13 +1,20 @@
 import * as Arr from "effect/Array";
 // An in-memory UniFi router with the rules the resources depend on: unique names, VLANs and MACs; one zone per
-// network; built-in objects kept; a zone in use kept. Behind the local providers and test/providers/UniFi/Stub.ts.
+// network; built-in objects kept; a zone in use kept; a device's port overrides only for its ports. Behind the local providers and test/providers/UniFi/Stub.ts.
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Num from "effect/Number";
 import * as Option from "effect/Option";
 import * as Str from "effect/String";
-import type { ClientSpec, NetworkSpec, PolicySpec, Stored, ZoneSpec } from "./Router.ts";
+import type {
+  ClientSpec,
+  NetworkSpec,
+  PolicySpec,
+  PortSettings,
+  Stored,
+  ZoneSpec,
+} from "./Router.ts";
 
-export type Kind = "networks" | "zones" | "policies" | "clients";
+export type Kind = "networks" | "zones" | "policies" | "clients" | "devices";
 
 /** Why the fake refused a call, as the real router's answer would say it. */
 export interface Refusal {
@@ -33,11 +40,39 @@ export interface Table<Spec> {
   readonly remove: (id: string) => Outcome<void>;
 }
 
+/** A device the router manages: a switch, or the gateway itself. */
+export interface Device {
+  readonly id: string;
+  /** Lowercase. */
+  readonly mac: string;
+  /** How many ports it has, numbered from 1. */
+  readonly ports: number;
+  /** The overrides of its ports, by port number; a port without one has every default. */
+  readonly overrides: ReadonlyMap<number, PortSettings>;
+}
+
+/** The devices the router manages. There is no call per port: the classic API writes a device's whole list. */
+export interface Devices {
+  /** A device the router adopts, with `ports` ports and no overrides. */
+  readonly add: (mac: string, ports: number) => Device;
+  readonly list: () => Outcome<ReadonlyArray<Device>>;
+  readonly get: (mac: string) => Outcome<Device>;
+  /**
+   * Sets every override of the device: a port left out loses its own. Only overrides that change are checked: one
+   * sent back as the router has it stays, even when it names a network deleted since.
+   */
+  readonly setOverrides: (
+    mac: string,
+    overrides: ReadonlyMap<number, PortSettings>,
+  ) => Outcome<Device>;
+}
+
 export interface FakeRouter {
   readonly networks: Table<NetworkSpec>;
   readonly zones: Table<ZoneSpec>;
   readonly policies: Table<PolicySpec>;
   readonly clients: Table<ClientSpec>;
+  readonly devices: Devices;
 }
 
 /** The built-in zones a new router has, by name. `Internal` holds the default network. */
@@ -52,6 +87,15 @@ interface Rules<Spec> {
   readonly saved: (stored: Stored<Spec>, created: boolean) => void;
   readonly removed: (current: Stored<Spec>) => void;
 }
+
+/** Whether two overrides of a port say the same. */
+const unchanged = (before: PortSettings | undefined, after: PortSettings) =>
+  before !== undefined &&
+  before.name === after.name &&
+  before.nativeNetworkId === after.nativeNetworkId &&
+  before.forward === after.forward &&
+  before.taggedVlanMgmt === after.taggedVlanMgmt &&
+  before.settingPreference === after.settingPreference;
 
 const always = () => ok(undefined);
 const nothing = () => undefined;
@@ -233,10 +277,47 @@ export const make = (): FakeRouter => {
     removed: nothing,
   });
 
+  const devices = new Map<string, Device>();
+  const deviceTable: Devices = {
+    add: (mac, ports) => {
+      const device: Device = {
+        id: newId(),
+        mac: Str.toLowerCase(mac),
+        ports,
+        overrides: new Map(),
+      };
+      devices.set(device.mac, device);
+      return device;
+    },
+    list: () => ok([...devices.values()]),
+    get: (mac) => {
+      const device = devices.get(mac);
+      return device === undefined ? refuse("NotFound", "api.err.UnknownDevice") : ok(device);
+    },
+    setOverrides: (mac, overrides) => {
+      const device = devices.get(mac);
+      if (device === undefined) return refuse("NotFound", "api.err.UnknownDevice");
+      for (const [index, settings] of overrides) {
+        if (!Number.isInteger(index) || index < 1 || index > device.ports) {
+          return refuse("BadRequest", `device ${mac} has no port ${index}`);
+        }
+        if (unchanged(device.overrides.get(index), settings)) continue;
+        const network = settings.nativeNetworkId;
+        if (network !== undefined && !networks.has(network)) {
+          return refuse("BadRequest", `no network ${network}`);
+        }
+      }
+      const updated: Device = { ...device, overrides: new Map(overrides) };
+      devices.set(mac, updated);
+      return ok(updated);
+    },
+  };
+
   return {
     networks: networkTable,
     zones: zoneTable,
     policies: policyTable,
     clients: clientTable,
+    devices: deviceTable,
   };
 };

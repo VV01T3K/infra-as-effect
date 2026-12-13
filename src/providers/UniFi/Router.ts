@@ -69,6 +69,67 @@ export interface ClientSpec {
   readonly networkId: string | undefined;
 }
 
+/** A switch port's settings: what the device's override for the port says. */
+export interface PortSpec {
+  /** Empty: no name. */
+  readonly name: string;
+  /** The untagged network, by id. */
+  readonly nativeNetworkId: string;
+  /** The networks it also carries, tagged: every one, none, a chosen few (`customize`), or the port is off. */
+  readonly forward: "all" | "native" | "customize" | "disabled";
+  /** Whether tagged traffic of networks made later is let through (`auto`) or not (`block_all`). */
+  readonly taggedVlanMgmt: "auto" | "block_all";
+  /** The router's `setting_preference`: its own choice of the port's link settings, or the ones set by hand. */
+  readonly settingPreference: "auto" | "manual";
+}
+
+/**
+ * A port's settings as the router has them: each `undefined` when the override doesn't say it (the router's default
+ * then), and as a string, since a router may hold a value no spec has.
+ */
+export type PortSettings = { readonly [K in keyof PortSpec]?: string | undefined };
+
+/** Whether a port's settings are what `spec` says. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- a plain predicate of two values, no data-first form.
+export const isPort = (settings: PortSettings | undefined, spec: PortSpec) =>
+  settings !== undefined &&
+  settings.name === spec.name &&
+  settings.nativeNetworkId === spec.nativeNetworkId &&
+  settings.forward === spec.forward &&
+  settings.taggedVlanMgmt === spec.taggedVlanMgmt &&
+  settings.settingPreference === spec.settingPreference;
+
+/** One port of a device the router manages (a switch, or the gateway's own ports). */
+export interface StoredPort {
+  /** The device's MAC address, lowercase. */
+  readonly device: string;
+  /** From 1, as the device's port table numbers its ports. */
+  readonly index: number;
+  /** `undefined`: the router has no override for the port, so it has every default. */
+  readonly settings: PortSettings | undefined;
+}
+
+/**
+ * The ports of the devices the router manages. A port is never made or deleted: it is there while its device is.
+ * There is no call per port: a write reads the device and writes its whole list of overrides back.
+ */
+export interface Ports {
+  /** The port; `undefined`: the router manages no such device, or it has no such port. */
+  readonly read: (
+    device: string,
+    index: number,
+  ) => Effect.Effect<StoredPort | undefined, RouterError>;
+  /**
+   * Writes the fields of `spec` into the port's override; the device's other ports, and the port's settings the spec
+   * has no field for, stay as the router has them. Returns once the device has taken the change.
+   */
+  readonly write: (
+    device: string,
+    index: number,
+    spec: PortSpec,
+  ) => Effect.Effect<StoredPort, RouterError>;
+}
+
 /** An object as the router has it. */
 export type Stored<Spec> = Spec & {
   readonly id: string;
@@ -97,5 +158,6 @@ export class Router extends Context.Service<
      * fixed address is an update.
      */
     readonly clients: Omit<Collection<ClientSpec>, "remove">;
+    readonly ports: Ports;
   }
 >()("infra-as-effect/providers/UniFi/Router") {}

@@ -1,6 +1,7 @@
 import * as ProviderLayer from "alchemy/Local/ProviderLayer";
 import * as Provider from "alchemy/Provider";
 import * as Layer from "effect/Layer";
+import { DevicePort, DevicePortProvider } from "./DevicePort.ts";
 import { FirewallPolicy, FirewallPolicyProvider } from "./FirewallPolicy.ts";
 import { FirewallZone, FirewallZoneProvider } from "./FirewallZone.ts";
 import { FixedClient, FixedClientProvider } from "./FixedClient.ts";
@@ -23,6 +24,8 @@ const livePolicy = live(FirewallPolicyProvider);
 const localPolicy = local(FirewallPolicyProvider);
 const liveClient = live(FixedClientProvider);
 const localClient = local(FixedClientProvider);
+const livePort = live(DevicePortProvider);
+const localPort = local(DevicePortProvider);
 
 /**
  * Registers the UniFi providers: `alchemy deploy` calls the router the stack's `Credentials` name; `alchemy dev`
@@ -31,7 +34,7 @@ const localClient = local(FixedClientProvider);
 export const providers = () =>
   Layer.effect(
     Providers,
-    Provider.collection([Network, FirewallZone, FirewallPolicy, FixedClient]),
+    Provider.collection([Network, FirewallZone, FirewallPolicy, FixedClient, DevicePort]),
   ).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -39,6 +42,7 @@ export const providers = () =>
         ProviderLayer.dual(FirewallZone, { live: () => liveZone, local: () => localZone }),
         ProviderLayer.dual(FirewallPolicy, { live: () => livePolicy, local: () => localPolicy }),
         ProviderLayer.dual(FixedClient, { live: () => liveClient, local: () => localClient }),
+        ProviderLayer.dual(DevicePort, { live: () => livePort, local: () => localPort }),
       ),
     ),
   );

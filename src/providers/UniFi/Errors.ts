@@ -99,6 +99,32 @@ export class ReferenceNotFound extends Schema.TaggedError<
   }
 }
 
+/** The router manages no device with the MAC address, or the device has no port with that number. */
+export class PortNotFound extends Schema.TaggedError<
+  PortNotFound,
+  { readonly brand: unique symbol }
+>()("PortNotFound", {
+  device: Schema.String,
+  index: Schema.Int,
+}) {
+  override get message(): string {
+    return `the router has no port ${this.index} on a device ${this.device} (is the device adopted?)`;
+  }
+}
+
+/** A port the stack doesn't have and didn't take over: only an adopted one is written. */
+export class PortNotAdopted extends Schema.TaggedError<
+  PortNotAdopted,
+  { readonly brand: unique symbol }
+>()("PortNotAdopted", {
+  device: Schema.String,
+  index: Schema.Int,
+}) {
+  override get message(): string {
+    return `port ${this.index} of device ${this.device} was not taken over: deploy it with adopt; a resource on an id a rename gave up is never asked, so give it a new id`;
+  }
+}
+
 /**
  * The change needs a new object, and the resource does not allow replacement: the old one would be deleted (a
  * network or a zone with everything that uses it). Raised while planning, before anything changes.

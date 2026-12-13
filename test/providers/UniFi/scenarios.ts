@@ -7,6 +7,7 @@ import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import { DestroyError } from "alchemy/Apply";
 import * as Output from "alchemy/Output";
 import * as Plan from "alchemy/Plan";
+import { renamedFrom } from "alchemy/Rename";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -207,6 +208,78 @@ const printer = (mac: string, allowReplacement?: boolean) =>
     address: "192.168.1.50",
     network: "Default",
     ...(allowReplacement === undefined ? {} : { allowReplacement }),
+  });
+
+/** A switch with five ports, for the port scenarios. */
+const switchMac = "aa:bb:cc:00:01:00";
+
+const portOf = (fake: UniFi.Fake.FakeRouter, index: number) => {
+  const device = fake.devices.get(switchMac);
+  return device.ok ? device.value.overrides.get(index) : undefined;
+};
+
+/** A network made with the ports, and two ports: one on it, one on the default network. */
+const switchPorts = (
+  options: {
+    readonly name?: string;
+    readonly deskIndex?: number;
+    /** Put the desk port on a network made in the same deploy, so its props are unresolved while planning. */
+    readonly deskOnNew?: boolean;
+    /**
+     * Take the desk port's number from a network made in the same deploy (its VLAN less 45), so the port itself is
+     * unknown while planning.
+     */
+    readonly deskIndexFromVlan?: number;
+    readonly missing?: { readonly device?: string; readonly index?: number };
+    readonly deskForward?: "all" | "native";
+    /** Rename the desk port's resource to `office`, and give its old id to a new resource for this port. */
+    readonly reuseDesk?: number;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const net = yield* UniFi.Network("ports-net", {
+      name: "Ports",
+      vlan: 45,
+      address: "10.45.0.1/24",
+    });
+    yield* UniFi.DevicePort("uplink", {
+      device: "AA:BB:CC:00:01:00",
+      index: 3,
+      name: options.name ?? "torus",
+      network: net.name,
+    });
+    const deskNetwork =
+      options.deskOnNew === true
+        ? (yield* UniFi.Network("desk-net", { name: "Desk", vlan: 46, address: "10.46.0.1/24" }))
+            .name
+        : "Default";
+    const deskIndex =
+      options.deskIndexFromVlan === undefined
+        ? (options.missing?.index ?? options.deskIndex ?? 4)
+        : (yield* UniFi.Network("index-net", {
+            name: "Index",
+            vlan: options.deskIndexFromVlan,
+            address: `10.${options.deskIndexFromVlan}.0.1/24`,
+          })).vlan.pipe(Output.map((vlan) => vlan - 45));
+    const desk = UniFi.DevicePort(options.reuseDesk === undefined ? "desk" : "office", {
+      device: options.missing?.device ?? switchMac,
+      index: deskIndex,
+      name: "desk",
+      network: deskNetwork,
+      forward: options.deskForward ?? "native",
+      taggedVlanMgmt: "block_all",
+      settingPreference: "manual",
+    });
+    yield* options.reuseDesk === undefined ? desk : desk.pipe(renamedFrom("desk"));
+    if (options.reuseDesk !== undefined) {
+      yield* UniFi.DevicePort("desk", {
+        device: switchMac,
+        index: options.reuseDesk,
+        name: "reused",
+        network: "Default",
+      });
+    }
+    return net;
   });
 
 export const scenarios = ({
@@ -778,6 +851,165 @@ export const scenarios = ({
         expect(made.id).not.toBe(deployed.id);
         expect(networkNamed(router, "Vanishing")?.id).toBe(made.id);
 
+        yield* stack.destroy();
+      }),
+    { timeout },
+  );
+
+  test.provider(
+    "sets switch ports when adopted, keeps the device's other ports, repairs drift, and leaves ports as they are when removed",
+    (stack) =>
+      Effect.gen(function* () {
+        const router = yield* fake;
+        yield* stack.destroy();
+        router.devices.add(switchMac, 5);
+        // Set by hand before: another port's settings, which no resource here names.
+        const other = { name: "printer", forward: "all" };
+        expect(router.devices.setOverrides(switchMac, new Map([[2, other]])).ok).toBe(true);
+
+        // A port the router doesn't have fails the first deploy, also checked only then (its network is new): nothing
+        // is taken over, and the stack still goes.
+        const firstMissing: unknown = yield* Effect.flip(
+          stack.deploy(switchPorts({ missing: { index: 9 }, deskOnNew: true }).pipe(adopt(true))),
+        );
+        expect(firstMissing).toBeInstanceOf(UniFi.PortNotFound);
+        yield* stack.destroy();
+        expect(networkNamed(router, "Ports")).toBeUndefined();
+        expect(networkNamed(router, "Desk")).toBeUndefined();
+        // The same for a port number that can't be one.
+        const invalidIndex: unknown = yield* Effect.flip(
+          stack.deploy(switchPorts({ missing: { index: 0 }, deskOnNew: true }).pipe(adopt(true))),
+        );
+        expect(invalidIndex).toBeInstanceOf(UniFi.InvalidUniFiProps);
+        yield* stack.destroy();
+        expect(networkNamed(router, "Desk")).toBeUndefined();
+        // `uplink` was taken over and written: its port keeps that. Back to the hand-set ports alone.
+        expect(router.devices.setOverrides(switchMac, new Map([[2, other]])).ok).toBe(true);
+
+        // A port is always there: taken over only when adopted.
+        const refused: unknown = yield* Effect.flip(stack.deploy(switchPorts()));
+        expect(refused).toBeInstanceOf(OwnedBySomeoneElse);
+        expect(portOf(router, 3)).toBeUndefined();
+
+        const net = yield* stack.deploy(switchPorts().pipe(adopt(true)));
+        expect(portOf(router, 2)).toEqual(other);
+        expect(portOf(router, 3)).toEqual({
+          name: "torus",
+          nativeNetworkId: net.id,
+          forward: "all",
+          taggedVlanMgmt: "auto",
+          settingPreference: "auto",
+        });
+        expect(portOf(router, 4)).toEqual({
+          name: "desk",
+          nativeNetworkId: networkNamed(router, "Default")?.id,
+          forward: "native",
+          taggedVlanMgmt: "block_all",
+          settingPreference: "manual",
+        });
+        const again = yield* stack.plan(switchPorts());
+        expect(unchanged(again)).toEqual(["noop"]);
+
+        // Changed by hand: the plan sees it, the deploy puts it back.
+        const device = value(router.devices.get(switchMac));
+        const overrides = new Map(device.overrides);
+        overrides.set(3, { ...overrides.get(3), forward: "disabled" });
+        expect(router.devices.setOverrides(switchMac, overrides).ok).toBe(true);
+        const drifted = yield* stack.plan(switchPorts());
+        expect(actions(drifted)).toMatchObject({ uplink: "update", desk: "noop" });
+        yield* stack.deploy(switchPorts());
+        expect(portOf(router, 3)?.forward).toBe("all");
+
+        // A port not known while planning is a replacement: another one is taken over only when adopted...
+        const unknownPort = yield* stack.plan(switchPorts({ deskIndexFromVlan: 50 }));
+        expect(actions(unknownPort)).toMatchObject({ "index-net": "create", desk: "replace" });
+        const elsewhere: unknown = yield* Effect.flip(
+          stack.deploy(switchPorts({ deskIndexFromVlan: 50 })),
+        );
+        expect(elsewhere).toBeInstanceOf(OwnedBySomeoneElse);
+        expect(portOf(router, 5)).toBeUndefined();
+        // ...and so is the same one: the plan couldn't tell.
+        const same: unknown = yield* Effect.flip(
+          stack.deploy(switchPorts({ deskIndexFromVlan: 49 })),
+        );
+        expect(same).toBeInstanceOf(OwnedBySomeoneElse);
+        yield* stack.deploy(switchPorts({ deskIndexFromVlan: 49 }).pipe(adopt(true)));
+        expect(portOf(router, 4)?.name).toBe("desk");
+        yield* stack.deploy(switchPorts());
+
+        // A rename is an update. Another port number is another port, there already: taken over only when
+        // adopted, and the old one keeps its settings.
+        const moving = yield* stack.plan(switchPorts({ name: "kestrel", deskIndex: 5 }));
+        expect(actions(moving)).toMatchObject({ uplink: "update", desk: "replace" });
+        // Known before the rest of the props: still another port, whatever else is unresolved.
+        const movingOnNew = yield* stack.plan(switchPorts({ deskIndex: 5, deskOnNew: true }));
+        expect(actions(movingOnNew)).toMatchObject({ "desk-net": "create", desk: "replace" });
+        const moved: unknown = yield* Effect.flip(
+          stack.deploy(switchPorts({ name: "kestrel", deskIndex: 5 })),
+        );
+        expect(moved).toBeInstanceOf(OwnedBySomeoneElse);
+        expect(portOf(router, 5)).toBeUndefined();
+        yield* stack.deploy(switchPorts({ name: "kestrel", deskIndex: 5 }).pipe(adopt(true)));
+        expect(portOf(router, 3)?.name).toBe("kestrel");
+        expect(portOf(router, 4)?.name).toBe("desk");
+        expect(portOf(router, 5)).toMatchObject({ name: "desk", forward: "native" });
+        expect(portOf(router, 2)).toEqual(other);
+
+        // Changed by hand to what the props now say: nothing to write, but the state's settings are new.
+        const forwarded = new Map(value(router.devices.get(switchMac)).overrides);
+        forwarded.set(5, { ...forwarded.get(5), forward: "all" });
+        expect(router.devices.setOverrides(switchMac, forwarded).ok).toBe(true);
+        const catchingUp = yield* stack.plan(
+          switchPorts({ name: "kestrel", deskIndex: 5, deskForward: "all" }),
+        );
+        expect(actions(catchingUp)).toMatchObject({ uplink: "noop", desk: "update" });
+        yield* stack.deploy(switchPorts({ name: "kestrel", deskIndex: 5, deskForward: "all" }));
+        const caughtUp = yield* stack.plan(
+          switchPorts({ name: "kestrel", deskIndex: 5, deskForward: "all" }),
+        );
+        expect(unchanged(caughtUp)).toEqual(["noop"]);
+        forwarded.set(5, { ...forwarded.get(5), forward: "native" });
+        expect(router.devices.setOverrides(switchMac, forwarded).ok).toBe(true);
+
+        const relabelled = new Map(value(router.devices.get(switchMac)).overrides);
+        relabelled.set(3, { ...relabelled.get(3), name: "camera" });
+        expect(router.devices.setOverrides(switchMac, relabelled).ok).toBe(true);
+        const renaming = yield* stack.plan(switchPorts({ name: "camera", deskIndex: 5 }));
+        expect(actions(renaming)).toMatchObject({ uplink: "update" });
+        yield* stack.deploy(switchPorts({ name: "camera", deskIndex: 5 }));
+        const settled = yield* stack.plan(switchPorts({ name: "camera", deskIndex: 5 }));
+        expect(unchanged(settled)).toEqual(["noop"]);
+
+        // A port or a device the router doesn't have fails the plan.
+        const noPort: unknown = yield* Effect.flip(
+          stack.plan(switchPorts({ missing: { index: 9 } })),
+        );
+        expect(noPort).toBeInstanceOf(UniFi.PortNotFound);
+        const noDevice: unknown = yield* Effect.flip(
+          stack.plan(switchPorts({ missing: { device: "aa:bb:cc:00:01:ff" } })),
+        );
+        expect(noDevice).toBeInstanceOf(UniFi.PortNotFound);
+
+        // Removed: the ports keep their settings, port 3 the network deleted with the stack.
+        yield* stack.destroy();
+        expect(portOf(router, 3)?.name).toBe("camera");
+        expect(portOf(router, 5)?.name).toBe("desk");
+
+        // Another port written while port 3 names the deleted network: port 3 goes back as it is.
+        const another = new Map(value(router.devices.get(switchMac)).overrides);
+        another.set(5, { ...another.get(5), name: "spare" });
+        expect(router.devices.setOverrides(switchMac, another).ok).toBe(true);
+
+        // Made again: writing a port sends that one back as it is.
+        yield* stack.deploy(switchPorts({ deskIndex: 5 }).pipe(adopt(true)));
+        expect(portOf(router, 3)?.nativeNetworkId).toBe(networkNamed(router, "Ports")?.id);
+
+        // An id a rename gave up is made again without asking `read`, adopt or not: it writes no port.
+        const reused: unknown = yield* Effect.flip(
+          stack.deploy(switchPorts({ deskIndex: 5, reuseDesk: 1 }).pipe(adopt(true))),
+        );
+        expect(reused).toBeInstanceOf(UniFi.PortNotAdopted);
+        expect(portOf(router, 1)).toBeUndefined();
         yield* stack.destroy();
       }),
     { timeout },

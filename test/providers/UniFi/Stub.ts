@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
@@ -14,6 +15,7 @@ import type {
   ClientSpec,
   NetworkSpec,
   PolicySpec,
+  PortSettings,
   Stored,
   ZoneSpec,
 } from "../../../src/providers/UniFi/Router.ts";
@@ -69,6 +71,15 @@ export interface Stub {
   readonly disabledPolicies: Set<string>;
   /** Answers the next `count` Integration API requests with 503, as a router that is busy restarting. */
   readonly unavailable: (count: number) => void;
+  /**
+   * The fields of each port override the in-memory router has no setting for (PoE, speed, ...), by `<mac>/<port>`:
+   * kept from the last write, as the router keeps what it is sent.
+   */
+  readonly portExtras: Map<string, Readonly<Record<string, unknown>>>;
+  /** The devices, by MAC, whose port numbers the stub sends as strings of digits. */
+  readonly textIndices: Set<string>;
+  /** The devices, by MAC, that answer a write and keep nothing of it. */
+  readonly forgetful: Set<string>;
 }
 
 const siteId = "88f7af54-98f8-306a-a1c7-c9349722b1f6";
@@ -136,6 +147,9 @@ const ClientBody = Schema.Struct({
   use_fixedip: Schema.optional(Schema.Boolean),
   fixed_ip: Schema.optional(Schema.String),
   network_id: Schema.optional(Schema.String),
+});
+const DeviceBody = Schema.Struct({
+  port_overrides: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
 });
 const LoginBody = Schema.Struct({ username: Schema.String, password: Schema.String });
 
@@ -322,6 +336,81 @@ const clientOf = (body: typeof ClientBody.Type): ClientSpec | undefined => {
   };
 };
 
+/** The override fields of a port the in-memory router keeps, by their classic API names. */
+const portFields = [
+  "name",
+  "native_networkconf_id",
+  "forward",
+  "tagged_vlan_mgmt",
+  "setting_preference",
+];
+
+/** `{ field: value }`, or nothing for no value. */
+const field = (name: string, value: string | undefined) =>
+  value === undefined ? {} : { [name]: value };
+
+/** A device as `stat/device` shows it, its overrides with what else they hold. */
+const deviceJson = (
+  device: Fake.Device,
+  state: number,
+  extras: ReadonlyMap<string, Readonly<Record<string, unknown>>>,
+  /** Port numbers as strings of digits, as some controllers send them. */
+  textIndices: boolean,
+) => ({
+  _id: device.id,
+  mac: device.mac,
+  type: "usw",
+  state,
+  port_table: Arr.makeBy(device.ports, (index) => ({
+    port_idx: textIndices ? String(index + 1) : index + 1,
+    up: true,
+  })),
+  port_overrides: Arr.map([...device.overrides], ([index, settings]) => ({
+    ...extras.get(`${device.mac}/${index}`),
+    port_idx: textIndices ? String(index) : index,
+    ...field("name", settings.name),
+    ...field(
+      "native_networkconf_id",
+      settings.nativeNetworkId === undefined
+        ? undefined
+        : classicNetworkId(settings.nativeNetworkId),
+    ),
+    ...field("forward", settings.forward),
+    ...field("tagged_vlan_mgmt", settings.taggedVlanMgmt),
+    ...field("setting_preference", settings.settingPreference),
+  })),
+});
+
+/**
+ * A port override the PUT sends: its settings, and what else it holds. `undefined` when it has no port number, or
+ * names a network the classic API has no such id for.
+ */
+const overrideOf = (override: Readonly<Record<string, unknown>>) => {
+  const { port_idx: sent, ...rest } = override;
+  const index =
+    typeof sent === "number"
+      ? sent
+      : typeof sent === "string" && /^\d+$/.test(sent)
+        ? Number(sent)
+        : undefined;
+  if (index === undefined) return undefined;
+  const text = (name: string) => {
+    const value = rest[name];
+    return typeof value === "string" ? value : undefined;
+  };
+  const network = text("native_networkconf_id");
+  if (network !== undefined && !Str.startsWith("classic-")(network)) return undefined;
+  const settings: PortSettings = {
+    name: text("name"),
+    nativeNetworkId: network === undefined ? undefined : Str.slice("classic-".length)(network),
+    forward: text("forward"),
+    taggedVlanMgmt: text("tagged_vlan_mgmt"),
+    settingPreference: text("setting_preference"),
+  };
+  const extras = Record.filter(rest, (_, name) => !Arr.contains(portFields, name));
+  return { index, settings, extras };
+};
+
 const statusCodes = { Forbidden: 403, NotFound: 404, Conflict: 409, BadRequest: 400 } as const;
 
 /** The Integration API's error answer. */
@@ -385,6 +474,10 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
   const sessions = new Map<string, string>();
   const requests: Array<string> = [];
   const disabledPolicies = new Set<string>();
+  const portExtras = new Map<string, Readonly<Record<string, unknown>>>();
+  const textIndices = new Set<string>();
+  const forgetful = new Set<string>();
+  const provisioning = new Set<string>();
   let unavailable = 0;
 
   const withZone = (network: Stored<NetworkSpec>) =>
@@ -421,9 +514,10 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
         },
       );
     }
-    const classicRest = `/proxy/network/api/s/${site}/rest/`;
+    const classicBase = `/proxy/network/api/s/${site}/`;
+    const classicRest = `${classicBase}rest/`;
     const classicPrefix = `${classicRest}user`;
-    if (Str.startsWith(classicRest)(path)) {
+    if (Str.startsWith(classicBase)(path)) {
       const session = /(?:^|;\s*)TOKEN=([^;]+)/.exec(request.headers.get("cookie") ?? "")?.[1];
       const csrf = session === undefined ? undefined : sessions.get(session);
       if (csrf === undefined) return classicAnswer(401, [], "api.err.LoginRequired");
@@ -441,6 +535,67 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
               })),
             )
           : classicAnswer(statusCodes[networks.refusal.status], [], networks.refusal.message);
+      }
+      // Devices: one by MAC address, and a write of a device's port overrides, the whole list.
+      const statDevice = `${classicBase}stat/device/`;
+      if (Str.startsWith(statDevice)(path) && request.method === "GET") {
+        const mac = Str.toLowerCase(Str.slice(statDevice.length)(path));
+        const found = router.devices.get(mac);
+        if (!found.ok) {
+          return found.refusal.status === "NotFound"
+            ? classicAnswer(400, [], "api.err.UnknownDevice")
+            : classicAnswer(statusCodes[found.refusal.status], [], found.refusal.message);
+        }
+        // Provisioning a write, the first time it is asked after one.
+        const state = provisioning.delete(mac) ? 5 : 1;
+        return classicAnswer(200, [
+          deviceJson(found.value, state, portExtras, textIndices.has(mac)),
+        ]);
+      }
+      const restDevice = `${classicRest}device/`;
+      if (Str.startsWith(restDevice)(path) && request.method === "PUT") {
+        const id = Str.slice(restDevice.length)(path);
+        const listed = router.devices.list();
+        if (!listed.ok) {
+          return classicAnswer(statusCodes[listed.refusal.status], [], listed.refusal.message);
+        }
+        const device = Arr.findFirst(listed.value, (item) => item.id === id).pipe(
+          Option.getOrUndefined,
+        );
+        if (device === undefined) return classicAnswer(400, [], "api.err.UnknownDevice");
+        const body = yield* json(DeviceBody);
+        const overrides = Arr.map(body.port_overrides, overrideOf);
+        if (!Arr.every(overrides, (override) => override !== undefined)) {
+          return classicAnswer(400, [], "api.err.InvalidPayload");
+        }
+        // One override per port.
+        const indices = Arr.map(overrides, (override) => override.index);
+        if (Arr.dedupe(indices).length !== indices.length) {
+          return classicAnswer(400, [], "api.err.InvalidPayload");
+        }
+        if (forgetful.has(device.mac)) {
+          provisioning.add(device.mac);
+          return classicAnswer(200, [
+            deviceJson(device, 5, portExtras, textIndices.has(device.mac)),
+          ]);
+        }
+        const written = router.devices.setOverrides(
+          device.mac,
+          new Map(Arr.map(overrides, (override) => [override.index, override.settings] as const)),
+        );
+        if (!written.ok) {
+          return classicAnswer(statusCodes[written.refusal.status], [], written.refusal.message);
+        }
+        for (const key of portExtras.keys()) {
+          if (Str.startsWith(`${device.mac}/`)(key)) portExtras.delete(key);
+        }
+        for (const override of overrides) {
+          portExtras.set(`${device.mac}/${override.index}`, override.extras);
+        }
+        provisioning.add(device.mac);
+        return classicAnswer(200, [
+          deviceJson(written.value, 5, portExtras, textIndices.has(device.mac)),
+        ]);
       }
       if (path !== classicPrefix && !Str.startsWith(`${classicPrefix}/`)(path)) {
         return classicAnswer(404, [], "api.err.NotFound");
@@ -613,6 +768,9 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
     unavailable: (count) => {
       unavailable = count;
     },
+    portExtras,
+    textIndices,
+    forgetful,
   };
   return stub;
 });

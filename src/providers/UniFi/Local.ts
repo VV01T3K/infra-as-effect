@@ -7,8 +7,8 @@ import {
   RouterForbidden,
   RouterRequestFailed,
 } from "./Errors.ts";
-import type { FakeRouter, Kind, Outcome, Table } from "./Fake.ts";
-import { type Collection, Router } from "./Router.ts";
+import type { Devices, FakeRouter, Kind, Outcome, Table } from "./Fake.ts";
+import { type Collection, type Ports, Router } from "./Router.ts";
 
 /** The in-memory router the local providers use. Tests make one with `Fake.make()` and keep it to look inside. */
 export class LocalRouterOptions extends Context.Service<
@@ -47,6 +47,41 @@ const collection = <Spec>(
     }),
 });
 
+const ports = (devices: Devices): Ports => {
+  /** The device, or `undefined` when the router manages none with that MAC. */
+  const device = (operation: string, mac: string) =>
+    Effect.suspend(() => {
+      const outcome = devices.get(mac);
+      return !outcome.ok && outcome.refusal.status === "NotFound"
+        ? Effect.undefined
+        : settle(operation, outcome);
+    });
+  return {
+    read: (mac, index) =>
+      device(`reading device ${mac}`, mac).pipe(
+        Effect.map((found) =>
+          found === undefined || index < 1 || index > found.ports
+            ? undefined
+            : { device: found.mac, index, settings: found.overrides.get(index) },
+        ),
+      ),
+    write: (mac, index, spec) =>
+      Effect.gen(function* () {
+        const operation = `changing port ${index} of device ${mac}`;
+        const found = yield* device(operation, mac);
+        if (found === undefined) {
+          return yield* RouterRequestFailed.make({ operation, reason: "api.err.UnknownDevice" });
+        }
+        const overrides = new Map(found.overrides);
+        overrides.set(index, { ...overrides.get(index), ...spec });
+        const written = yield* Effect.suspend(() =>
+          settle(operation, devices.setOverrides(mac, overrides)),
+        );
+        return { device: written.mac, index, settings: written.overrides.get(index) };
+      }),
+  };
+};
+
 const byName = (spec: { readonly name: string }) => spec.name;
 
 export const LocalRouter: Layer.Layer<Router, never, LocalRouterOptions> = Layer.effect(
@@ -58,6 +93,7 @@ export const LocalRouter: Layer.Layer<Router, never, LocalRouterOptions> = Layer
       zones: collection("zones", router.zones, byName),
       policies: collection("policies", router.policies, byName),
       clients: collection("clients", router.clients, (spec) => spec.mac),
+      ports: ports(router.devices),
     });
   }),
 );

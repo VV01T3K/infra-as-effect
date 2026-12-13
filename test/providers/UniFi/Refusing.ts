@@ -14,11 +14,12 @@ export interface RefusingRouter extends Fake.FakeRouter {
 export const make = (router: Fake.FakeRouter = Fake.make()): RefusingRouter => {
   const denied = new Set<Fake.Kind>();
   const hooks = new Map<Fake.Kind, () => void>();
+  const refused = <A>(kind: Fake.Kind, call: () => Fake.Outcome<A>): Fake.Outcome<A> =>
+    denied.has(kind)
+      ? { ok: false, refusal: { status: "Forbidden", message: `the key may not use ${kind}` } }
+      : call();
   const guard = <Spec>(kind: Fake.Kind, table: Fake.Table<Spec>): Fake.Table<Spec> => {
-    const refused = <A>(call: () => Fake.Outcome<A>): Fake.Outcome<A> =>
-      denied.has(kind)
-        ? { ok: false, refusal: { status: "Forbidden", message: `the key may not use ${kind}` } }
-        : call();
+    const guarded = <A>(call: () => Fake.Outcome<A>) => refused(kind, call);
     const hooked = <A>(outcome: Fake.Outcome<A>): Fake.Outcome<A> => {
       const then = hooks.get(kind);
       if (outcome.ok && then !== undefined) {
@@ -28,10 +29,10 @@ export const make = (router: Fake.FakeRouter = Fake.make()): RefusingRouter => {
       return outcome;
     };
     return {
-      list: () => refused(() => table.list()),
-      create: (spec) => refused(() => table.create(spec)),
-      update: (id, spec) => hooked(refused(() => table.update(id, spec))),
-      remove: (id) => refused(() => table.remove(id)),
+      list: () => guarded(() => table.list()),
+      create: (spec) => guarded(() => table.create(spec)),
+      update: (id, spec) => hooked(guarded(() => table.update(id, spec))),
+      remove: (id) => guarded(() => table.remove(id)),
     };
   };
   return {
@@ -39,6 +40,13 @@ export const make = (router: Fake.FakeRouter = Fake.make()): RefusingRouter => {
     zones: guard("zones", router.zones),
     policies: guard("policies", router.policies),
     clients: guard("clients", router.clients),
+    devices: {
+      add: (mac, ports) => router.devices.add(mac, ports),
+      list: () => refused("devices", () => router.devices.list()),
+      get: (mac) => refused("devices", () => router.devices.get(mac)),
+      setOverrides: (mac, overrides) =>
+        refused("devices", () => router.devices.setOverrides(mac, overrides)),
+    },
     deny: (kind) => {
       denied.add(kind);
     },

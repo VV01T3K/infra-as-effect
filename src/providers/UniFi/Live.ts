@@ -1,5 +1,5 @@
-// Networks, zones and policies through the Integration API; clients through the classic API, since the Integration
-// API cannot set a fixed address. Both trust only the pinned certificate (Pin.ts).
+// Networks, zones and policies through the Integration API; clients and switch ports through the classic API, since
+// the Integration API can set neither a fixed address nor a port's networks. Both trust only the pinned certificate (Pin.ts).
 import * as Unifi from "@distilled.cloud/unifi";
 import { type Policy, Retry } from "@distilled.cloud/unifi/Retry";
 import * as DeployRetry from "alchemy/DeployRetry";
@@ -15,7 +15,9 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
 import { Credentials } from "./Credentials.ts";
@@ -35,6 +37,9 @@ import {
   type EndpointSpec,
   type NetworkSpec,
   type PolicySpec,
+  isPort,
+  type PortSettings,
+  type Ports,
   Router,
   type Stored,
   type ZoneSpec,
@@ -489,6 +494,71 @@ const single = (
   });
 
 // ---------------------------------------------------------------------------------------------------------------
+// The classic API: devices and their ports.
+
+/** A port's override as the router has it: every field kept, since a write sends the list back whole. */
+const Override = Schema.Record(Schema.String, Schema.Unknown);
+type Override = typeof Override.Type;
+
+const ClassicDevice = Schema.Struct({
+  id: Schema.String,
+  mac: Schema.String,
+  state: Schema.Int,
+  port_table: Override.pipe(Schema.Array, Schema.optional),
+  port_overrides: Override.pipe(Schema.Array, Schema.optional),
+}).pipe(Schema.encodeKeys({ id: "_id" }));
+type ClassicDevice = typeof ClassicDevice.Type;
+
+/** The device's `state`: taking its configuration (provisioning, adopting), or done with it (connected). */
+const deviceStates = { connected: 1, provisioning: 5, adopting: 7 } as const;
+/** How long a device may take to provision a change, and how often it is asked. */
+const provisionTimeout = "3 minutes";
+const provisioning = (device: ClassicDevice) =>
+  device.state === deviceStates.provisioning || device.state === deviceStates.adopting;
+const provisionPoll = "2 seconds";
+
+const text = (override: Override, key: string) => {
+  const value = override[key];
+  return typeof value === "string" ? value : undefined;
+};
+
+/** An entry's port number: controllers send it as a number or as a string of digits. */
+const indexOf = (entry: Override) => {
+  const value = entry["port_idx"];
+  if (typeof value === "number") return value;
+  return typeof value === "string" && /^\d+$/.test(value) ? Number(value) : undefined;
+};
+
+const overrideOf = (device: ClassicDevice, index: number) =>
+  Arr.findFirst(device.port_overrides ?? [], (override) => indexOf(override) === index).pipe(
+    Option.getOrUndefined,
+  );
+
+/** The override's settings; a network the Integration API doesn't know keeps its classic id. */
+const settingsOf = (ids: NetworkIds, override: Override): PortSettings => {
+  const network = text(override, "native_networkconf_id");
+  return {
+    name: text(override, "name"),
+    nativeNetworkId: network === undefined ? undefined : (ids.fromClassic.get(network) ?? network),
+    forward: text(override, "forward"),
+    taggedVlanMgmt: text(override, "tagged_vlan_mgmt"),
+    settingPreference: text(override, "setting_preference"),
+  };
+};
+
+const portOf = (ids: NetworkIds, device: ClassicDevice, index: number) => {
+  const override = overrideOf(device, index);
+  return {
+    device: Str.toLowerCase(device.mac),
+    index,
+    settings: override === undefined ? undefined : settingsOf(ids, override),
+  };
+};
+
+const hasPort = (device: ClassicDevice, index: number) =>
+  Arr.some(device.port_table ?? [], (port) => indexOf(port) === index);
+
+// ---------------------------------------------------------------------------------------------------------------
 
 export const LiveRouter: Layer.Layer<Router, never, Credentials> = Layer.effect(
   Router,
@@ -864,6 +934,110 @@ export const LiveRouter: Layer.Layer<Router, never, Credentials> = Layer.effect(
         writeClient(`changing client ${spec.mac}`, "PUT", `rest/user/${id}`, spec),
     };
 
-    return Router.of({ networks, zones, policies, clients });
+    /** The device the router manages with that MAC address; `undefined`: none. */
+    const deviceOf = (operation: string, mac: string) =>
+      classicCall(operation, ClassicDevice, "GET", `stat/device/${mac}`).pipe(
+        Effect.map((found) => Option.getOrUndefined(Arr.head(found))),
+        // A device the router doesn't manage: an empty answer, or this refusal.
+        Effect.catchIf(
+          (error) =>
+            Predicate.isTagged(error, "RouterRequestFailed") &&
+            error.reason === "api.err.UnknownDevice",
+          () => Effect.undefined,
+        ),
+      );
+
+    /** The device once it has taken its configuration: a write provisions it after answering. */
+    const provisioned = (operation: string, mac: string) =>
+      deviceOf(operation, mac).pipe(
+        Effect.repeat({
+          schedule: Schedule.spaced(provisionPoll).pipe(
+            Schedule.upTo({ duration: provisionTimeout }),
+          ),
+          while: (device) => device !== undefined && provisioning(device),
+        }),
+        Effect.filterOrFail(
+          (device): device is ClassicDevice => device?.state === deviceStates.connected,
+          (device) =>
+            RouterRequestFailed.make({
+              operation,
+              reason:
+                device === undefined
+                  ? "the device is gone from the router"
+                  : provisioning(device)
+                    ? `the device is still taking the change after ${provisionTimeout}`
+                    : `the device is in state ${device.state}, not connected`,
+            }),
+        ),
+      );
+
+    // Every port write reads a device and writes its whole list back: one at a time, or one would undo another.
+    const portWrites = yield* Semaphore.make(1);
+
+    const ports: Ports = {
+      read: (mac, index) =>
+        Effect.gen(function* () {
+          const device = yield* deviceOf(`reading device ${mac}`, mac);
+          if (device === undefined || !hasPort(device, index)) return undefined;
+          const ids = yield* networkIds;
+          return portOf(ids, device, index);
+        }),
+      write: (mac, index, spec) =>
+        Effect.gen(function* () {
+          const operation = `changing port ${index} of device ${mac}`;
+          const ids = yield* networkIds;
+          const device = yield* deviceOf(operation, mac);
+          if (device === undefined) {
+            return yield* RouterRequestFailed.make({
+              operation,
+              reason: "the router manages no such device",
+            });
+          }
+          if (!hasPort(device, index)) {
+            return yield* RouterRequestFailed.make({
+              operation,
+              reason: `the device has no port ${index}`,
+            });
+          }
+          const network = yield* Effect.fromNullishOr(ids.toClassic.get(spec.nativeNetworkId)).pipe(
+            Effect.mapError(() =>
+              RouterRequestFailed.make({
+                operation,
+                reason: `the classic API has no network for ${spec.nativeNetworkId}`,
+              }),
+            ),
+          );
+          const written = {
+            port_idx: index,
+            name: spec.name,
+            native_networkconf_id: network,
+            forward: spec.forward,
+            tagged_vlan_mgmt: spec.taggedVlanMgmt,
+            setting_preference: spec.settingPreference,
+          };
+          const current = device.port_overrides ?? [];
+          const overrides =
+            overrideOf(device, index) === undefined
+              ? [...current, written]
+              : Arr.map(current, (override) =>
+                  indexOf(override) === index ? { ...override, ...written } : override,
+                );
+          yield* classicCall(operation, Schema.Unknown, "PUT", `rest/device/${device.id}`, {
+            port_overrides: overrides,
+          });
+          const settled = yield* provisioned(operation, mac);
+          const port = portOf(ids, settled, index);
+          // Checked before the next write reads the list: one the router didn't keep would be lost again.
+          if (!isPort(port.settings, spec)) {
+            return yield* RouterRequestFailed.make({
+              operation,
+              reason: "the device took the change but its port does not have the settings written",
+            });
+          }
+          return port;
+        }).pipe((write) => portWrites.withPermit(write)),
+    };
+
+    return Router.of({ networks, zones, policies, clients, ports });
   }),
 );
