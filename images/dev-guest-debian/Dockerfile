@@ -47,5 +47,10 @@ RUN printf '%s\n' 'Types: deb' 'URIs: http://download.proxmox.com/debian/pdm' 'S
     proxmox-datacenter-manager-container-meta tailscale \
  && rm /etc/apt/sources.list.d/build-*.sources /usr/share/keyrings/build-*.gpg
 
+# Throwaway offline test guest only (never ships to the lab): skip per-file dpkg fsyncs and apt's multi-retry
+# backoff against unreachable mirrors on the internal stage network.
+RUN printf 'force-unsafe-io\n' > /etc/dpkg/dpkg.cfg.d/99-test-unsafe-io \
+ && printf 'Acquire::Retries "0";\n' > /etc/apt/apt.conf.d/99-test-offline
+
 STOPSIGNAL SIGRTMIN+3
 ENTRYPOINT ["/sbin/init"]
