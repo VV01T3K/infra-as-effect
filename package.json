@@ -10,6 +10,7 @@
     "lint": "EFFECT_TSGO_TSGOLINT_PATH=scripts/tsrs-lint.sh oxlint -c oxlint.config.ts",
     "typecheck": "tsrs --noEmit",
     "test": "bun test --parallel=6 --timings=test/timings.json",
+    "test:changed": "scripts/test-changed.sh",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test"
   },
   "dependencies": {
