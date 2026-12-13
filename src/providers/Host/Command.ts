@@ -23,6 +23,12 @@ export interface CommandProps {
 
 export interface CommandAttributes {
   host: string;
+  /**
+   * Changes each time a deploy brings the state about: when it runs `run` (also to bring back state changed on the
+   * host), finishes a deploy cut short, or the props change; never when nothing is to do. For a container or service
+   * that reads what `run` made only when it starts: a label, or `restartOn`.
+   */
+  revision: string;
 }
 
 /**
@@ -53,6 +59,9 @@ export interface Command extends Resource<
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const Command = Resource<Command>("Host.Command");
 
+/** A value no earlier run of any command produced. */
+const newRevision = Effect.sync(() => Bun.randomUUIDv7());
+
 export const CommandProvider = Provider.effect(
   Command,
   Effect.gen(function* () {
@@ -76,7 +85,10 @@ export const CommandProvider = Provider.effect(
       read: Effect.fn(function* ({ olds, output, previous }) {
         const host = output?.host ?? olds.host;
         if (!(yield* holds(host, olds.check))) return undefined;
-        const attributes: CommandAttributes = { host };
+        const attributes: CommandAttributes = {
+          host,
+          revision: output === undefined ? yield* newRevision : output.revision,
+        };
         const ours = output !== undefined || previous?.host === host;
         return ours ? attributes : Unowned(attributes);
       }),
@@ -86,12 +98,20 @@ export const CommandProvider = Provider.effect(
         if ((output?.host ?? olds.host) !== news.host) return { action: "replace" } as const;
         // Another check is other state: undo the old before bringing about the new, which may overlap it.
         if (olds.check !== news.check) return { action: "replace", deleteFirst: true } as const;
+        // Stored before commands had a revision: an update gives it one, once.
+        const stored: { readonly revision?: string } | undefined = output;
+        if (stored !== undefined && stored.revision === undefined) {
+          return { action: "update", stables: [] } as const;
+        }
         if (!(yield* holds(news.host, news.check)) || havePropsChanged(olds, news)) {
           return { action: "update", stables: [] } as const;
         }
         return { action: "noop" } as const;
       }),
 
+      // A new revision each time, also when the check already holds: a deploy cut short after `run` (the check after
+      // it failing to answer) is finished by one that finds the check holding, and what reads the state must still
+      // start anew. A deploy with nothing to do plans no update and never gets here.
       reconcile: Effect.fn(function* ({ news }) {
         if (!(yield* holds(news.host, news.check))) {
           yield* ssh.run(news.host, news.run);
@@ -103,7 +123,7 @@ export const CommandProvider = Provider.effect(
             });
           }
         }
-        const attributes: CommandAttributes = { host: news.host };
+        const attributes: CommandAttributes = { host: news.host, revision: yield* newRevision };
         return attributes;
       }),
 

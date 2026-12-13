@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Dns from "../../src/Dns/index.ts";
@@ -178,8 +179,10 @@ const fixture = beforeAll(
         certificate: yield* certificateFor(directory, "ns2", second.address),
       },
     ];
+    // Another certificate for the first server, put in place by hand.
+    const drifted = yield* certificateFor(directory, "drifted", first.address);
     yield* fs.remove(path.join(directory, "ca.key"));
-    return { guests };
+    return { guests, drifted };
   }),
   { timeout: 300_000 },
 );
@@ -232,6 +235,26 @@ const lab = (f: Fixture, www: string) =>
 const inGuest = (guest: Dev.Guest, script: string) =>
   docker(["exec", guest.name, "sh", "-c", script]).pipe(Effect.map(Str.trim));
 
+class Unexpected extends Schema.TaggedError<Unexpected, { readonly brand: unique symbol }>()(
+  "Unexpected",
+  { message: Schema.String },
+) {}
+
+/** The subject of the certificate the web service on `guest` serves. */
+const servedSubject = (guest: Dev.Guest) =>
+  Process.run(
+    "openssl",
+    ["s_client", "-connect", `${guest.address}:${Dns.webPort}`, "-servername", `ns1.${domain}`],
+    { stdin: "" },
+  ).pipe(
+    Effect.flatMap((answer) =>
+      Process.run("openssl", ["x509", "-noout", "-subject", "-nameopt", "RFC2253"], {
+        stdin: answer,
+      }),
+    ),
+    Effect.map(Str.trim),
+  );
+
 const leftovers = (guest: Dev.Guest) =>
   Effect.all(
     {
@@ -243,7 +266,7 @@ const leftovers = (guest: Dev.Guest) =>
   );
 
 test.provider(
-  "two Technitium servers come up on their guests with the run's certificate, join one cluster, and both answer for a zone set on the primary; the password is only a secret file; destroy leaves nothing",
+  "two Technitium servers come up on their guests with the run's certificate, join one cluster, and both answer for a zone set on the primary; the password is only a secret file; a certificate changed on the host is put back; destroy leaves nothing",
   (stack) =>
     Effect.gen(function* () {
       const f = yield* fixture;
@@ -277,6 +300,33 @@ test.provider(
             "/opt/technitium-secrets/node.pfx.base64 444 0:0",
           ]);
         }
+
+        // Its certificate changed on the host and Technitium restarted: it serves that one. A deploy puts the file back
+        // and a new container reads it.
+        const first = yield* Effect.fromOption(Arr.head(guests));
+        const serving = (name: string) =>
+          servedSubject(first).pipe(
+            Effect.filterOrFail(Str.startsWith(`subject=CN=${name}.`), (subject) =>
+              Unexpected.make({ message: `the web service serves ${subject}, not ${name}'s` }),
+            ),
+            eventually({ within: "2 minutes" }),
+          );
+        yield* serving("ns1");
+        // The certificate (with its key) on standard input, never in a command line an error could print.
+        yield* docker(
+          [
+            "exec",
+            "--interactive",
+            first.name,
+            "sh",
+            "-c",
+            "base64 -d > /opt/technitium-secrets/node.pfx.new && chmod 0444 /opt/technitium-secrets/node.pfx.new && mv /opt/technitium-secrets/node.pfx.new /opt/technitium-secrets/node.pfx && docker restart technitium >/dev/null",
+          ],
+          { stdin: Redacted.value(f.drifted) },
+        );
+        yield* serving("drifted");
+        yield* stack.deploy(lab(f, "10.9.8.7"));
+        yield* serving("ns1");
 
         yield* stack.destroy();
         const after = yield* Effect.forEach(guests, leftovers, { concurrency: 1 });

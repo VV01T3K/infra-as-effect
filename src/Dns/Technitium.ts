@@ -99,7 +99,8 @@ export const TechnitiumServer = (id: string, props: TechnitiumServerProps) =>
         ],
         labels: {
           ...files.labels,
-          "infra-as-effect.certificate": certificate.host,
+          // A single mounted file: a new one, also one put back after a change on the host, needs a new container.
+          "infra-as-effect.certificate-revision": certificate.revision,
         },
         restart: "unless-stopped",
         dnsSearch: ["."],
