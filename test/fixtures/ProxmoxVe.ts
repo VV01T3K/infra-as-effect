@@ -140,6 +140,7 @@ docker run -d \
   --name "$name" \
   --label "$label" \
   --network "$net" \
+  --sysctl net.ipv6.conf.all.disable_ipv6=1 \
   --dns 1.1.1.1 --dns 9.9.9.9 --dns-search . \
   --stop-timeout 5 \
   --volume "$vol:/var/spool/squid" \
@@ -167,7 +168,10 @@ export const ensureMirror = Effect.fn("Check.ensureMirror")(
       image,
     ]);
     const hash = Function.pipe(
-      new Bun.CryptoHasher("sha256").update(layers).digest("hex"),
+      new Bun.CryptoHasher("sha256")
+        .update(layers)
+        .update("\0net.ipv6.conf.all.disable_ipv6=1")
+        .digest("hex"),
       Str.slice(0, 16),
     );
     const name = `${prefix}-pkg-mirror-${hash}`;

@@ -2,6 +2,7 @@ import { expect } from "bun:test";
 import * as net from "node:net";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
@@ -208,6 +209,40 @@ test(
 
     const post = yield* HttpClient.post(indexUrl);
     expect(post.status).toBe(403);
+  }),
+  { timeout: 60_000 },
+);
+
+test(
+  "Squid Alpine accelerator handles concurrent bursts over IPv4 without marking alpine_origin dead",
+  Effect.gen(function* () {
+    const { address, name } = yield* mirror;
+    const indexUrl = `http://${address}:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz`;
+    const startedAt = yield* DateTime.now;
+    const since = DateTime.formatIso(startedAt);
+
+    const statuses = yield* Effect.forEach(
+      Arr.range(1, 12),
+      () =>
+        Effect.gen(function* () {
+          const response = yield* HttpClient.get(indexUrl);
+          yield* response.arrayBuffer;
+          return response.status;
+        }),
+      { concurrency: "unbounded" },
+    );
+    expect(statuses).toEqual(Arr.replicate(200, 12));
+
+    // Positive control on the container's startup log, and failure assertions scoped to this burst's window.
+    const startup = yield* Process.exec("docker", ["logs", name]);
+    expect(startup.exitCode).toBe(0);
+    expect(`${startup.stdout}\n${startup.stderr}`).toContain("Accepting HTTP Socket connections");
+
+    const burst = yield* Process.exec("docker", ["logs", "--since", since, name]);
+    expect(burst.exitCode).toBe(0);
+    const burstLogs = `${burst.stdout}\n${burst.stderr}`;
+    expect(burstLogs).not.toContain("Connection to alpine_origin failed");
+    expect(burstLogs).not.toContain("Detected DEAD Parent");
   }),
   { timeout: 60_000 },
 );
