@@ -27,7 +27,7 @@ import * as PdmProvider from "../../src/providers/Pdm/index.ts";
 import * as ProxmoxProvider from "../../src/providers/Proxmox/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
 import type * as Dev from "../fixtures/DevGuests.ts";
-import { addressOn, docker } from "../fixtures/Docker.ts";
+import { docker } from "../fixtures/Docker.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
 
 const login = Deferred.makeUnsafe<Options>();
@@ -81,12 +81,12 @@ const fixture = beforeAll(
     );
     yield* Deferred.succeed(pveReady, pve);
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    // The check stage's container, on the guest's network beside it.
-    const pveContainer = pve.container;
-    yield* Effect.acquireRelease(docker(["network", "connect", stage.network, pveContainer]), () =>
-      docker(["network", "disconnect", stage.network, pveContainer]).pipe(Effect.orDie),
+    // The PDM guest joins the check stage's internal network so PDM reaches Proxmox VE's API there: incoming QEMU
+    // hostfwds bind only to the stage's own network address, never the shared package-mirror bridge.
+    yield* Effect.acquireRelease(docker(["network", "connect", pve.network, guest.name]), () =>
+      docker(["network", "disconnect", pve.network, guest.name]).pipe(Effect.orDie),
     );
-    const pveAddress = yield* addressOn(pveContainer, stage.network);
+    const pveAddress = pve.address;
     const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );

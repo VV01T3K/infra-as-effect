@@ -131,6 +131,35 @@ record the new reason here.
 
 ## Tests
 
+- **Check-stage package installs go through a local allowlisted Squid mirror over QEMU `guestfwd`** (2026-12-13).
+  With `restrict=on` and no mirror, `apt-get -qq update` in `Host.Package` waited on DNS retries across unreachable
+  sources (240 s on the Proxmox node, 71–195 s on Debian guests depending on whether DNS refused or blackholed),
+  and the node carried no pre-cached packages. One shared Squid container per `images/check-pkg-mirror` image hash
+  (pinned Alpine + Squid, serialized with `flock`, owning its single bounded 2 GiB `cache_dir` volume so parallel
+  workers and worktrees share cached packages without racing on Squid's `swap.state`) runs with public resolvers and a
+  strict host/protocol/port/method allowlist (`proto HTTP` and `dstdomain -n`, disabling reverse DNS on numeric IPs):
+  port 3128 is a forward proxy for apt (`GET`/`HEAD` on port 80 to `deb.debian.org`, `security.debian.org`,
+  `download.proxmox.com`, `dl-cdn.alpinelinux.org`; `CONNECT` only to `pkgs.tailscale.com:443`), port 3129 is a
+  reverse-proxy accelerator dedicated to `dl-cdn.alpinelinux.org:80` for Alpine `apk`, and everything else gets 403.
+  Only HTTP 200 package archives with no query string (`^/[^?]*\.(deb|udeb|apk)$`) are cached (`cache allow` +
+  `store_miss allow`, `negative_ttl 0 seconds`); mutable indices (`InRelease`, `Release`, `Packages*`,
+  `APKINDEX.tar.gz`), query URLs, and all error responses (including 410) are never cached, preventing
+  `InRelease`/`Packages` hash mismatches on repositories without `Acquire-By-Hash`. Because Tailscale uses HTTPS over
+  `CONNECT`, installing Tailscale still needs internet access even with a warm cache. This shared mirror container, its
+  network and its cache volume are a deliberate exception to Alchemy fixture-stack ownership (below): one Squid daemon
+  must own its `cache_dir` across parallel workers and checkouts, so old mirror hashes stay until pruned via
+  `--filter label=infra-as-effect-check` (as `check-pve` cache volumes do). Incoming QEMU `hostfwd` listeners (API,
+  SSH, and dynamic `forward`) bind exclusively to each stage's own private-network IPv4 address (`CHECK_PVE_BIND`), so
+  runs sharing the mirror bridge cannot reach one another's stage ports. Because dropping pre-cached template packages
+  speeds up `first-boot.sh`, `check-pve build` waits for `systemd` to reach `running` before dropping dead boot caches,
+  warming `/api2/json/version`, and freezing the snapshot so resumes start fully booted. QEMU keeps `restrict=on` and forwards only `10.0.2.250:3128` and `10.0.2.250:3129` to that container via
+  `guestfwd`; check-stage `apt.conf.d/99-check-proxy` and Alpine `/etc/apk/repositories` point at them, eliminating DNS
+  lookups inside the VM, removing pre-downloaded package lists from `images/check-pve/Dockerfile`, covering any package
+  (including on the node), and exercising real `apt-get update` and signature verification without changing live
+  providers. Rejected: a hand-written caching proxy (cache consistency, error-caching and concurrency edge cases belong
+  in an off-the-shelf proxy), pre-installing packages (weakens what `Host.Package` proves), failing unreachable sources
+  fast while keeping template caches (doesn't cover uncached packages or the node, and forces a full VM snapshot
+  rebuild whenever a package is added), or giving the VM general outbound access.
 - **Check-stage VMs share guest RAM copy-on-write via `memory-backend-file` (`MAP_PRIVATE`)** (2026-12-12). With
   `mapped-ram`, every resumed Proxmox VE VM read ~2.8 GiB into private anonymous memory (~3.2 GiB anon each), so 3–5
   concurrent check-stage files took ~10–14 GiB, thrashed swap and disk I/O (25–125 s resumes), and timed out. Saving
@@ -168,21 +197,22 @@ record the new reason here.
   Forgejo's and Technitium's volumes are restored once their containers have started on empty ones, and the
   services deployed again, since a volume's name is known only once the stack makes it; restoring into a volume
   before its container first starts would need the components to take a snapshot to restore from.
-- **The check stage hosts guests as the lab does, with no way out** (2026-12-07; phase 3 step 9). Its templates
-  carry the packages the lab's guests install, in their package caches, downloaded when the image is built (as the
-  dev guest images do), so the VM keeps `restrict=on`. The node's SSH takes a key made at build time, used only to
-  make it trust the run's `CertificateAuthority`; guests are reached through the node (`ProxyJump`) and their ports
-  through ports of the stage container (QEMU's `hostfwd_add`). The stage container has a network of its own outside
-  Docker's pools: QEMU hands a forwarded connection on from this computer's address on that network, and a guest's
-  Docker engine holds the default pools, so an answer to 172.17.0.1 stayed in the guest. `trust` waits for chrony:
-  the resumed clock lags the snapshot's age until it steps (230 s seen), and certificates signed now are not valid
-  yet. cloudflared dials an edge that answers nothing (`edge`): looking Cloudflare's edge up fails in the stage, and
-  then it exits and Docker restarts it again and again. A stand-in resolver the lab's DNS forwards to doesn't do:
-  Technitium validates DNSSEC and no stand-in proves an answer unsigned. Open (2026-12-13, engine gap):
-  `@alchemy.run/docker` reads a container between restarts as off its networks, plans an update and fails on
-  `network disconnect`, so a container that crash-loops blocks every deploy of its stack. Rejected: letting the VM
-  out to Alpine's and Debian's mirrors (the stage's one promise), a proxy in the container for forwarded ports
-  (another process per port).
+- **The check stage hosts guests as the lab does, with no way out** (2026-12-07; phase 3 step 9; package-caching
+  part superseded 2026-12-13 by the allowlisted Squid mirror above). Originally its templates carried the packages the
+  lab's guests install in their package caches, downloaded when the image was built (as the dev guest images still do),
+  with no mirror access; that part is replaced by the allowlisted Squid mirror over `guestfwd` while keeping
+  `restrict=on`. Still current: the node's SSH takes a key made at build time, used only to make it trust the run's
+  `CertificateAuthority`; guests are reached through the node (`ProxyJump`) and their ports through ports of the stage
+  container (QEMU's `hostfwd_add`). The stage container has a network of its own outside Docker's pools: QEMU hands a
+  forwarded connection on from this computer's address on that network, and a guest's Docker engine holds the default
+  pools, so an answer to 172.17.0.1 stayed in the guest. `trust` waits for chrony: the resumed clock lags the
+  snapshot's age until it steps (230 s seen), and certificates signed now are not valid yet. cloudflared dials an edge
+  that answers nothing (`edge`): looking Cloudflare's edge up fails in the stage, and then it exits and Docker restarts
+  it again and again. A stand-in resolver the lab's DNS forwards to doesn't do: Technitium validates DNSSEC and no
+  stand-in proves an answer unsigned. Open (2026-12-13, engine gap): `@alchemy.run/docker` reads a container between
+  restarts as off its networks, plans an update and fails on `network disconnect`, so a container that crash-loops
+  blocks every deploy of its stack. Rejected: giving the VM general outbound access, or a proxy in the container for
+  forwarded ports (another process per port).
 - **Fixture networks take a /27 of 172.16.0.0/16** (2026-12-06). Docker's default pools hold about 30 networks on an
   engine, in /16 and /20 blocks, and two runs' fixtures on one engine need more at once. 172.16.0.0/16 is outside
   those pools and unused by the lab. A stack starts at a slot hashed from the checkout's id and its name and takes

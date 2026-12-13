@@ -5,9 +5,10 @@
 #   Prints CHECK-PVE-RESUMED once the VM runs, then stays in the foreground until the VM stops.
 # check-pve forward ADDRESS PORT [tcp|udp]: forwards a free port of this container to PORT at ADDRESS in the VM's
 #   network (the node, 10.0.2.15, or a guest), and prints it. Only while `resume` runs.
-# The VM, and every guest in it, has no way out, while building too: QEMU's user network only forwards ports in (the
-#   API's, the node's SSH, and what `forward` adds). What the VM needs from the internet (the guests' templates, with
-#   the packages the lab installs) the image downloads and this container hands in.
+# The VM, and every guest in it, has no general way out, while building too: QEMU's user network runs with `restrict=on`
+#   and only forwards ports in (the API's, the node's SSH, and what `forward` adds) plus, when CHECK_PKG_PROXY is set on
+#   resume, `guestfwd` forwards (10.0.2.250:3128 for apt, 10.0.2.250:3129 for Alpine apk) to the check stage's Squid
+#   caching package mirror.
 #
 # /cache: the install (pve.qcow2), the shared RAM image (ram), the device-state snapshot (state), what the stage
 #   returns (info.json), the key the node's root takes (node-key), and `ready` once all are complete. One volume per
@@ -19,8 +20,9 @@ share=/usr/local/share/check-pve
 # shellcheck source=/dev/null
 . "$share/iso.env"
 qmp_socket=/run/check-pve-qmp.sock
-# The ports `forward` hands out, and the lock that keeps two from taking the same one.
+# The ports `forward` hands out, the lock that keeps two from taking the same one, and the stage bind address.
 ports=/run/check-pve-ports
+bind_file=/run/check-pve/bind
 
 log() { echo "check-pve: $*" >&2; }
 
@@ -36,13 +38,21 @@ qemu() {
   if [[ -n $ram_backend ]]; then
     machine_args=(-object "$ram_backend" -machine "q35,accel=kvm,memory-backend=pc.ram")
   fi
+  local guestfwd=""
+  if [[ -n ${CHECK_PKG_PROXY:-} ]]; then
+    [[ $CHECK_PKG_PROXY =~ ^[A-Za-z0-9._-]+$ ]] || {
+      log "invalid CHECK_PKG_PROXY: $CHECK_PKG_PROXY"
+      return 2
+    }
+    guestfwd=",guestfwd=tcp:10.0.2.250:3128-cmd:socat -b 65536 STDIO TCP:$CHECK_PKG_PROXY:3128,guestfwd=tcp:10.0.2.250:3129-cmd:socat -b 65536 STDIO TCP:$CHECK_PKG_PROXY:3129"
+  fi
   qemu-system-x86_64 \
     "${machine_args[@]}" -cpu host -smp 4 -m 8192 \
     -display none -serial "file:$serial" \
     -qmp "unix:$qmp_socket,server=on,wait=off" \
     -drive "if=none,id=disk0,file=$disk,format=qcow2,cache=unsafe" \
     -device virtio-blk-pci,drive=disk0 \
-    -netdev "user,id=net0,net=10.0.2.0/24,restrict=on,hostfwd=tcp:$forward:8006-:8006,hostfwd=tcp:$forward:22-:22" \
+    -netdev "user,id=net0,net=10.0.2.0/24,restrict=on,hostfwd=tcp:$forward:8006-:8006,hostfwd=tcp:$forward:22-:22$guestfwd" \
     -device virtio-net-pci,netdev=net0,mac=52:54:00:c4:ec:01 \
     "$@"
 }
@@ -173,13 +183,13 @@ build() {
   # The stage's API token, made over the API with the root password: it never passes the console or a log. The API
   # answers before the snapshot is taken, so every resume starts with it answering.
   local api=https://127.0.0.1:8006/api2/json login token
-  until login=$(printf '%s' "$password" | curl -fsk --data-urlencode username=root@pam --data-urlencode password@- \
-    "$api/access/ticket"); do
+  until login=$(printf '%s' "$password" | curl -fsk --max-time 30 --data-urlencode username=root@pam \
+    --data-urlencode password@- "$api/access/ticket"); do
     ((SECONDS < deadline)) || { log "the API never answered"; return 1; }
     sleep 2
   done
   token=$(jq -r '.data | "Cookie: PVEAuthCookie=\(.ticket)\nCSRFPreventionToken: \(.CSRFPreventionToken)"' <<<"$login" \
-    | curl -fsk -H @- -d privsep=0 "$api/access/users/root@pam/token/check" | jq -c .data)
+    | curl -fsk --max-time 30 -H @- -d privsep=0 "$api/access/users/root@pam/token/check" | jq -c .data)
 
   value() { tr -d '\r' <"$work/serial.log" | sed -n "s/^CHECK-PVE-$1 //p" | tail -n 1; }
   # The token on stdin, so it is in no process's arguments.
@@ -189,6 +199,32 @@ build() {
     '{node: $node, tokenId: .["full-tokenid"], tokenSecret: .value, fingerprint: $fingerprint,
       certificateAuthority: $ca, template: $template, debianTemplate: $debian, hostKey: $hostKey}' \
     <<<"$token" >"$work/info.json"
+
+  # Wait for multi-user boot (pvescheduler, etc.) to finish cleanly before freezing the snapshot so resumes don't
+  # compete with boot-time services while answering the first API request, then drop dead boot buffers and warm /version.
+  local boot_report state failed
+  boot_report=$(timeout 180 ssh -i "$work/node-key" -o BatchMode=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@127.0.0.1 \
+    's=$(timeout 120 systemctl is-system-running --wait || true); if [ "$s" = running ]; then sync; echo 3 >/proc/sys/vm/drop_caches; fi; printf "%s\n" "$s"; if [ "$s" != running ]; then systemctl --failed --plain --no-legend; fi') || {
+    log "waiting for systemd over SSH failed or timed out"
+    kill "$pid" 2>/dev/null || true
+    return 1
+  }
+  IFS=$'\n' read -r state <<<"$boot_report" || true
+  if [[ $state != running ]]; then
+    failed=${boot_report#"$state"}
+    failed=${failed#$'\n'}
+    log "systemd did not reach running before snapshot ($state)${failed:+; failed units: $failed}"
+    kill "$pid" 2>/dev/null || true
+    return 1
+  fi
+  jq -r '"Authorization: PVEAPIToken=\(.tokenId)=\(.tokenSecret)"' "$work/info.json" \
+    | curl -fsk --max-time 30 -H @- "$api/version" >/dev/null || {
+    log "warming /api2/json/version before snapshot failed"
+    kill "$pid" 2>/dev/null || true
+    return 1
+  }
 
   log "booted in $((SECONDS - started)) s; saving the memory snapshot"
   wait_for_socket
@@ -244,10 +280,26 @@ monitor_execute() {
 resume() {
   [[ -f /cache/ready ]] || { log "no cache: run check-pve build first"; return 1; }
   mkdir -p /run/check-pve
+  # When sharing the mirror bridge, bind incoming hostfwds (API, SSH, and dynamic `forward`) only to the stage's own
+  # private-network IPv4 address so another run's stage container on the mirror bridge cannot reach them.
+  local bind=${CHECK_PVE_BIND:-}
+  if [[ -n ${CHECK_PKG_PROXY:-} && -z $bind ]]; then
+    log "CHECK_PVE_BIND must be set when CHECK_PKG_PROXY is set"
+    return 2
+  fi
+  if [[ -n $bind ]]; then
+    [[ $bind != 0.0.0.0 && $bind =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || {
+      log "invalid CHECK_PVE_BIND: $bind"
+      return 2
+    }
+    printf '%s\n' "$bind" >"$bind_file"
+  else
+    rm -f "$bind_file"
+  fi
   qemu-img create -q -f qcow2 -b /cache/pve.qcow2 -F qcow2 /run/check-pve/overlay.qcow2
   # Map /cache/ram MAP_PRIVATE CoW (share=off,readonly=on,rom=off,reserve=off): concurrent VMs share read-only
   # guest pages in the host page cache and only allocate private pages for writes.
-  qemu /run/check-pve/overlay.qcow2 /run/check-pve/serial.log "" \
+  qemu /run/check-pve/overlay.qcow2 /run/check-pve/serial.log "$bind" \
     "memory-backend-file,id=pc.ram,size=8192M,mem-path=/cache/ram,share=off,readonly=on,rom=off,reserve=off" \
     -incoming defer &
   local pid=$!
@@ -283,10 +335,11 @@ forward() {
   }
   exec 7>>"$ports.lock"
   flock 7
-  local next reply
+  local next reply bind=""
+  [[ -f $bind_file ]] && bind=$(<"$bind_file")
   next=$(cat "$ports" 2>/dev/null || echo 10000)
   echo $((next + 1)) >"$ports"
-  reply=$(qmp_return "$(jq -nc --arg c "hostfwd_add net0 $protocol::$next-$address:$port" \
+  reply=$(qmp_return "$(jq -nc --arg c "hostfwd_add net0 $protocol:$bind:$next-$address:$port" \
     '{execute: "human-monitor-command", arguments: {"command-line": $c}}')") || return 1
   # The human monitor answers a refused command with its message, and an accepted one with nothing.
   if [[ $(jq -r '.return' <<<"$reply") != "" ]]; then

@@ -1,5 +1,6 @@
 // A real Proxmox VE API on this computer: installed once into a cached volume (images/check-pve), each run resumes its
 // memory snapshot on a throwaway overlay. Names resolve with public DNS, never this computer's (the lab's).
+import * as os from "node:os";
 import { fileURLToPath } from "node:url";
 import * as Docker from "@alchemy.run/docker";
 import * as Duration from "effect/Duration";
@@ -11,6 +12,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Redacted from "effect/Redacted";
@@ -22,7 +24,7 @@ import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import type { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import type { Options as SshOptions } from "../../src/lib/Ssh/SshClient.ts";
-import { docker, hex } from "./Docker.ts";
+import { addressOn, docker, eventually, hex } from "./Docker.ts";
 import * as FixtureStack from "./Stack.ts";
 
 /** Keep the same as infra-as-script's `inventory/hosts.yml` (`proxmox_iso`). */
@@ -53,6 +55,8 @@ export interface CheckStage {
   readonly nodeAddress: string;
   /** The stage container's name: its cgroup holds the VM, so its memory is the stage's. */
   readonly container: string;
+  /** The stage's private internal Docker network, where the API, SSH and forwards listen. */
+  readonly network: string;
   /** The stage container's address, which this computer reaches the node's SSH and every `forward` at. */
   readonly address: string;
   /**
@@ -100,11 +104,128 @@ const Info = Schema.Struct({
 const nodeAddress = "10.0.2.15";
 
 const imageDirectory = fileURLToPath(new URL("../../images/check-pve", import.meta.url));
+const mirrorImageDirectory = fileURLToPath(
+  new URL("../../images/check-pkg-mirror", import.meta.url),
+);
 const prefix = "infra-as-effect-check";
 /** On every volume the stage makes, to find (and prune) them: old caches are left behind. */
 const label = prefix;
 /** Shared by every run and worktree: downloaded ISOs, named by their SHA-256. */
 const isoVolume = `${prefix}-iso`;
+
+/** Running shared Squid package mirror for this checkout's `images/check-pkg-mirror` content. */
+export interface PackageMirror {
+  readonly name: string;
+  readonly network: string;
+  readonly address: string;
+  readonly cacheVolume: string;
+}
+
+const ensureMirrorScript = `set -eu
+name=$1; net=$2; vol=$3; image=$4; label=$5
+docker network inspect "$net" >/dev/null 2>&1 || docker network create --label "$label" "$net" >/dev/null
+docker volume create --label "$label" "$vol" >/dev/null
+state=$(docker inspect --format '{{.State.Status}}' "$name" 2>/dev/null || true)
+if [ "$state" = running ]; then
+  exit 0
+fi
+if [ -n "$state" ]; then
+  if docker start "$name" >/dev/null 2>&1; then
+    exit 0
+  fi
+  docker rm -f "$name" >/dev/null 2>&1 || true
+fi
+docker run -d \
+  --name "$name" \
+  --label "$label" \
+  --network "$net" \
+  --dns 1.1.1.1 --dns 9.9.9.9 --dns-search . \
+  --stop-timeout 5 \
+  --volume "$vol:/var/spool/squid" \
+  "$image" >/dev/null`;
+
+/**
+ * Ensures the single shared Squid caching package mirror for this image content is running and accepting
+ * connections on both 3128 (forward proxy for apt) and 3129 (Alpine apk accelerator). One container per image hash
+ * owns its bounded cache volume so parallel workers and checkouts share cached packages without racing on Squid's
+ * `cache_dir` / `swap.state`.
+ */
+export const ensureMirror = Effect.fn("Check.ensureMirror")(
+  function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const image = yield* DockerImage.buildOnce({
+      name: "check-pkg-mirror",
+      directory: mirrorImageDirectory,
+    });
+    const layers = yield* docker([
+      "image",
+      "inspect",
+      "--format",
+      "{{json .RootFS.Layers}}",
+      image,
+    ]);
+    const hash = Function.pipe(
+      new Bun.CryptoHasher("sha256").update(layers).digest("hex"),
+      Str.slice(0, 16),
+    );
+    const name = `${prefix}-pkg-mirror-${hash}`;
+    const network = name;
+    const cacheVolume = `${prefix}-pkg-cache-${hash}`;
+
+    const lockDirectory = path.join(os.tmpdir(), "iae-build-locks");
+    yield* fs.makeDirectory(lockDirectory, { recursive: true });
+    const lockFile = path.join(lockDirectory, `check-pkg-mirror-${hash}.lock`);
+    yield* Process.run("flock", [
+      lockFile,
+      "sh",
+      "-ec",
+      ensureMirrorScript,
+      "_",
+      name,
+      network,
+      cacheVolume,
+      image,
+      label,
+    ]);
+
+    const address = yield* addressOn(name, network);
+    // Probe both Squid listeners with requests Squid answers locally (no upstream traffic).
+    yield* eventually(
+      Effect.all(
+        [
+          HttpClient.get(`http://${address}:3128/`).pipe(
+            Effect.filterOrFail(
+              (res) => res.status === 400 || res.status === 403,
+              (res) =>
+                CheckStageError.make({
+                  message: `unexpected status ${res.status} on Squid forward port`,
+                }),
+            ),
+          ),
+          HttpClient.post(`http://${address}:3129/`).pipe(
+            Effect.filterOrFail(
+              (res) => res.status === 403,
+              (res) =>
+                CheckStageError.make({
+                  message: `unexpected status ${res.status} on Squid Alpine port`,
+                }),
+            ),
+          ),
+        ],
+        { concurrency: "unbounded" },
+      ),
+      { every: "100 millis", within: "30 seconds" },
+    );
+
+    return { name, network, address, cacheVolume } satisfies PackageMirror;
+  },
+  Effect.mapError((cause) =>
+    Schema.is(CheckStageError)(cause)
+      ? cause
+      : CheckStageError.make({ message: `package mirror: ${cause.message}` }),
+  ),
+);
 
 /** What the build and the stage's containers share: QEMU's device, and public resolvers only (this computer's
  * resolver and search domain are the lab's). Removed at once: nothing in them is kept. */
@@ -240,6 +361,16 @@ export const requestInit = (
   },
 });
 
+/** First usable host IPv4 address after Docker's `.+1` gateway in a `/27` stage subnet. */
+const stageAddressIn = (subnet: string): Effect.Effect<string, CheckStageError> => {
+  const match = /^(\d+)\.(\d+)\.(\d+)\.(\d+)\/\d+$/.exec(subnet);
+  if (match === null) {
+    return Effect.fail(CheckStageError.make({ message: `unexpected stage subnet: ${subnet}` }));
+  }
+  const [, a, b, c, d] = match;
+  return Effect.succeed(`${a}.${b}.${c}.${Number(d) + 2}`);
+};
+
 /**
  * Brings the check stage up for the enclosing scope as the fixture stack `name` (test/fixtures/Stack.ts): resumes the
  * cached snapshot in a new container and waits until the API answers the stage's token. Closing the scope removes the
@@ -247,7 +378,9 @@ export const requestInit = (
  * names of their own.
  */
 export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
-  const { image, cacheVolume } = yield* prepare(stageName);
+  const [{ image, cacheVolume }, mirror] = yield* Effect.all([prepare(stageName), ensureMirror()], {
+    concurrency: "unbounded",
+  });
 
   const since = performance.now();
   const name = yield* containerPrefix(stageName);
@@ -256,12 +389,16 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   );
   // On a network of its own, outside Docker's address pools: QEMU hands a forwarded connection on from this computer's
   // address on it, and a guest's Docker engine takes the default pools' addresses for its own networks, so an
-  // answer to an address in them would stay in the guest.
+  // answer to an address in them would stay in the guest. Also attached to the shared package mirror's network so
+  // QEMU's guestfwd reaches Squid without exposing the VM to anything else; incoming hostfwds bind only to the
+  // stage's private-network IP so other runs on the mirror bridge cannot reach this stage's API, SSH, or forwards.
   yield* stack
     .deployOnSubnet((subnet) =>
       Effect.gen(function* () {
+        const stageAddress = yield* stageAddressIn(subnet);
         const network = yield* Docker.Network("network", {
           name,
+          internal: true,
           ipam: { config: [{ subnet }] },
         });
         return yield* Docker.Container("pve", {
@@ -269,7 +406,11 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
           name,
           image,
           command: ["resume"],
-          networks: [{ name: network.name }],
+          environment: {
+            CHECK_PKG_PROXY: mirror.address,
+            CHECK_PVE_BIND: stageAddress,
+          },
+          networks: [{ name: network.name, ipv4Address: stageAddress }, { name: mirror.network }],
           volumes: [{ hostPath: cacheVolume, containerPath: "/cache", readOnly: true }],
           start: true,
         });
@@ -284,14 +425,11 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
     ),
   );
 
-  // The API at the container's own address, as the node's SSH and every forward: Docker's port proxy resets some
-  // connections when a deploy opens dozens at once.
-  const address = yield* docker([
-    "inspect",
-    "--format",
-    "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
-    name,
-  ]).pipe(Effect.mapError((cause) => CheckStageError.make({ message: cause.message })));
+  // The API at the container's own address on its stage network, as the node's SSH and every forward: Docker's port
+  // proxy resets some connections when a deploy opens dozens at once.
+  const address = yield* addressOn(name, name).pipe(
+    Effect.mapError((cause) => CheckStageError.make({ message: cause.message })),
+  );
   const url = `https://${address}:8006`;
 
   // QEMU accepts connections while the snapshot loads and they stall, so the API is asked only once `check-pve
@@ -421,6 +559,7 @@ chronyc waitsync 60 0.1 0 1 >/dev/null
     tokenSecret: Redacted.make(info.tokenSecret),
     nodeAddress,
     container: name,
+    network: name,
     address,
     forward,
     trust,

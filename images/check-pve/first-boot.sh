@@ -20,9 +20,23 @@ template=$(basename /mnt/template/alpine-*.tar.xz)
 debian=$(basename /mnt/template/debian-*.tar.zst)
 cp "/mnt/template/$template" "/mnt/template/$debian" /var/lib/vz/template/cache/
 umount /mnt/template
-# Flush disk writes and drop the template-copy page cache so dead buffers aren't frozen into /cache/ram.
-sync
-echo 3 >/proc/sys/vm/drop_caches
+
+# Route the node's apt through the check-stage caching package mirror (QEMU guestfwd at 10.0.2.250:3128), turn off the
+# subscription-only enterprise sources (which answer 401 without a subscription), and add pve-no-subscription.
+for paid in /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources; do
+  [[ -f $paid ]] && printf 'Enabled: no\n' >>"$paid"
+done
+cat >/etc/apt/sources.list.d/pve-no-subscription.sources <<'EOF'
+Types: deb
+URIs: http://download.proxmox.com/debian/pve
+Suites: trixie
+Components: pve-no-subscription
+Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+EOF
+cat >/etc/apt/apt.conf.d/99-check-proxy <<'EOF'
+Acquire::http::Proxy "http://10.0.2.250:3128";
+Acquire::https::Proxy "http://10.0.2.250:3128";
+EOF
 
 # The stage's way in for root: `check-pve build` made the key and keeps it in its cache. Each run brings its own SSH CA
 # in with it (test/fixtures/ProxmoxVe.ts).

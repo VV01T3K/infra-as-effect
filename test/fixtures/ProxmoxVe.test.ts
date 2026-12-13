@@ -12,6 +12,8 @@ import * as Random from "effect/Random";
 import * as Redacted from "effect/Redacted";
 import * as Str from "effect/String";
 import * as Process from "../../src/lib/Process.ts";
+import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
+import { makeIdentity, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as Check from "./ProxmoxVe.ts";
 
 const { test, beforeAll } = Test.make({ providers: Layer.empty });
@@ -54,7 +56,7 @@ test(
 );
 
 test(
-  "the node reaches nothing outside the VM: a listener on this computer's Docker bridge gets no connection",
+  "the node reaches only the allowlisted package mirror through guestfwd and never a listener on this computer",
   Effect.gen(function* () {
     const pve = yield* stage;
     const suffix = yield* Random.nextIntBetween(0, 0xffff_ffff);
@@ -81,7 +83,8 @@ test(
       peer,
     ]);
     const address = Str.trim(inspected);
-    // The node fetches the URL itself (Proxmox VE's "download from URL" check).
+
+    // Direct connection from the node to the Docker bridge listener fails (`restrict=on`).
     const target = encodeURIComponent(`http://${address}:8888/probe`);
     const response = yield* HttpClient.get(
       `${pve.url}/api2/json/nodes/${pve.node}/query-url-metadata?url=${target}`,
@@ -93,6 +96,95 @@ test(
     const logs = yield* Process.run("docker", ["logs", peer]);
     expect({ status: response.status, body, logs }).toMatchObject({ logs: "" });
     expect(response.status).not.toBe(200);
+
+    // Inside the VM: first prove both guestfwds (3128 forward, 3129 Alpine accel) actually reach Squid,
+    // then assert Squid explicitly refuses the matching listener on port 8888 (HTTP and CONNECT) and non-80 ports.
+    const ca = yield* CertificateAuthority.makeLocal;
+    const reach = yield* pve.trust(ca);
+    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
+      Effect.provideService(CertificateAuthority, ca),
+    );
+    const ssh = yield* SshClient.make({ identity, user: "root", ...reach });
+
+    const debOk = yield* ssh.run(
+      pve.node,
+      "curl -sS --max-time 15 -x http://10.0.2.250:3128 -D - -o /dev/null http://deb.debian.org/debian/dists/trixie/InRelease",
+    );
+    expect(debOk).toStartWith("HTTP/1.1 200 ");
+    expect(debOk).toContain("Via: 1.1 ");
+
+    const alpOk = yield* ssh.run(
+      pve.node,
+      "curl -sS --max-time 15 -D - -o /dev/null http://10.0.2.250:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz",
+    );
+    expect(alpOk).toStartWith("HTTP/1.1 200 ");
+    expect(alpOk).toContain("Via: 1.1 ");
+
+    const refusedHttp = yield* ssh.run(
+      pve.node,
+      `curl -sS --max-time 5 -x http://10.0.2.250:3128 -D - -o /dev/null http://${address}:8888/probe`,
+    );
+    expect(refusedHttp).toStartWith("HTTP/1.1 403 ");
+    expect(refusedHttp).toContain("X-Squid-Error: ERR_ACCESS_DENIED");
+
+    const refusedConnect = yield* ssh.exec(
+      pve.node,
+      `curl -sS --max-time 5 -x http://10.0.2.250:3128 -o /dev/null https://${address}:8888/probe`,
+    );
+    expect(refusedConnect.exitCode).not.toBe(0);
+    expect(refusedConnect.stderr).toContain("403");
+
+    const refusedPort = yield* ssh.run(
+      pve.node,
+      "curl -sS --max-time 5 -x http://10.0.2.250:3128 -D - -o /dev/null http://deb.debian.org:8080/debian/dists/trixie/InRelease",
+    );
+    expect(refusedPort).toStartWith("HTTP/1.1 403 ");
+    expect(refusedPort).toContain("X-Squid-Error: ERR_ACCESS_DENIED");
+
+    const logsAfter = yield* Process.run("docker", ["logs", peer]);
+    expect(logsAfter).toBe("");
+
+    // Incoming QEMU hostfwds (API, SSH, and dynamic `forward`) bind only to the stage's private-network IP, never to
+    // its address on the shared package-mirror bridge, so peer stages on the mirror network cannot reach them.
+    const mirror = yield* Check.ensureMirror();
+    const inspectedMirror = yield* Process.run("docker", [
+      "inspect",
+      "--format",
+      `{{(index .NetworkSettings.Networks "${mirror.network}").IPAddress}}`,
+      pve.container,
+    ]);
+    const mirrorAddress = Str.trim(inspectedMirror);
+    expect(mirrorAddress).not.toBe("");
+    expect(mirrorAddress).not.toBe(pve.address);
+
+    const forwarded = yield* pve.forward(pve.nodeAddress, 22);
+    const forwardedPort = Str.split(forwarded, ":")[1] ?? "";
+    expect(forwardedPort).toMatch(/^\d+$/);
+    const stageBanner = yield* Process.run("ssh-keyscan", [
+      "-T",
+      "5",
+      "-t",
+      "ed25519",
+      "-p",
+      forwardedPort,
+      pve.address,
+    ]);
+    expect(stageBanner).toContain("ssh-ed25519 ");
+
+    const mirrorProbe = yield* Process.exec("docker", [
+      "run",
+      "--rm",
+      "--network",
+      mirror.network,
+      "--dns-search",
+      ".",
+      "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
+      "sh",
+      "-c",
+      `for p in 8006 22 ${forwardedPort}; do if nc -z -w 2 "${mirrorAddress}" "$p"; then echo "OPEN:$p"; exit 1; fi; done; echo ALL_REFUSED`,
+    ]);
+    expect(mirrorProbe.exitCode).toBe(0);
+    expect(Str.trim(mirrorProbe.stdout)).toBe("ALL_REFUSED");
   }),
-  { timeout: 60_000 },
+  { timeout: 120_000 },
 );

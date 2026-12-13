@@ -315,12 +315,15 @@ accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), pre
 
 **Check stage:** Proxmox VE 9.3 (the ISO and SHA-256 infra-as-script's `inventory/hosts.yml` pins), installed
 unattended once into a cached volume; a memory snapshot after boot; each run resumes it on a throwaway overlay and
-publishes the API on a random localhost port. Nothing in it reaches the lab, or anything else: the VM and its guests
-have no way out, while building too (QEMU's user network with `restrict=on` only forwards ports in), no lab DNS, no
-ACME. The image downloads what the VM needs (the ISO, pinned Alpine and Debian templates, each carrying the packages
-the lab's guests install in its package cache) and the container hands it in. The node's SSH takes a key made at
-build time; each run makes the node trust its `CertificateAuthority` (`trust`), and reaches the guests through the
-node (`ProxyJump`) and their ports through ports of the stage container (`forward`, QEMU's `hostfwd_add`).
+publishes the API on a random localhost port. Nothing in it reaches the lab, ACME, or arbitrary hosts: the VM and its
+guests keep QEMU's user network with `restrict=on` (and no outbound access while building), no lab DNS, and on resume
+only `guestfwd` forwards (`10.0.2.250:3128` for apt, `10.0.2.250:3129` for Alpine apk) to a shared allowlisted Squid
+caching mirror (`images/check-pkg-mirror`, bounded 2 GiB Docker cache volume caching HTTP 200 `.deb`/`.udeb`/`.apk`
+archives only; Tailscale's HTTPS source uses `CONNECT` and still needs internet even with a warm cache). The image
+downloads the ISO and pinned Alpine and Debian templates (pointed at `10.0.2.250:3128`/`3129`) and hands them in. The
+node's SSH takes a key made at build time; each run makes the node trust its `CertificateAuthority` (`trust`), and
+reaches the guests through the node (`ProxyJump`) and their ports through ports of the stage container (`forward`,
+QEMU's `hostfwd_add`).
 
 **Killed runs:** a stage's finalizers remove what it made, but Ctrl-C ends `bun test` without them. A stage's
 containers and networks are Alchemy resources of a named fixture stack in this worktree's `.alchemy` state

@@ -145,7 +145,7 @@ const guests = (stage: Check.CheckStage, debianMemory = 512) =>
       network: network(debian.address),
       nameservers: [stage.nodeAddress],
     });
-    // From the template's package cache: the VM has no way out.
+    // Installed through the check stage's caching package mirror (no general way out).
     const tools = yield* Host.Package("smartmontools", { host: plain.host, name: "smartmontools" });
     return { docker: engine.host, debian: tools.host };
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
