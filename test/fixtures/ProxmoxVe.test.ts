@@ -181,7 +181,9 @@ test(
       "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
       "sh",
       "-c",
-      `for p in 8006 22 ${forwardedPort}; do if nc -z -w 2 "${mirrorAddress}" "$p"; then echo "OPEN:$p"; exit 1; fi; done; echo ALL_REFUSED`,
+      // Positive control: prove `nc` works and reaches Squid on the shared mirror network before asserting that
+      // the stage's hostfwds on that network are refused (otherwise a broken `nc` would look like "refused").
+      `nc -z -w 2 "${mirror.address}" 3128 && nc -z -w 2 "${mirror.address}" 3129 || { echo "MIRROR_UNREACHABLE"; exit 1; }; for p in 8006 22 ${forwardedPort}; do if nc -z -w 2 "${mirrorAddress}" "$p"; then echo "OPEN:$p"; exit 1; fi; done; echo ALL_REFUSED`,
     ]);
     expect(mirrorProbe.exitCode).toBe(0);
     expect(Str.trim(mirrorProbe.stdout)).toBe("ALL_REFUSED");

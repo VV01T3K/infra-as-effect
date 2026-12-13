@@ -315,7 +315,7 @@ accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), pre
 
 **Check stage:** Proxmox VE 9.3 (the ISO and SHA-256 infra-as-script's `inventory/hosts.yml` pins), installed
 unattended once into a cached volume; a memory snapshot after boot; each run resumes it on a throwaway overlay and
-publishes the API on a random localhost port. Nothing in it reaches the lab, ACME, or arbitrary hosts: the VM and its
+exposes the API on the stage's private-network address on port 8006. Nothing in it reaches the lab, ACME, or arbitrary hosts: the VM and its
 guests keep QEMU's user network with `restrict=on` (and no outbound access while building), no lab DNS, and on resume
 only `guestfwd` forwards (`10.0.2.250:3128` for apt, `10.0.2.250:3129` for Alpine apk) to a shared allowlisted Squid
 caching mirror (`images/check-pkg-mirror`, bounded 2 GiB Docker cache volume caching HTTP 200 `.deb`/`.udeb`/`.apk`

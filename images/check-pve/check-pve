@@ -90,13 +90,32 @@ wait_for_socket() {
 
 fetch_iso() {
   local iso=/iso/$PVE_ISO_SHA256.iso
-  exec 8>/iso/.lock
-  flock 8
+  exec 8>/iso/.lock || return 1
+  if ! flock 8; then
+    exec 8>&-
+    return 1
+  fi
   if [[ ! -f $iso ]]; then
     log "downloading $PVE_ISO_FILE"
-    curl -fsSL --retry 3 -o "$iso.part" "https://download.proxmox.com/iso/$PVE_ISO_FILE"
-    echo "$PVE_ISO_SHA256  $iso.part" | sha256sum -c --quiet
-    mv "$iso.part" "$iso"
+    # Bound connect, stall, and total wall time (across retries) because fetch_iso holds both /cache/.lock and
+    # /iso/.lock. Propagate failures explicitly: `iso=$(fetch_iso)` clears errexit inside the command substitution.
+    if ! timeout --kill-after=10 1800 curl -fsSL --connect-timeout 30 --speed-limit 10240 --speed-time 60 \
+      --max-time 1800 --retry 3 --retry-delay 5 --retry-max-time 1800 \
+      -o "$iso.part" "https://download.proxmox.com/iso/$PVE_ISO_FILE"; then
+      rm -f "$iso.part"
+      exec 8>&-
+      return 1
+    fi
+    if ! echo "$PVE_ISO_SHA256  $iso.part" | sha256sum -c --quiet; then
+      rm -f "$iso.part"
+      exec 8>&-
+      return 1
+    fi
+    if ! mv "$iso.part" "$iso"; then
+      rm -f "$iso.part"
+      exec 8>&-
+      return 1
+    fi
   fi
   exec 8>&-
   echo "$iso"
