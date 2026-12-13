@@ -1,6 +1,7 @@
 import * as Technitium from "@distilled.cloud/technitium";
 import * as User from "@distilled.cloud/technitium/user";
-import type * as Duration from "effect/Duration";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
@@ -17,7 +18,18 @@ export type NodeError = NodeUnreachable | TechnitiumForbidden | TechnitiumReques
 export type Requirements = Credentials | HttpClient.HttpClient;
 
 /** How long a call may take before the node counts as not answering. */
-const callTimeout: Duration.Input = "30 seconds";
+const defaultCallTimeout = Duration.seconds(30);
+
+export interface ClientOptions {
+  /** How long one HTTP call to a node may take before the node counts as unreachable. */
+  readonly callTimeout: Duration.Duration;
+}
+
+/** The client's settings, read when a provider calls a node. Tests shorten the timeout; deploys keep the default. */
+export const ClientOptions = Context.Reference<ClientOptions>(
+  "infra-as-effect/Technitium/Client/ClientOptions",
+  { defaultValue: () => ({ callTimeout: defaultCallTimeout }) },
+);
 
 type Call<A> = Effect.Effect<
   A,
@@ -39,7 +51,7 @@ const callWith = <A>(
   token: Redacted.Redacted,
   operation: string,
   effect: Call<A>,
-  timeout: Duration.Input = callTimeout,
+  timeout: Duration.Input = defaultCallTimeout,
   refusal = false,
 ): Effect.Effect<A, NodeError, HttpClient.HttpClient> => {
   const fields = (error: Error) => ({ url, operation, reason: reasonOf(error) });
@@ -97,6 +109,7 @@ export interface Session {
  */
 export const session = Effect.fnUntraced(function* (url: string) {
   const login = yield* yield* Credentials;
+  const { callTimeout } = yield* ClientOptions;
   const context = yield* Effect.context<HttpClient.HttpClient>();
   const origin = yield* Technitium.normalizeApiUrl(url).pipe(
     Effect.mapError((error) =>
@@ -122,7 +135,7 @@ export const session = Effect.fnUntraced(function* (url: string) {
   const token = loggedIn.token;
   yield* Effect.addFinalizer(() =>
     // A session a join ended (it replaces the node's users) or that expired is gone already: nothing is left to end.
-    callWith(origin, token, "logging out", User.logout({})).pipe(
+    callWith(origin, token, "logging out", User.logout({}), callTimeout).pipe(
       Effect.provideContext(context),
       Effect.ignore,
     ),
@@ -130,7 +143,7 @@ export const session = Effect.fnUntraced(function* (url: string) {
   const result: Session = {
     url: origin,
     call: (operation, effect, options) =>
-      callWith(origin, token, operation, effect, options?.timeout).pipe(
+      callWith(origin, token, operation, effect, options?.timeout ?? callTimeout).pipe(
         Effect.provideContext(context),
       ),
   };

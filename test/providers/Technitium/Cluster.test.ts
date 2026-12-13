@@ -34,9 +34,13 @@ const { test, beforeAll } = Test.make({
           Effect.map(Nodes.requestInit),
           Layer.effect(FetchHttpClient.RequestInit),
         ),
-        // Every node here answers once it has started; only the stopped primary never does, and the deploy that
-        // finds it gone needs only one wait, not two minutes of them.
-        Layer.succeed(Technitium.ClusterOptions, { readyTimeout: Duration.seconds(5) }),
+        // Every node here answers once it has started; only the stopped primary never does, so short call/ready
+        // timeouts avoid waiting on Linux ARP/SYN timeouts for a stopped container.
+        Layer.succeed(Technitium.ClientOptions, { callTimeout: Duration.seconds(2) }),
+        Layer.succeed(Technitium.ClusterOptions, {
+          readyTimeout: Duration.seconds(1),
+          readyPoll: Duration.millis(250),
+        }),
       ),
     ),
   ),
@@ -177,8 +181,9 @@ test.provider(
       yield* stack.destroy();
 
       // Two new servers form the cluster; the first one starts it.
-      const ns1 = yield* nodes.start("ns1");
-      const ns2 = yield* nodes.start("ns2");
+      const started = yield* nodes.startAll(["ns1", "ns2"]);
+      const ns1 = yield* Effect.fromOption(Arr.get(started, 0));
+      const ns2 = yield* Effect.fromOption(Arr.get(started, 1));
       // A zone of the cluster's domain that exists already is never taken over.
       yield* nodes.api(ns1, "zones/create", { zone: domain, type: "Primary" });
       const taken: unknown = yield* Effect.flip(

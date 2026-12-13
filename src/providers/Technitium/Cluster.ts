@@ -27,6 +27,7 @@ import {
   SplitBrain,
   TechnitiumRequestFailed,
 } from "./Errors.ts";
+import { clearPrimary, recordPrimary } from "./Primary.ts";
 import type { Providers } from "./Providers.ts";
 
 export interface ClusterNode {
@@ -110,7 +111,12 @@ const resourceType = "Technitium.Cluster";
 export interface ClusterOptions {
   /** How long a deploy waits for a node that does not answer before it gives up on it. */
   readonly readyTimeout: Duration.Duration;
+  /** How often a deploy asks a node that does not answer again. Defaults to 2 seconds. */
+  readonly readyPoll?: Duration.Duration;
 }
+
+/** How often a deploy asks a node that does not answer again when `ClusterOptions.readyPoll` is unset. */
+const defaultReadyPoll = Duration.seconds(2);
 
 /** The cluster provider's settings, read when it is built. Tests shorten the wait; deploys keep the default. */
 export const ClusterOptions = Context.Reference<ClusterOptions>(
@@ -118,8 +124,6 @@ export const ClusterOptions = Context.Reference<ClusterOptions>(
   { defaultValue: () => ({ readyTimeout: Duration.minutes(2) }) },
 );
 
-/** How often a deploy asks a node that does not answer again. */
-const readyPoll = "2 seconds";
 /** How long joining, promoting and leaving may take: the node talks to the primary meanwhile. */
 const clusterCallTimeout = "2 minutes";
 
@@ -390,7 +394,7 @@ export const ClusterProvider = Provider.effect(
   Effect.gen(function* () {
     // Calls run with the credentials and HTTP client the stack provides when it builds the providers.
     const context = yield* Effect.context<Requirements>();
-    const { readyTimeout } = yield* ClusterOptions;
+    const { readyTimeout, readyPoll = defaultReadyPoll } = yield* ClusterOptions;
 
     /**
      * Observes the nodes until every one answers, or until only the primary does not and `promote` names another
@@ -532,6 +536,12 @@ export const ClusterProvider = Provider.effect(
             reason: "the nodes list it as their primary, but it is not one of the nodes",
           });
         }
+        if (assessment.primary.member !== undefined) {
+          yield* recordPrimary({
+            domain: props.domain,
+            url: assessment.primary.member.node.url,
+          });
+        }
         const attributes = attributesOf(props, node);
         return output === undefined ? Unowned(attributes) : attributes;
       }, Effect.provideContext(context)),
@@ -547,6 +557,12 @@ export const ClusterProvider = Provider.effect(
         const assessment = yield* observeAll(props).pipe(
           Effect.flatMap((observations) => assess(props, observations, output?.primary)),
         );
+        if (assessment.primary?.member !== undefined) {
+          yield* recordPrimary({
+            domain: props.domain,
+            url: assessment.primary.member.node.url,
+          });
+        }
         return converged(props, assessment, output)
           ? ({ action: "noop" } as const)
           : { action: "update" as const, stables: ["domain"] };
@@ -719,6 +735,7 @@ export const ClusterProvider = Provider.effect(
         }
         const failed = Arr.head(failures);
         if (Option.isSome(failed)) return yield* failed.value;
+        yield* recordPrimary({ domain: props.domain, url: primary.node.url });
         return attributesOf(props, primary.node);
       }, Effect.provideContext(context)),
 
@@ -768,6 +785,7 @@ export const ClusterProvider = Provider.effect(
               timeout: clusterCallTimeout,
             });
             yield* deleteDomainZone(props, api);
+            yield* clearPrimary(props.domain);
           }),
         );
       }, Effect.provideContext(context)),

@@ -188,8 +188,8 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
   const answering = (url: string) =>
     login(url).pipe(eventually({ within: "90 seconds" }), Effect.asVoid);
 
-  /** Starts server `name` on an empty volume: a new node, or one rebuilt. */
-  const start = Effect.fnUntraced(function* (name: string) {
+  /** Generates a server certificate and appends the server to the fixture stack without deploying yet. */
+  const prepareServer = Effect.fnUntraced(function* (name: string) {
     const n = yield* Ref.updateAndGet(generation, Num.increment);
     const container = `${prefix}-${name}-${n}`;
     yield* openssl([
@@ -237,12 +237,25 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
       "pass:test",
     ]);
     yield* fs.chmod(file(`${container}.pfx`), 0o644);
-    yield* Ref.update(
-      servers,
-      Arr.append({ name, container, certificate: file(`${container}.pfx`) }),
-    );
+    const server: Server = { name, container, certificate: file(`${container}.pfx`) };
+    yield* Ref.update(servers, Arr.append(server));
+    return server;
+  });
+
+  /** Starts servers in `names` together on empty volumes, waiting for all of them in parallel. */
+  const startAll = Effect.fnUntraced(function* (names: ReadonlyArray<string>) {
+    const added = yield* Effect.forEach(names, prepareServer, { concurrency: 1 });
     yield* declare;
-    return yield* ready(name, container);
+    return yield* Effect.forEach(added, (server) => ready(server.name, server.container), {
+      concurrency: "unbounded",
+    });
+  });
+
+  /** Starts server `name` on an empty volume: a new node, or one rebuilt. */
+  const start = Effect.fnUntraced(function* (name: string) {
+    const server = yield* prepareServer(name);
+    yield* declare;
+    return yield* ready(server.name, server.container);
   });
 
   const ready = Effect.fnUntraced(function* (name: string, container: string) {
@@ -269,7 +282,7 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
       Effect.map((body) => body.response),
     );
 
-  return { ca, network, start, stop, restart, remove, api };
+  return { ca, network, start, startAll, stop, restart, remove, api };
 });
 
 /** The IPv4 addresses `server` answers for `name`; an empty list when it answers none, or not at all. */

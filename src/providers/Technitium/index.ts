@@ -1,4 +1,5 @@
 export * from "./Blocklists.ts";
+export { ClientOptions } from "./Client.ts";
 export * from "./Cluster.ts";
 export * from "./Credentials.ts";
 export * from "./Errors.ts";
