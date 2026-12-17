@@ -5,7 +5,6 @@
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
 import * as Test from "@alchemy.run/test/Bun";
-import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -25,13 +24,14 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as TailscaleProvider from "../../src/providers/Tailscale/index.ts";
 import { policy, Tailscale } from "../../src/Tailscale/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
-import type * as Dev from "../fixtures/DevGuests.ts";
+import * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
 import {
   config as headscaleConfig,
   derpMap,
   image as headscaleImage,
 } from "../fixtures/Headscale.ts";
+import { actions } from "../fixtures/Plan.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
 
 const tag = "tag:interloper";
@@ -188,14 +188,6 @@ const inHeadscale = (headscale: string, nodeId: string) =>
     }),
   );
 
-const stdoutInGuest = (guest: Dev.Guest, script: string) =>
-  docker(["exec", guest.name, "sh", "-c", script]);
-
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
-
 const router = (host: string, authKey: Redacted.Redacted, tags: ReadonlyArray<string> = [tag]) =>
   Effect.gen(function* () {
     const { node } = yield* Tailscale("interloper", {
@@ -221,12 +213,12 @@ test.provider(
       const deployed = yield* stack.deploy(router(first.address, authKey));
       const node = yield* inHeadscale(headscale, deployed.nodeId);
       expect(node).toEqual({ name: "interloper", online: true, tags: [tag], approved });
-      const forwarding = yield* stdoutInGuest(
+      const forwarding = yield* Dev.inGuest(
         first,
         "sysctl -n net.ipv4.ip_forward net.ipv6.conf.all.forwarding",
       );
       expect(forwarding).toBe("1\n1");
-      const keyFile = yield* stdoutInGuest(
+      const keyFile = yield* Dev.inGuest(
         first,
         "stat -c '%a %U' /etc/infra-as-effect/tailscale-auth-key",
       );
@@ -236,7 +228,7 @@ test.provider(
       expect(Arr.dedupe(Record.values(actions(again)))).toEqual(["noop"]);
 
       // Changed by hand: source NAT off, a route gone. The plan sees it; the deploy puts it back, same node.
-      yield* stdoutInGuest(
+      yield* Dev.inGuest(
         first,
         "tailscale set --snat-subnet-routes=false --advertise-routes=10.1.0.30/32",
       );
@@ -244,7 +236,7 @@ test.provider(
       expect(actions(drifted)["node"]).toBe("update");
       const restored = yield* stack.deploy(router(first.address, authKey));
       expect(restored.nodeId).toBe(deployed.nodeId);
-      const prefs = yield* stdoutInGuest(first, "tailscale debug prefs").pipe(
+      const prefs = yield* Dev.inGuest(first, "tailscale debug prefs").pipe(
         Effect.flatMap(
           Schema.decodeUnknownEffect(
             Schema.fromJsonString(
@@ -257,7 +249,7 @@ test.provider(
 
       // Rebuilt: the guest comes back at its address with nothing of Tailscale's. The same key makes a new node,
       // its routes approved with no one asked.
-      yield* stdoutInGuest(
+      yield* Dev.inGuest(
         first,
         "systemctl stop tailscaled && DEBIAN_FRONTEND=noninteractive apt-get -qq -y purge tailscale >/dev/null && rm -rf /var/lib/tailscale /etc/infra-as-effect /etc/sysctl.d/99-tailscale.conf /etc/apt/sources.list.d/tailscale.sources && sysctl -q -w net.ipv4.ip_forward=0",
       );
@@ -273,7 +265,7 @@ test.provider(
       expect(retaggedNode?.tags).toEqual([spare]);
 
       yield* stack.destroy();
-      const left = yield* stdoutInGuest(
+      const left = yield* Dev.inGuest(
         first,
         "command -v tailscale || echo none; [ -e /etc/infra-as-effect/tailscale-auth-key ] && echo key || echo no-key",
       );

@@ -4,7 +4,6 @@
 import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
-import * as Plan from "alchemy/Plan";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import { State } from "alchemy/State";
 import * as Arr from "effect/Array";
@@ -33,6 +32,7 @@ import * as Host from "../../../src/providers/Host/index.ts";
 import * as OpenBao from "../../../src/providers/OpenBao/index.ts";
 import * as Dev from "../../fixtures/DevGuests.ts";
 import * as OpenBaoStage from "../../fixtures/OpenBaoServer.ts";
+import { actions } from "../../fixtures/Plan.ts";
 
 interface Ready {
   readonly stage: OpenBaoStage.OpenBaoStage;
@@ -224,12 +224,6 @@ const lab = (options: LabOptions) =>
     });
     return { userCa: userCa.publicKey, hostCa: hostCa.publicKey, roleId: agent.roleId };
   });
-
-/** Every planned action, by logical id; deletions included. */
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
 
 const ids = [
   "kv",

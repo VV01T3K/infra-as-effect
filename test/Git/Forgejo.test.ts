@@ -309,15 +309,9 @@ const lab = (f: Fixture) =>
     // The test's data goes with it.
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 
-/** Runs `script` in the guest without SSH: what the tests observe does not go through the providers. */
-const inGuest = (guest: Dev.Guest, script: string, stdin?: string) =>
-  Process.run("docker", ["exec", "-i", guest.name, "sh", "-c", script], {
-    stdin: stdin ?? "",
-  }).pipe(Effect.map(Str.trim));
-
 /** The regular files under the guest's `/opt` and Docker volumes that hold `secret`, given on standard input. */
 const filesHolding = (guest: Dev.Guest, secret: Redacted.Redacted) =>
-  inGuest(
+  Dev.inGuest(
     guest,
     'p=$(mktemp) && cat > "$p" && find /opt /var/lib/docker/volumes -type f -exec grep -lF -f "$p" {} + ; rm -f "$p"',
     Redacted.value(secret),
@@ -327,11 +321,11 @@ const filesHolding = (guest: Dev.Guest, secret: Redacted.Redacted) =>
 const leftovers = (guest: Dev.Guest) =>
   Effect.all(
     {
-      containers: inGuest(guest, "docker ps -a --format '{{.Names}}'"),
-      networks: inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
-      volumes: inGuest(guest, "docker volume ls -q"),
-      images: inGuest(guest, "docker images -a -q --no-trunc"),
-      files: inGuest(guest, "ls -A /opt"),
+      containers: Dev.inGuest(guest, "docker ps -a --format '{{.Names}}'"),
+      networks: Dev.inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
+      volumes: Dev.inGuest(guest, "docker volume ls -q"),
+      images: Dev.inGuest(guest, "docker images -a -q --no-trunc"),
+      files: Dev.inGuest(guest, "ls -A /opt"),
     },
     { concurrency: 1 },
   );
@@ -597,7 +591,7 @@ test.provider(
       // On the guest only in its secret file, in a folder only root may enter.
       const onDisk = yield* filesHolding(f.forgejoGuest, password);
       expect(onDisk).toBe("/opt/forgejo-secrets/admin_password");
-      const secretFiles = yield* inGuest(
+      const secretFiles = yield* Dev.inGuest(
         f.forgejoGuest,
         "stat -c '%n %a %u:%g' /opt/forgejo-secrets /opt/forgejo-secrets/*",
       );
@@ -609,13 +603,13 @@ test.provider(
         ),
       ]);
       // The backup's dump: the data as a tar, taken while Forgejo is paused, and Forgejo running again after it.
-      const dumped = yield* inGuest(
+      const dumped = yield* Dev.inGuest(
         f.forgejoGuest,
         `rm -rf /var/tmp/forgejo-dump && mkdir /var/tmp/forgejo-dump && DUMP=/var/tmp/forgejo-dump && export DUMP && (${Git.dataDump({ container: "forgejo" })}) && tar -tf "$DUMP/forgejo.tar" | grep -c -E '^./(data/gitea.db|git/repositories/)' && docker inspect --format '{{.State.Status}}' forgejo && rm -rf "$DUMP"`,
       );
       expect(Str.split(dumped, "\n")[1]).toBe("running");
       expect(Number(Str.split(dumped, "\n")[0])).toBeGreaterThan(1);
-      const runnerToken = yield* inGuest(
+      const runnerToken = yield* Dev.inGuest(
         f.deployGuest,
         "stat -c '%n %a %u:%g' /opt/forgejo-runner-secrets/token",
       );
@@ -624,7 +618,7 @@ test.provider(
       const env = yield* Effect.forEach(
         [f.forgejoGuest, f.checkGuest, f.deployGuest],
         (guest) =>
-          inGuest(guest, "docker inspect --format '{{json .Config.Env}}' $(docker ps -aq)"),
+          Dev.inGuest(guest, "docker inspect --format '{{json .Config.Env}}' $(docker ps -aq)"),
         { concurrency: 1 },
       ).pipe(Effect.map(Arr.join("\n")));
       expect(env).toContain(`FORGEJO_ADMIN_USERNAME=${admin.username}`);
@@ -725,7 +719,7 @@ test.provider(
           eventually({ within: "2 minutes" }),
         );
       yield* named("Forgejo");
-      yield* inGuest(
+      yield* Dev.inGuest(
         f.forgejoGuest,
         "sed -i 's|^APP_NAME = Forgejo$|APP_NAME = Drifted|' /opt/forgejo/app.ini && docker restart forgejo >/dev/null",
       );

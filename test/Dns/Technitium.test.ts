@@ -232,9 +232,6 @@ const lab = (f: Fixture, www: string) =>
     return { primary: cluster.primary };
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 
-const inGuest = (guest: Dev.Guest, script: string) =>
-  docker(["exec", guest.name, "sh", "-c", script]).pipe(Effect.map(Str.trim));
-
 class Unexpected extends Schema.TaggedError<Unexpected, { readonly brand: unique symbol }>()(
   "Unexpected",
   { message: Schema.String },
@@ -258,9 +255,9 @@ const servedSubject = (guest: Dev.Guest) =>
 const leftovers = (guest: Dev.Guest) =>
   Effect.all(
     {
-      containers: inGuest(guest, "docker ps -a --format '{{.Names}}'"),
-      volumes: inGuest(guest, "docker volume ls -q"),
-      files: inGuest(guest, "ls -A /opt"),
+      containers: Dev.inGuest(guest, "docker ps -a --format '{{.Names}}'"),
+      volumes: Dev.inGuest(guest, "docker volume ls -q"),
+      files: Dev.inGuest(guest, "ls -A /opt"),
     },
     { concurrency: 1 },
   );
@@ -284,12 +281,12 @@ test.provider(
           );
           expect(answer).toEqual(["10.9.8.7"]);
           // In a secret file only: never in the container's environment.
-          const environment = yield* inGuest(
+          const environment = yield* Dev.inGuest(
             guest,
             "docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' technitium",
           );
           expect(environment).not.toContain(Redacted.value(password));
-          const secrets = yield* inGuest(
+          const secrets = yield* Dev.inGuest(
             guest,
             "stat -c '%n %a %u:%g' /opt/technitium-secrets /opt/technitium-secrets/*",
           );

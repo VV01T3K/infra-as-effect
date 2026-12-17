@@ -19,6 +19,7 @@ import * as Redacted from "effect/Redacted";
 import * as Inventory from "../../src/Inventory.ts";
 import * as Cloudflare from "../../src/providers/Cloudflare/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
+import { actions } from "../fixtures/Plan.ts";
 import * as Fake from "../providers/Cloudflare/Fake.ts";
 
 const connection = Deferred.makeUnsafe<Cloudflare.Connection>();
@@ -78,11 +79,6 @@ const edge = (labRoutes: Routes, origin = "10.99.0.2") =>
     ],
     access: [{ route: "blog", include: [{ email: "owner@example.test" }] }],
   });
-
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
 
 const recordsNamed = (fake: Fake.FakeCloudflare, name: string) =>
   Arr.filter([...fake.records.values()], (record) => record["name"] === name);

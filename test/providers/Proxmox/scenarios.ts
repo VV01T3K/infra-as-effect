@@ -6,7 +6,6 @@ import type * as Test from "@alchemy.run/test/Bun";
 import * as Core from "@alchemy.run/test/Core";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import { DestroyError } from "alchemy/Apply";
-import * as Plan from "alchemy/Plan";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as State from "alchemy/State";
 import * as Arr from "effect/Array";
@@ -21,6 +20,7 @@ import * as Str from "effect/String";
 import { createConfig, type Observed } from "../../../src/providers/Proxmox/Config.ts";
 import * as Proxmox from "../../../src/providers/Proxmox/index.ts";
 import type { ProxmoxNode } from "../../../src/providers/Proxmox/Node.ts";
+import { actions } from "../../fixtures/Plan.ts";
 
 /** A guest as a test sees it, past the provider. */
 export interface Observation {
@@ -56,12 +56,6 @@ export interface Environment {
 }
 
 type Harness = ReturnType<typeof Test.make>;
-
-/** Every planned action, by logical id; deletions included. */
-export const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
 
 const props = (
   environment: Environment,

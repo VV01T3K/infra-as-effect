@@ -178,7 +178,7 @@ const resolveEdge = Effect.fnUntraced(function* (
     }),
   );
   const dnsAddress = yield* addressOn(name, stage.network);
-  yield* inGuest(guest, `printf 'nameserver ${dnsAddress}\\n' > /etc/resolv.conf`);
+  yield* Dev.inGuest(guest, `printf 'nameserver ${dnsAddress}\\n' > /etc/resolv.conf`);
 });
 
 const bouncerKey = Redacted.make(`test-${SecureRandom.uuidV4Unsafe()}`);
@@ -281,19 +281,15 @@ const lab = (guest: Dev.Guest, pebbleCa: string, backendCa: string, labRoutes: R
     };
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 
-/** Runs `script` in the guest without SSH: what the tests observe does not go through the providers. */
-const inGuest = (guest: Dev.Guest, script: string) =>
-  Process.run("docker", ["exec", guest.name, "sh", "-c", script]).pipe(Effect.map(Str.trim));
-
 /** What the guest holds that the lab could leave behind. */
 const leftovers = (guest: Dev.Guest) =>
   Effect.all(
     {
-      containers: inGuest(guest, "docker ps -a --format '{{.Names}}'"),
-      networks: inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
-      volumes: inGuest(guest, "docker volume ls -q"),
-      images: inGuest(guest, "docker images -a -q --no-trunc"),
-      files: inGuest(guest, "ls -A /opt"),
+      containers: Dev.inGuest(guest, "docker ps -a --format '{{.Names}}'"),
+      networks: Dev.inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
+      volumes: Dev.inGuest(guest, "docker volume ls -q"),
+      images: Dev.inGuest(guest, "docker images -a -q --no-trunc"),
+      files: Dev.inGuest(guest, "ls -A /opt"),
     },
     { concurrency: 1 },
   );
@@ -367,7 +363,7 @@ test.provider(
       const deployed = yield* stack.deploy(lab(guest, pebbleCa, backendCa, routes));
 
       // Each secret is a file in a folder only root may enter, mounted into its container, and in no environment.
-      const secretFiles = yield* inGuest(
+      const secretFiles = yield* Dev.inGuest(
         guest,
         "stat -c '%n %a %u:%g' /opt/*-secrets /opt/*-secrets/*",
       );
@@ -379,7 +375,7 @@ test.provider(
         "/opt/crowdsec-secrets/bouncer_key_traefik 444 0:0",
         "/opt/traefik-secrets/crowdsec-key 444 0:0",
       ]);
-      const env = yield* inGuest(
+      const env = yield* Dev.inGuest(
         guest,
         "docker inspect --format '{{json .Config.Env}}' $(docker ps -aq)",
       );
@@ -392,7 +388,7 @@ test.provider(
       // Pebble makes its root anew at each start; Traefik's container is the only client on Pebble's network.
       // Trusting it alone below proves the certificate is Pebble's.
       const root = yield* eventually(
-        inGuest(
+        Dev.inGuest(
           guest,
           `docker exec ${deployed.traefik} wget -q -O - --no-check-certificate https://pebble:15000/roots/0`,
         ),
@@ -426,14 +422,14 @@ test.provider(
 
       // cloudflared runs, tries to reach Cloudflare's edge and can't (the guest has no way out), and reaches its
       // origin: Traefik at its fixed address, the route's name as the TLS server name, as the tunnel's routes dial it.
-      const state = yield* inGuest(
+      const state = yield* Dev.inGuest(
         guest,
         `docker inspect --format '{{.State.Running}} {{.RestartCount}}' ${deployed.cloudflared}`,
       );
       expect(state).toBe("true 0");
       // A failed dial of the edge address `edgeZone` gives: one line names both.
       yield* eventually(
-        inGuest(guest, `docker logs ${deployed.cloudflared} 2>&1`).pipe(
+        Dev.inGuest(guest, `docker logs ${deployed.cloudflared} 2>&1`).pipe(
           Effect.filterOrFail(
             (logs) => /ERR .*192\.0\.2\.1/.test(logs),
             () => Unexpected.make({ message: "cloudflared has not failed to reach the edge yet" }),
@@ -442,7 +438,7 @@ test.provider(
       );
       /** Asks a public route from inside cloudflared's network, the name pointed at Traefik's address. */
       const throughConnector = (headers: ReadonlyArray<string>) =>
-        inGuest(
+        Dev.inGuest(
           guest,
           Arr.join(
             [
@@ -466,7 +462,7 @@ test.provider(
       expect(viaTunnel).toContain("X-Forwarded-For: 203.0.113.7");
 
       // An invalid route fails the plan; Traefik's routes stay as they were, and it serves them.
-      const routesOnGuest = () => inGuest(guest, "sha256sum /opt/traefik/dynamic/routes.yml");
+      const routesOnGuest = () => Dev.inGuest(guest, "sha256sum /opt/traefik/dynamic/routes.yml");
       const routesBefore = yield* routesOnGuest();
       const invalid: unknown = yield* Effect.flip(
         stack.plan(
@@ -485,7 +481,7 @@ test.provider(
 
       // A new route only rewrites the routes file: Traefik reads it without a restart.
       const containerId = () =>
-        inGuest(guest, `docker inspect --format '{{.Id}}' ${deployed.traefik}`);
+        Dev.inGuest(guest, `docker inspect --format '{{.Id}}' ${deployed.traefik}`);
       const idBefore = yield* containerId();
       const withNew: Routes = { ...routes, new: { backend: "whoami", exposure: "public" } };
       const adding = yield* stack.plan(lab(guest, pebbleCa, backendCa, withNew));
@@ -498,7 +494,7 @@ test.provider(
 
       // Its static settings changed on the host and Traefik restarted: the connector's forwarded headers are replaced.
       // A deploy puts the file back and a new container reads it.
-      yield* inGuest(
+      yield* Dev.inGuest(
         guest,
         `sed -i 's|${ingress.connector}/32|192.0.2.1/32|' /opt/traefik/traefik.yml && docker restart ${deployed.traefik} >/dev/null`,
       );
@@ -527,7 +523,7 @@ test.provider(
       const warmed = yield* Clock.currentTimeMillis;
       const lanBefore = yield* ask(guest, rootFile, "admin.lab.example.test");
       expect(lanBefore.status).toBe("200");
-      yield* inGuest(guest, `docker stop ${deployed.crowdsec}`);
+      yield* Dev.inGuest(guest, `docker stop ${deployed.crowdsec}`);
       const publicWithout = yield* ask(guest, rootFile, "app.example.test");
       expect(publicWithout.status).toBe("403");
       // The bouncer's TTL map truncates expiry to whole seconds, so the entry is guaranteed live for
@@ -538,7 +534,7 @@ test.provider(
       yield* Effect.sleep(`${lanCacheSeconds + 1} seconds`);
       const lanWithout = yield* ask(guest, rootFile, "admin.lab.example.test");
       expect(lanWithout.status).toBe("200");
-      yield* inGuest(guest, `docker start ${deployed.crowdsec}`);
+      yield* Dev.inGuest(guest, `docker start ${deployed.crowdsec}`);
       yield* until(guest, rootFile, "app.example.test", "200");
 
       // A banned client is refused on the public route. Its address is the one Traefik sees, as whoami reports.
@@ -548,7 +544,7 @@ test.provider(
       );
       const client = Str.trim(Str.slice(17)(forwardedFor));
       yield* eventually(
-        inGuest(
+        Dev.inGuest(
           guest,
           `docker exec ${deployed.crowdsec} cscli decisions add --ip ${client} --duration 1h --reason test`,
         ),
@@ -557,7 +553,7 @@ test.provider(
       expect(banned.status).toBe("403");
 
       // Behind the tunnel the client is CF-Connecting-IP: a banned one is refused, another let through.
-      yield* inGuest(
+      yield* Dev.inGuest(
         guest,
         `docker exec ${deployed.crowdsec} cscli decisions add --ip 203.0.113.9 --duration 1h --reason test`,
       );

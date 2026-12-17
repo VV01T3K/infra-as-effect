@@ -16,15 +16,10 @@ import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as UniFi from "../../../src/providers/UniFi/index.ts";
 import type { ClientSpec, NetworkSpec } from "../../../src/providers/UniFi/Router.ts";
+import { actions } from "../../fixtures/Plan.ts";
 import type { RefusingRouter } from "./Refusing.ts";
 
 type Harness = ReturnType<typeof Test.make>;
-
-/** Every planned action, by logical id. */
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
 
 const unchanged = (plan: Plan.Plan) => Arr.dedupe(Record.values(actions(plan)));
 

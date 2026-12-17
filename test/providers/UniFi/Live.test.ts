@@ -3,7 +3,6 @@
 // the certificate pin.
 import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
-import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -18,6 +17,7 @@ import * as Str from "effect/String";
 import * as UniFi from "../../../src/providers/UniFi/index.ts";
 import { LiveRouter } from "../../../src/providers/UniFi/Live.ts";
 import { type PortSettings, Router } from "../../../src/providers/UniFi/Router.ts";
+import { actions } from "../../fixtures/Plan.ts";
 import * as Refusing from "./Refusing.ts";
 import { scenarios } from "./scenarios.ts";
 import * as Stub from "./Stub.ts";
@@ -54,12 +54,6 @@ const fixture = beforeAll(
 );
 
 scenarios({ test, fake: fixture.pipe(Effect.as(router)), timeout: 60_000 });
-
-/** Every planned action, by logical id. */
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
 
 /** The live router over `connection`, for one call. */
 const withRouter = <A, E>(

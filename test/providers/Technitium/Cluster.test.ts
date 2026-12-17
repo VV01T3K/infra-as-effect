@@ -2,7 +2,6 @@
 // Technitium.Cluster and the settings it serves, on two servers in containers.
 import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
-import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -16,6 +15,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Technitium from "../../../src/providers/Technitium/index.ts";
 import { eventually } from "../../fixtures/Docker.ts";
+import { actions } from "../../fixtures/Plan.ts";
 import * as Nodes from "./nodes.ts";
 
 const password = `test-${SecureRandom.uuidV4Unsafe()}`;
@@ -111,12 +111,6 @@ const lab = (nodes: ReadonlyArray<Nodes.Node>, options: Options) =>
     });
     return dns;
   });
-
-/** Every planned action, by logical id. */
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
 
 class Mismatch extends Schema.TaggedError<Mismatch, { readonly brand: unique symbol }>()(
   "Mismatch",

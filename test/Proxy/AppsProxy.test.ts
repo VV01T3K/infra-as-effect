@@ -137,9 +137,6 @@ const lab = (front: Dev.Guest, mantis: Dev.Guest, certificate: Tls.Certificate) 
     return { proxy: proxy.container.name };
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 
-const inGuest = (guest: Dev.Guest, script: string) =>
-  Process.run("docker", ["exec", guest.name, "sh", "-c", script]).pipe(Effect.map(Str.trim));
-
 class Unexpected extends Schema.TaggedError<Unexpected, { readonly brand: unique symbol }>()(
   "Unexpected",
   { message: Schema.String },
@@ -166,7 +163,7 @@ const fromHere = (mantis: Dev.Guest, caFile: string) =>
 
 /** The same from the front proxy's guest (busybox's wget: the certificate is not what this checks). */
 const fromFront = (front: Dev.Guest, mantis: Dev.Guest) =>
-  inGuest(
+  Dev.inGuest(
     front,
     `wget -q -O - --no-check-certificate --header 'Host: shop.${domain}' --header 'X-Forwarded-For: ${claimed}' https://${mantis.address}/`,
   );
@@ -202,7 +199,7 @@ test.provider(
     Effect.gen(function* () {
       const { front, mantis, certificate, caFile } = yield* fixture;
       yield* stack.destroy();
-      const before = yield* inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
+      const before = yield* Dev.inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
 
       const outputs = yield* stack.deploy(lab(front, mantis, certificate));
       // The certificate checks out for the proxy's name; this computer's claim is replaced by its own address.
@@ -222,7 +219,7 @@ test.provider(
 
       // Its settings changed on the host and the proxy restarted: it keeps anyone's forwarded headers. A deploy puts
       // the file back and a new container reads it.
-      yield* inGuest(
+      yield* Dev.inGuest(
         mantis,
         `sed -i 's|"${front.address}"|"0.0.0.0/0"|' /opt/apps-proxy/traefik.yml && docker restart ${outputs.proxy} >/dev/null`,
       );
@@ -242,7 +239,7 @@ test.provider(
       expect(restored).not.toContain(claimed);
 
       yield* stack.destroy();
-      const after = yield* inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
+      const after = yield* Dev.inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
       expect(after).toBe(before);
     }).pipe(Effect.onError(() => stack.destroy().pipe(Effect.ignore))),
   { timeout: 600_000 },
@@ -254,7 +251,7 @@ test.provider(
     Effect.gen(function* () {
       const { front, mantis, certificate, otherKey } = yield* fixture;
       yield* stack.destroy();
-      const before = yield* inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
+      const before = yield* Dev.inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
       /** Why the deploy is refused. */
       const refused = (from: Dev.Guest, tls: Tls.Certificate) =>
         stack.deploy(lab(from, mantis, tls)).pipe(
@@ -275,7 +272,7 @@ test.provider(
       // Renewed, but the old key kept: Traefik would fail to load the pair and have no certificate to serve.
       const otherKeyed = yield* refused(front, { ...certificate, key: otherKey });
       expect(otherKeyed).toEqual(["tls.certificate's first certificate is not for tls.key"]);
-      const after = yield* inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
+      const after = yield* Dev.inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
       expect(after).toBe(before);
     }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore))),
   { timeout: 300_000 },

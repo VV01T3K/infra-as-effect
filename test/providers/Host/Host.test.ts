@@ -2,13 +2,11 @@
 import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
-import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
@@ -21,6 +19,7 @@ import {
 } from "../../../src/lib/Ssh/SshClient.ts";
 import * as Host from "../../../src/providers/Host/index.ts";
 import * as Dev from "../../fixtures/DevGuests.ts";
+import { actions } from "../../fixtures/Plan.ts";
 
 // The stage starts in `beforeAll`, after the providers are declared: their SshClient waits for its options.
 const signedLogin = Deferred.makeUnsafe<Options>();
@@ -89,23 +88,6 @@ const fixture = beforeAll(
   { timeout: 300_000 },
 );
 
-/** Runs `script` in the guest without SSH: what the tests observe does not go through the provider's transport. */
-const inGuest = (guest: Dev.Guest, script: string) =>
-  Process.exec("docker", ["exec", guest.name, "sh", "-c", script]);
-
-const stdoutInGuest = (guest: Dev.Guest, script: string) =>
-  Process.run("docker", ["exec", guest.name, "sh", "-c", script]).pipe(Effect.map(Str.trim));
-
-/** Whether `script` exits 0 in the guest. */
-const succeedsInGuest = (guest: Dev.Guest, script: string) =>
-  inGuest(guest, script).pipe(Effect.map((output) => output.exitCode === 0));
-
-/** Every planned action, by logical id; deletions included. */
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
-
 const lighttpdConf = (tag: string) => `server.document-root = "/var/www/localhost/htdocs"
 server.port = 8080
 server.username = "lighttpd"
@@ -144,12 +126,12 @@ const site = (host: string, tag: string) =>
 const served = (guest: Dev.Guest) =>
   Effect.all(
     {
-      server: stdoutInGuest(
+      server: Dev.inGuest(
         guest,
         "wget -S -O /dev/null http://127.0.0.1:8080/index.html 2>&1 | sed -n 's/^ *Server: //p'",
       ),
-      pid: stdoutInGuest(guest, "cat /run/lighttpd.pid"),
-      started: stdoutInGuest(guest, "cut -d' ' -f22 /proc/$(cat /run/lighttpd.pid)/stat"),
+      pid: Dev.inGuest(guest, "cat /run/lighttpd.pid"),
+      started: Dev.inGuest(guest, "cut -d' ' -f22 /proc/$(cat /run/lighttpd.pid)/stat"),
     },
     { concurrency: 1 },
   );
@@ -164,18 +146,18 @@ test.provider(
       const deployed = yield* stack.deploy(site(guest.address, "v1"));
       // Every command of the deploy went over one SSH connection. The stack's scope keeps it open: in this
       // harness that is the test file's, so it outlives the deploy (test/Ssh proves closing it ends it).
-      const connections = yield* stdoutInGuest(
+      const connections = yield* Dev.inGuest(
         guest,
         `netstat -tn | awk '$4 ~ /:22$/ && $6 == "ESTABLISHED"' | wc -l`,
       );
       expect(connections).toBe("1");
       const state = yield* Effect.all(
         {
-          world: stdoutInGuest(guest, "grep -x lighttpd /etc/apk/world"),
-          config: stdoutInGuest(guest, "cat /etc/lighttpd/lighttpd.conf"),
-          configHash: stdoutInGuest(guest, "sha256sum /etc/lighttpd/lighttpd.conf | cut -d' ' -f1"),
-          index: stdoutInGuest(guest, "stat -c '%a %U %G' /var/www/localhost/htdocs/index.html"),
-          runlevel: stdoutInGuest(guest, "readlink /etc/runlevels/default/lighttpd"),
+          world: Dev.inGuest(guest, "grep -x lighttpd /etc/apk/world"),
+          config: Dev.inGuest(guest, "cat /etc/lighttpd/lighttpd.conf"),
+          configHash: Dev.inGuest(guest, "sha256sum /etc/lighttpd/lighttpd.conf | cut -d' ' -f1"),
+          index: Dev.inGuest(guest, "stat -c '%a %U %G' /var/www/localhost/htdocs/index.html"),
+          runlevel: Dev.inGuest(guest, "readlink /etc/runlevels/default/lighttpd"),
         },
         { concurrency: "unbounded" },
       );
@@ -216,7 +198,7 @@ test.provider(
       expect(second.pid).not.toBe(first.pid);
 
       // Changed by hand on the guest: the plan reads the guest, not the state, and the deploy puts it back.
-      yield* inGuest(
+      yield* Dev.execInGuest(
         guest,
         "echo edited > /var/www/localhost/htdocs/index.html && chmod 0666 /var/www/localhost/htdocs/index.html && rc-service lighttpd stop",
       );
@@ -228,7 +210,7 @@ test.provider(
         "lighttpd-service": "update",
       });
       yield* stack.deploy(site(guest.address, "v2"));
-      const restored = yield* stdoutInGuest(
+      const restored = yield* Dev.inGuest(
         guest,
         "stat -c '%a' /var/www/localhost/htdocs/index.html && cat /var/www/localhost/htdocs/index.html",
       );
@@ -238,26 +220,23 @@ test.provider(
 
       // A restart that fails, here because the init script cannot stop lighttpd, leaves the old process serving
       // the old configuration: the deploy fails instead of recording the new one as running.
-      yield* stdoutInGuest(
-        guest,
-        `printf '\\nstop_pre() { return 1; }\\n' >> /etc/init.d/lighttpd`,
-      );
+      yield* Dev.inGuest(guest, `printf '\\nstop_pre() { return 1; }\\n' >> /etc/init.d/lighttpd`);
       const rejected: unknown = yield* Effect.flip(stack.deploy(site(guest.address, "v3")));
       expect(rejected).toBeInstanceOf(Host.ServiceStartFailed);
       const stillServed = yield* served(guest);
       expect(stillServed).toEqual(third);
-      yield* stdoutInGuest(guest, "sed -i '$d' /etc/init.d/lighttpd");
+      yield* Dev.inGuest(guest, "sed -i '$d' /etc/init.d/lighttpd");
       yield* stack.deploy(site(guest.address, "v2"));
 
       yield* stack.destroy();
       const left = yield* Effect.all(
         {
-          installed: succeedsInGuest(guest, "apk info -e lighttpd"),
-          world: succeedsInGuest(guest, "grep -x lighttpd /etc/apk/world"),
-          config: succeedsInGuest(guest, "[ -e /etc/lighttpd/lighttpd.conf ]"),
-          index: succeedsInGuest(guest, "[ -e /var/www/localhost/htdocs/index.html ]"),
-          runlevel: succeedsInGuest(guest, "[ -e /etc/runlevels/default/lighttpd ]"),
-          running: succeedsInGuest(guest, "pgrep lighttpd"),
+          installed: Dev.succeedsInGuest(guest, "apk info -e lighttpd"),
+          world: Dev.succeedsInGuest(guest, "grep -x lighttpd /etc/apk/world"),
+          config: Dev.succeedsInGuest(guest, "[ -e /etc/lighttpd/lighttpd.conf ]"),
+          index: Dev.succeedsInGuest(guest, "[ -e /var/www/localhost/htdocs/index.html ]"),
+          runlevel: Dev.succeedsInGuest(guest, "[ -e /etc/runlevels/default/lighttpd ]"),
+          running: Dev.succeedsInGuest(guest, "pgrep lighttpd"),
         },
         { concurrency: "unbounded" },
       );
@@ -283,7 +262,7 @@ test.provider(
       const managed = yield* served(guest);
       expect(managed.server).toBe("v1");
 
-      yield* inGuest(
+      yield* Dev.execInGuest(
         guest,
         'sed -i \'s/"v1"/"by-hand"/\' /etc/lighttpd/lighttpd.conf && rc-service lighttpd restart',
       );
@@ -328,26 +307,26 @@ test.provider(
       yield* stack.destroy();
 
       const made = yield* stack.deploy(marker);
-      const at = yield* stdoutInGuest(guest, "cat /srv/marker/at");
+      const at = yield* Dev.inGuest(guest, "cat /srv/marker/at");
       const again = yield* stack.plan(marker);
       expect(actions(again)).toEqual({ marker: "noop" });
       const kept = yield* stack.deploy(marker);
-      const stillAt = yield* stdoutInGuest(guest, "cat /srv/marker/at");
+      const stillAt = yield* Dev.inGuest(guest, "cat /srv/marker/at");
       expect(stillAt).toBe(at);
       // Not run again: what reads its state needn't restart.
       expect(kept.revision).toBe(made.revision);
 
-      yield* inGuest(guest, "rm -r /srv/marker");
+      yield* Dev.execInGuest(guest, "rm -r /srv/marker");
       const drifted = yield* stack.plan(marker);
       expect(actions(drifted)).toEqual({ marker: "update" });
       const redone = yield* stack.deploy(marker);
-      const back = yield* succeedsInGuest(guest, "[ -d /srv/marker ]");
+      const back = yield* Dev.succeedsInGuest(guest, "[ -d /srv/marker ]");
       expect(back).toBe(true);
       // Run again: a new revision, so what reads its state at start is replaced.
       expect(redone.revision).not.toBe(made.revision);
 
       yield* stack.destroy();
-      const left = yield* succeedsInGuest(guest, "[ -e /srv/marker ]");
+      const left = yield* Dev.succeedsInGuest(guest, "[ -e /srv/marker ]");
       expect(left).toBe(false);
     }),
   { timeout: 120_000 },
@@ -369,17 +348,17 @@ test.provider(
       yield* stack.destroy();
       const made = yield* stack.deploy(flaky);
 
-      yield* inGuest(guest, "rm /srv/flaky && touch /srv/flaky-once");
+      yield* Dev.execInGuest(guest, "rm /srv/flaky && touch /srv/flaky-once");
       const cut: unknown = yield* Effect.flip(stack.deploy(flaky));
       expect(cut).toBeInstanceOf(Host.UnexpectedOutput);
-      const ran = yield* succeedsInGuest(guest, "[ -e /srv/flaky ]");
+      const ran = yield* Dev.succeedsInGuest(guest, "[ -e /srv/flaky ]");
       expect(ran).toBe(true);
       // The state holds now, but what reads it must still start anew.
       const finished = yield* stack.deploy(flaky);
       expect(finished.revision).not.toBe(made.revision);
 
       yield* stack.destroy();
-      const left = yield* stdoutInGuest(guest, "ls /srv");
+      const left = yield* Dev.inGuest(guest, "ls /srv");
       expect(left).toBe("");
     }),
   { timeout: 120_000 },
@@ -404,11 +383,11 @@ test.provider(
       const changed = yield* stack.plan(marker("new"));
       expect(actions(changed)).toEqual({ marker: "replace" });
       yield* stack.deploy(marker("new"));
-      const markers = yield* stdoutInGuest(guest, "ls /srv");
+      const markers = yield* Dev.inGuest(guest, "ls /srv");
       expect(markers).toBe("new");
 
       yield* stack.destroy();
-      const left = yield* stdoutInGuest(guest, "ls /srv");
+      const left = yield* Dev.inGuest(guest, "ls /srv");
       expect(left).toBe("");
     }),
   { timeout: 120_000 },
@@ -441,7 +420,7 @@ test.provider(
   (stack) =>
     Effect.gen(function* () {
       const { guest } = yield* fixture;
-      yield* inGuest(guest, "echo theirs > /srv/theirs");
+      yield* Dev.execInGuest(guest, "echo theirs > /srv/theirs");
       yield* stack.destroy();
       const error: unknown = yield* Effect.flip(
         stack.deploy(
@@ -449,10 +428,10 @@ test.provider(
         ),
       );
       expect(error).toBeInstanceOf(OwnedBySomeoneElse);
-      const content = yield* stdoutInGuest(guest, "cat /srv/theirs");
+      const content = yield* Dev.inGuest(guest, "cat /srv/theirs");
       expect(content).toBe("theirs");
       yield* stack.destroy();
-      yield* inGuest(guest, "rm /srv/theirs");
+      yield* Dev.execInGuest(guest, "rm /srv/theirs");
     }),
   { timeout: 120_000 },
 );
@@ -469,7 +448,7 @@ unsigned.test.provider(
       );
       expect(error).toBeInstanceOf(SshConnectionError);
       expect(String(error)).toContain("Permission denied (publickey)");
-      const written = yield* succeedsInGuest(guest, "[ -e /srv/unreachable ]");
+      const written = yield* Dev.succeedsInGuest(guest, "[ -e /srv/unreachable ]");
       expect(written).toBe(false);
     }),
   { timeout: 120_000 },
@@ -480,7 +459,7 @@ asNobody.test.provider(
   (stack) =>
     Effect.gen(function* () {
       const { guest } = yield* fixture;
-      yield* inGuest(guest, "mkdir -m 700 /srv/closed && echo theirs > /srv/closed/file");
+      yield* Dev.execInGuest(guest, "mkdir -m 700 /srv/closed && echo theirs > /srv/closed/file");
       const error: unknown = yield* Effect.flip(
         stack.plan(
           Host.File("closed", { host: guest.address, path: "/srv/closed/file", content: "ours\n" }),
@@ -488,7 +467,7 @@ asNobody.test.provider(
       );
       expect(error).toBeInstanceOf(Host.UnexpectedOutput);
       expect(String(error)).toContain("Permission denied");
-      yield* inGuest(guest, "rm -r /srv/closed");
+      yield* Dev.execInGuest(guest, "rm -r /srv/closed");
     }),
   { timeout: 120_000 },
 );
@@ -503,9 +482,9 @@ asNobody.test.provider(
       );
       const readable = yield* stack.plan(ssh);
       expect(actions(readable)).toEqual({ ssh: "adopted" });
-      yield* inGuest(guest, "chmod 600 /etc/apk/world");
+      yield* Dev.execInGuest(guest, "chmod 600 /etc/apk/world");
       const error: unknown = yield* Effect.flip(stack.plan(ssh));
-      yield* inGuest(guest, "chmod 644 /etc/apk/world");
+      yield* Dev.execInGuest(guest, "chmod 644 /etc/apk/world");
       expect(error).toBeInstanceOf(Host.UnexpectedOutput);
       expect(String(error)).toContain("Permission denied");
     }),
@@ -537,10 +516,10 @@ test.provider(
       expect(Arr.map(errors, (error) => Schema.is(Host.InvalidHostProps)(error))).toEqual(
         Arr.map(invalid, () => true),
       );
-      const written = yield* succeedsInGuest(guest, "[ -e /srv/invalid ]");
+      const written = yield* Dev.succeedsInGuest(guest, "[ -e /srv/invalid ]");
       expect(written).toBe(false);
       yield* stack.destroy();
-      yield* inGuest(guest, "rm -rf /srv/invalid");
+      yield* Dev.execInGuest(guest, "rm -rf /srv/invalid");
     }),
   { timeout: 120_000 },
 );
@@ -551,7 +530,7 @@ test.provider(
     Effect.gen(function* () {
       const { guest } = yield* fixture;
       yield* stack.destroy();
-      yield* inGuest(guest, "adduser -D 1svc");
+      yield* Dev.execInGuest(guest, "adduser -D 1svc");
       const file = Host.File("digit", {
         host: guest.address,
         path: "/srv/digit",
@@ -560,12 +539,12 @@ test.provider(
         group: "1svc",
       });
       yield* stack.deploy(file);
-      const owner = yield* stdoutInGuest(guest, "stat -c '%U:%G' /srv/digit");
+      const owner = yield* Dev.inGuest(guest, "stat -c '%U:%G' /srv/digit");
       expect(owner).toBe("1svc:1svc");
       const again = yield* stack.plan(file);
       expect(actions(again)).toEqual({ digit: "noop" });
       yield* stack.destroy();
-      yield* inGuest(guest, "deluser --remove-home 1svc");
+      yield* Dev.execInGuest(guest, "deluser --remove-home 1svc");
     }),
   { timeout: 120_000 },
 );

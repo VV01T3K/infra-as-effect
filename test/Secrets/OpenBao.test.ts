@@ -28,7 +28,7 @@ import { deployPolicy } from "../../src/providers/OpenBao/Providers.ts";
 import * as Secrets from "../../src/Secrets/index.ts";
 import type { Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
-import { docker, eventually } from "../fixtures/Docker.ts";
+import { eventually } from "../fixtures/Docker.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
 
 const port = 8200;
@@ -68,17 +68,13 @@ const contentProviders = Layer.mergeAll(
   ),
 ).pipe(Layer.provide(ssh), Layer.orDie);
 
-/** Runs `script` in the guest without SSH: what the test observes does not go through the providers. */
-const inGuest = (guest: Dev.Guest, script: string) =>
-  docker(["exec", guest.name, "sh", "-c", script]).pipe(Effect.map(Str.trim));
-
 const leftovers = (guest: Dev.Guest) =>
   Effect.all(
     {
-      containers: inGuest(guest, "docker ps -a --format '{{.Names}}'"),
-      networks: inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
-      volumes: inGuest(guest, "docker volume ls -q"),
-      files: inGuest(guest, "ls -A /opt /var/tmp"),
+      containers: Dev.inGuest(guest, "docker ps -a --format '{{.Names}}'"),
+      networks: Dev.inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
+      volumes: Dev.inGuest(guest, "docker volume ls -q"),
+      files: Dev.inGuest(guest, "ls -A /opt /var/tmp"),
     },
     { concurrency: 1 },
   );
@@ -214,7 +210,7 @@ const dumpDirectory = "/var/tmp/openbao-dump";
 
 /** Runs the backup's dump as the nightly job does, into `dumpDirectory`. */
 const dump = (f: Fixture) =>
-  inGuest(
+  Dev.inGuest(
     f.guest,
     `rm -rf ${dumpDirectory} && mkdir ${dumpDirectory} && DUMP=${dumpDirectory} && export DUMP && ${Secrets.snapshotDump({ container: "openbao", directory: "/opt/openbao" })}`,
   );
@@ -243,18 +239,18 @@ test.provider(
         );
         const bao = yield* baoWith(f, deploy);
         yield* dump(f);
-        const size = yield* inGuest(f.guest, `stat -c %s ${dumpDirectory}/openbao.snap`);
+        const size = yield* Dev.inGuest(f.guest, `stat -c %s ${dumpDirectory}/openbao.snap`);
         expect(Number(size)).toBeGreaterThan(0);
         // Written after the snapshot: the restore takes it away.
         yield* bao.write("kv/data/later", "writing a later secret", { data: { value: "later" } });
 
         // A restart opens it again by itself.
-        yield* inGuest(f.guest, "docker restart openbao");
+        yield* Dev.inGuest(f.guest, "docker restart openbao");
         yield* healthIs(f, "200");
         const afterRestart = yield* bao.read("kv/data/seeded", "reading the seeded secret", Kv);
         expect(afterRestart?.data["value"]).toBe(seeded);
         // Its seal key only in its secret file, in a folder only root may enter.
-        const keyFiles = yield* inGuest(
+        const keyFiles = yield* Dev.inGuest(
           f.guest,
           "stat -c '%n %a %u:%g' /opt/openbao-secrets /opt/openbao-secrets/*",
         );
@@ -264,7 +260,7 @@ test.provider(
         ]);
 
         // Lost: the container and its data. Built again from nothing, it is a new OpenBao.
-        yield* inGuest(
+        yield* Dev.inGuest(
           f.guest,
           `docker rm -f openbao && docker volume rm ${first.data.volume.name}`,
         );
@@ -295,7 +291,7 @@ test.provider(
         // The content stack finds what it declared, and the backup's login works again.
         yield* f.content.deploy(content(f));
         yield* dump(f);
-        yield* inGuest(f.guest, `rm -rf ${dumpDirectory}`);
+        yield* Dev.inGuest(f.guest, `rm -rf ${dumpDirectory}`);
 
         yield* f.content.deploy(Effect.succeed({}));
         yield* stack.destroy();

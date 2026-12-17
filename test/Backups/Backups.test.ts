@@ -65,10 +65,6 @@ const { test, beforeAll } = Test.make({
   ),
 });
 
-/** Runs `script` in the guest without SSH: what the tests observe does not go through the providers. */
-const inGuest = (guest: Dev.Guest, script: string) =>
-  docker(["exec", guest.name, "sh", "-c", script]);
-
 /** A host key in OpenSSH's format, without its comment. */
 const keyOf = (line: string) => Arr.join(Arr.take(Str.split(Str.trim(line), " "), 2), " ");
 
@@ -104,13 +100,13 @@ const fixture = beforeAll(
 
     // The storage machine: the pool's backups dataset, and the files dataset in the NAS guest, ID-mapped as for an
     // unprivileged guest. Its own host key, which writers pin, and another that is not its.
-    yield* inGuest(storage, "mkdir /tank/backups /tank/files");
+    yield* Dev.inGuest(storage, "mkdir /tank/backups /tank/files");
     yield* Dev.bindMount(storage, {
       source: "/tank/files",
       target: "/srv/files",
       idOffset: 100_000,
     });
-    const hostKeyLine = yield* inGuest(storage, "cat /etc/ssh/ssh_host_ed25519_key.pub");
+    const hostKeyLine = yield* Dev.inGuest(storage, "cat /etc/ssh/ssh_host_ed25519_key.pub");
     const hostKey = keyOf(hostKeyLine);
     const other = path.join(directory, "other");
     yield* Process.run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", other]);
@@ -274,17 +270,17 @@ const lab = (props: Lab) =>
 const leftovers = (guest: Dev.Guest) =>
   Effect.all(
     {
-      containers: inGuest(guest, "docker ps -a --format '{{.Names}}'"),
-      volumes: inGuest(guest, "docker volume ls -q"),
-      images: inGuest(guest, "docker images -a -q --no-trunc"),
-      packages: inGuest(guest, "cat /etc/apk/world"),
-      users: inGuest(guest, "cut -d: -f1 /etc/passwd /etc/group | sort"),
-      files: inGuest(
+      containers: Dev.inGuest(guest, "docker ps -a --format '{{.Names}}'"),
+      volumes: Dev.inGuest(guest, "docker volume ls -q"),
+      images: Dev.inGuest(guest, "docker images -a -q --no-trunc"),
+      packages: Dev.inGuest(guest, "cat /etc/apk/world"),
+      users: Dev.inGuest(guest, "cut -d: -f1 /etc/passwd /etc/group | sort"),
+      files: Dev.inGuest(
         guest,
         "ls -A /etc/periodic/daily /etc/ssh/sshd_config.d /etc/samba /srv /tank /tank/backups /tank/files /var/tmp; ls /etc | grep -c infra || true",
       ),
       // Enabled at boot, and running.
-      services: inGuest(
+      services: Dev.inGuest(
         guest,
         'rc-update show default | awk \'{print $1}\'; for s in /etc/init.d/*; do rc-service --quiet "${s##*/}" status >/dev/null 2>&1 && echo "running ${s##*/}"; done; true',
       ),
@@ -301,7 +297,7 @@ const changes = (plan: Plan.Plan) =>
   );
 
 const sha256 = (guest: Dev.Guest, file: string) =>
-  inGuest(guest, `sha256sum ${file} | cut -d' ' -f1`);
+  Dev.inGuest(guest, `sha256sum ${file} | cut -d' ' -f1`);
 
 test.provider(
   "a component's data is backed up into restic over SFTP and restored from an older snapshot; a wrong host key is refused; Samba serves the files dataset with the guest's owner; nothing is left behind",
@@ -344,12 +340,12 @@ test.provider(
       const files: Backups.Restic.Deployed = deployed.files;
       expect(notes.name).toBe("notes-notes");
       expect(files.name).toBe("notes-files");
-      const scheduled = yield* inGuest(app, "run-parts --test /etc/periodic/daily");
+      const scheduled = yield* Dev.inGuest(app, "run-parts --test /etc/periodic/daily");
       expect(Str.split(scheduled, "\n")).toEqual([
         "/etc/periodic/daily/infra-backup-notes-files",
         "/etc/periodic/daily/infra-backup-notes-notes",
       ]);
-      yield* inGuest(app, "rc-service crond status");
+      yield* Dev.inGuest(app, "rc-service crond status");
 
       // The storage guest trusts its CA's certificates for any account; the repository's takes its writers' keys only.
       const certified = yield* SshClient.make({
@@ -364,17 +360,17 @@ test.provider(
       expect(String(certified)).toContain("Permission denied");
 
       // Two backups of the notes, the second after a change; one of the files.
-      yield* inGuest(app, `docker exec notes-app sh -c 'echo first > /data/notes.txt'`);
-      yield* inGuest(app, "head -c 100000 /dev/urandom > /srv/notes-files/report.bin");
-      yield* inGuest(app, Restic.jobScriptPath(notes.name));
-      yield* inGuest(app, Restic.jobScriptPath(files.name));
-      const first = yield* inGuest(
+      yield* Dev.inGuest(app, `docker exec notes-app sh -c 'echo first > /data/notes.txt'`);
+      yield* Dev.inGuest(app, "head -c 100000 /dev/urandom > /srv/notes-files/report.bin");
+      yield* Dev.inGuest(app, Restic.jobScriptPath(notes.name));
+      yield* Dev.inGuest(app, Restic.jobScriptPath(files.name));
+      const first = yield* Dev.inGuest(
         app,
         "docker exec notes-app sha256sum /data/notes.txt | cut -d' ' -f1",
       );
-      yield* inGuest(app, `docker exec notes-app sh -c 'echo second > /data/notes.txt'`);
-      yield* inGuest(app, Restic.jobScriptPath(notes.name));
-      const second = yield* inGuest(
+      yield* Dev.inGuest(app, `docker exec notes-app sh -c 'echo second > /data/notes.txt'`);
+      yield* Dev.inGuest(app, Restic.jobScriptPath(notes.name));
+      const second = yield* Dev.inGuest(
         app,
         "docker exec notes-app sha256sum /data/notes.txt | cut -d' ' -f1",
       );
@@ -409,7 +405,7 @@ test.provider(
       const restoredReport = yield* sha256(app, "/var/tmp/restore-files/report.bin");
       const report = yield* sha256(app, "/srv/notes-files/report.bin");
       expect(restoredReport).toBe(report);
-      yield* inGuest(
+      yield* Dev.inGuest(
         app,
         "rm -r /var/tmp/restore-first /var/tmp/restore-latest /var/tmp/restore-files",
       );
@@ -426,32 +422,32 @@ test.provider(
 
       // A job that meets another host key refuses it and alerts. Put back, it backs up again.
       const knownHosts = "/etc/infra-backup/ssh/known_hosts";
-      const pinned = yield* inGuest(app, `cat ${knownHosts}`);
-      yield* inGuest(app, `echo '${storage.address} ${wrongHostKey}' > ${knownHosts}`);
+      const pinned = yield* Dev.inGuest(app, `cat ${knownHosts}`);
+      yield* Dev.inGuest(app, `echo '${storage.address} ${wrongHostKey}' > ${knownHosts}`);
       const failed = yield* Process.exec("docker", [
         "exec",
         app.name,
         Restic.jobScriptPath(notes.name),
       ]);
       expect(failed.exitCode).toBe(1);
-      const alerts = yield* inGuest(app, `cat ${alertLog}`);
+      const alerts = yield* Dev.inGuest(app, `cat ${alertLog}`);
       expect(alerts).toContain("backup notes-notes on");
       expect(alerts).toContain("unable to open repository");
-      yield* inGuest(app, `printf '%s\\n' '${pinned}' > ${knownHosts} && rm ${alertLog}`);
+      yield* Dev.inGuest(app, `printf '%s\\n' '${pinned}' > ${knownHosts} && rm ${alertLog}`);
       // Data that isn't there (a dataset not mounted) fails its job: no empty snapshot.
-      yield* inGuest(app, "mv /srv/notes-files /srv/notes-files.away");
+      yield* Dev.inGuest(app, "mv /srv/notes-files /srv/notes-files.away");
       const missing = yield* Process.exec("docker", [
         "exec",
         app.name,
         Restic.jobScriptPath(files.name),
       ]);
       expect(missing.exitCode).toBe(1);
-      const missingAlert = yield* inGuest(app, `cat ${alertLog}`);
+      const missingAlert = yield* Dev.inGuest(app, `cat ${alertLog}`);
       expect(missingAlert).toContain("/srv/notes-files is missing");
-      yield* inGuest(app, `mv /srv/notes-files.away /srv/notes-files && rm ${alertLog}`);
+      yield* Dev.inGuest(app, `mv /srv/notes-files.away /srv/notes-files && rm ${alertLog}`);
       const filesKept = yield* Restic.snapshots(files).pipe(Effect.provideService(SshClient, ssh));
       expect(filesKept).toHaveLength(1);
-      yield* inGuest(app, Restic.jobScriptPath(notes.name));
+      yield* Dev.inGuest(app, Restic.jobScriptPath(notes.name));
       // Retention ran too: of one day's snapshots, restic keeps the newest, and the oldest while its buckets aren't
       // full.
       const after = yield* Restic.snapshots(notes).pipe(Effect.provideService(SshClient, ssh));
@@ -462,7 +458,7 @@ test.provider(
       expect(kept[1]).not.toBe(newest.id);
 
       // Samba: the share's folder on the machine is the guest user's through the ID mapping (101000 is 1000).
-      const folder = yield* inGuest(storage, "stat -c '%u:%g %a' /tank/files/wojtek");
+      const folder = yield* Dev.inGuest(storage, "stat -c '%u:%g %a' /tank/files/wojtek");
       expect(folder).toBe("101000:101000 770");
       const smb = (command: string) =>
         docker([
@@ -484,13 +480,16 @@ test.provider(
           command,
         ]);
       yield* smb("put /etc/os-release hello.txt");
-      const uploaded = yield* inGuest(storage, "stat -c '%u:%g' /tank/files/wojtek/hello.txt");
+      const uploaded = yield* Dev.inGuest(storage, "stat -c '%u:%g' /tank/files/wojtek/hello.txt");
       expect(uploaded).toBe("101000:101000");
-      const uploadedInGuest = yield* inGuest(storage, "stat -c '%U' /srv/files/wojtek/hello.txt");
+      const uploadedInGuest = yield* Dev.inGuest(
+        storage,
+        "stat -c '%U' /srv/files/wojtek/hello.txt",
+      );
       expect(uploadedInGuest).toBe("wojtek");
       const served = yield* smb("get hello.txt -");
       expect(served).toContain("Alpine Linux");
-      yield* inGuest(storage, "rm /tank/files/wojtek/hello.txt");
+      yield* Dev.inGuest(storage, "rm /tank/files/wojtek/hello.txt");
 
       yield* stack.destroy();
       const afterDestroy = yield* Effect.all([leftovers(storage), leftovers(app)], {

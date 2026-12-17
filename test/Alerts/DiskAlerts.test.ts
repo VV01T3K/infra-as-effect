@@ -5,7 +5,6 @@
 // module, which this computer lacks: its daemon isn't run, its notification is, with the settings the component writes.
 import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
-import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -15,13 +14,13 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Alerts from "../../src/Alerts/index.ts";
-import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
-import type * as Dev from "../fixtures/DevGuests.ts";
+import * as Dev from "../fixtures/DevGuests.ts";
 import { docker } from "../fixtures/Docker.ts";
+import { actions } from "../fixtures/Plan.ts";
 import * as Webhook from "../fixtures/Webhook.ts";
 
 const login = Deferred.makeUnsafe<Options>();
@@ -68,19 +67,11 @@ const fixture = beforeAll(
   { timeout: 300_000 },
 );
 
-const stdoutInGuest = (guest: Dev.Guest, script: string) =>
-  docker(["exec", guest.name, "sh", "-c", script]);
-
-const succeedsInGuest = (guest: Dev.Guest, script: string) =>
-  Process.exec("docker", ["exec", guest.name, "sh", "-c", script]).pipe(
-    Effect.map((output) => output.exitCode === 0),
-  );
-
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 /** The requests the fake webhook received since `from` (a count of earlier ones), as path and parsed body. */
 const requests = (guest: Dev.Guest, from = 0) =>
-  stdoutInGuest(guest, `cat ${hooks} 2>/dev/null || true`).pipe(
+  Dev.inGuest(guest, `cat ${hooks} 2>/dev/null || true`).pipe(
     Effect.flatMap((log) =>
       Effect.forEach(
         Arr.drop(Arr.filter(Str.split(log, "\n"), Str.isNonEmpty), from),
@@ -93,11 +84,6 @@ const requests = (guest: Dev.Guest, from = 0) =>
         { concurrency: 1 },
       ),
     ),
-  );
-
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
   );
 
 const stack = (host: string) =>
@@ -120,7 +106,7 @@ test.provider(
 
       const deployed = yield* scratch.deploy(stack(guest.address));
       expect(deployed.running).toBe(true);
-      const hostname = yield* stdoutInGuest(guest, "hostname");
+      const hostname = yield* Dev.inGuest(guest, "hostname");
       const first = yield* requests(guest);
       expect(first).toEqual([
         {
@@ -128,25 +114,25 @@ test.provider(
           body: { content: `**${hostname}**: alerts are set up (infra-as-effect)` },
         },
       ]);
-      const webhookFile = yield* stdoutInGuest(
+      const webhookFile = yield* Dev.inGuest(
         guest,
         "stat -c '%a %U' /etc/infra-alert/discord-webhook",
       );
       expect(webhookFile).toBe("600 root");
 
       // smartd runs with the configuration written at its start: one line per whole disk lsblk lists.
-      const active = yield* stdoutInGuest(
+      const active = yield* Dev.inGuest(
         guest,
         "systemctl is-active smartmontools && systemctl is-enabled smartmontools",
       );
       expect(active).toBe("active\nenabled");
-      const disks = yield* stdoutInGuest(
+      const disks = yield* Dev.inGuest(
         guest,
         "lsblk -dnpo NAME,TYPE | awk '$2 == \"disk\" && $1 !~ /zram/ {print $1}'",
       );
-      const conf = yield* stdoutInGuest(guest, `grep -v '^#' ${Alerts.smartdConf} | cut -d' ' -f1`);
+      const conf = yield* Dev.inGuest(guest, `grep -v '^#' ${Alerts.smartdConf} | cut -d' ' -f1`);
       expect(conf).toBe(disks);
-      const command = yield* stdoutInGuest(
+      const command = yield* Dev.inGuest(
         guest,
         "tr '\\0' ' ' < /proc/$(systemctl show --property=MainPID --value smartmontools)/cmdline",
       );
@@ -161,25 +147,25 @@ test.provider(
 
       // A disk swapped since smartd started (its list names a disk that is gone): the next deploy restarts smartd.
       const pid = "systemctl show --property=MainPID --value smartmontools";
-      const before = yield* stdoutInGuest(guest, pid);
-      yield* stdoutInGuest(guest, `echo /dev/disk/by-id/wwn-0xgone >> ${Alerts.smartdConf}`);
+      const before = yield* Dev.inGuest(guest, pid);
+      yield* Dev.inGuest(guest, `echo /dev/disk/by-id/wwn-0xgone >> ${Alerts.smartdConf}`);
       const swapped = yield* scratch.plan(stack(guest.address));
       expect(actions(swapped)).toMatchObject({ "smartd-disks": "update" });
       yield* scratch.deploy(stack(guest.address));
-      const relisted = yield* stdoutInGuest(
+      const relisted = yield* Dev.inGuest(
         guest,
         `grep -v '^#' ${Alerts.smartdConf} | cut -d' ' -f1`,
       );
       expect(relisted).toBe(disks);
-      const after = yield* stdoutInGuest(guest, pid);
+      const after = yield* Dev.inGuest(guest, pid);
       expect(after).not.toBe(before);
 
       // smartd's warning, as smartd hands it over; a message with quotes, backslashes and lines stays one JSON string.
-      yield* stdoutInGuest(
+      yield* Dev.inGuest(
         guest,
         "SMARTD_DEVICEINFO='WDC WD40 [SAT]' SMARTD_FAILTYPE=CurrentPendingSector SMARTD_MESSAGE='1 sector \"pending\"' /usr/local/sbin/infra-smartd-alert",
       );
-      yield* stdoutInGuest(guest, "printf 'a \\\\ b\\n\"c\"\\tline' | /usr/local/sbin/infra-alert");
+      yield* Dev.inGuest(guest, "printf 'a \\\\ b\\n\"c\"\\tline' | /usr/local/sbin/infra-alert");
       const warnings = yield* requests(guest, 1);
       expect(Arr.map(warnings, (request) => request.body)).toEqual([
         {
@@ -189,7 +175,7 @@ test.provider(
       ]);
 
       // A new webhook (here the file put back after an edit) posts the test message again.
-      yield* stdoutInGuest(guest, `echo ${webhook}/edited > /etc/infra-alert/discord-webhook`);
+      yield* Dev.inGuest(guest, `echo ${webhook}/edited > /etc/infra-alert/discord-webhook`);
       yield* scratch.deploy(stack(guest.address));
       const retested = yield* requests(guest, 3);
       expect(Arr.map(retested, (request) => request.path)).toEqual(["/api/webhooks/1/test-token"]);
@@ -197,12 +183,12 @@ test.provider(
       yield* scratch.destroy();
       const left = yield* Effect.all(
         {
-          running: succeedsInGuest(guest, "systemctl is-active --quiet smartmontools"),
-          dropIn: succeedsInGuest(guest, "[ -e /etc/systemd/system/smartmontools.service.d ]"),
-          diskList: succeedsInGuest(guest, `[ -e ${Alerts.smartdConf} ]`),
-          alertDirectory: succeedsInGuest(guest, "[ -e /etc/infra-alert ]"),
-          scripts: succeedsInGuest(guest, "ls /usr/local/sbin/infra-* 2>/dev/null | grep -q ."),
-          smartmontools: succeedsInGuest(
+          running: Dev.succeedsInGuest(guest, "systemctl is-active --quiet smartmontools"),
+          dropIn: Dev.succeedsInGuest(guest, "[ -e /etc/systemd/system/smartmontools.service.d ]"),
+          diskList: Dev.succeedsInGuest(guest, `[ -e ${Alerts.smartdConf} ]`),
+          alertDirectory: Dev.succeedsInGuest(guest, "[ -e /etc/infra-alert ]"),
+          scripts: Dev.succeedsInGuest(guest, "ls /usr/local/sbin/infra-* 2>/dev/null | grep -q ."),
+          smartmontools: Dev.succeedsInGuest(
             guest,
             "dpkg-query -W -f='${db:Status-Abbrev}' smartmontools | grep -q '^ii'",
           ),
@@ -237,7 +223,7 @@ test.provider(
       yield* docker(["exec", "-i", guest.name, "sh", "-c", "cat > /root/zed.rc"], {
         stdin: Alerts.renderZedRc(webhook),
       });
-      yield* stdoutInGuest(
+      yield* Dev.inGuest(
         guest,
         "printf 'pool: tank\\nstate: DEGRADED' > /root/msg && bash -c '. /root/zed.rc; . /etc/zfs/zed.d/zed-functions.sh; zed_notify_slack_webhook \"ZFS device fault for pool tank\" /root/msg'",
       );

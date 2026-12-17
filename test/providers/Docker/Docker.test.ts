@@ -3,7 +3,6 @@ import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
 import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
-import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -17,6 +16,7 @@ import { CertificateAuthority } from "../../../src/lib/Ssh/CertificateAuthority.
 import { makeIdentity, type Options, SshClient } from "../../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../../src/providers/Docker/index.ts";
 import * as Dev from "../../fixtures/DevGuests.ts";
+import { actions } from "../../fixtures/Plan.ts";
 
 // The stage starts in `beforeAll`, after the providers are declared: they wait for its login and Docker config.
 const signedLogin = Deferred.makeUnsafe<Options>();
@@ -127,22 +127,12 @@ const fixture = beforeAll(
   { timeout: 300_000 },
 );
 
-/** Runs `script` in the guest without SSH: what the tests observe does not go through the provider's transport. */
-const inGuest = (guest: Dev.Guest, script: string) =>
-  Process.run("docker", ["exec", guest.name, "sh", "-c", script]).pipe(Effect.map(Str.trim));
-
 /** What the server answers on the guest's port 8080, from inside the guest; retried while it starts. */
 const answer = (guest: Dev.Guest) =>
-  inGuest(guest, "wget -q -O - -T 2 http://127.0.0.1:8080/").pipe(
+  Dev.inGuest(guest, "wget -q -O - -T 2 http://127.0.0.1:8080/").pipe(
     Effect.retry({
       schedule: Schedule.spaced("250 millis").pipe(Schedule.upTo({ duration: "20 seconds" })),
     }),
-  );
-
-/** Every planned action, by logical id; deletions included. */
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
   );
 
 /** The server in the guest: its engine, a network, its image loaded from this computer, and its container. */
@@ -167,9 +157,9 @@ const server = (guest: Dev.Guest, options: { readonly image: string; readonly me
 const guestDocker = (guest: Dev.Guest) =>
   Effect.all(
     {
-      containers: inGuest(guest, "docker ps -a --format '{{.Names}}'"),
-      networks: inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
-      images: inGuest(guest, "docker images -a -q --no-trunc"),
+      containers: Dev.inGuest(guest, "docker ps -a --format '{{.Names}}'"),
+      networks: Dev.inGuest(guest, "docker network ls --filter type=custom --format '{{.Name}}'"),
+      images: Dev.inGuest(guest, "docker images -a -q --no-trunc"),
     },
     { concurrency: 1 },
   );
@@ -192,7 +182,7 @@ test.provider(
       // The image was copied, not rebuilt or pulled: the guest holds the same image id.
       expect(deployed.images).toBe(images.v1);
       // After the deploy, one SSH connection to the guest stays open: the master its Docker commands went over.
-      const connections = yield* inGuest(
+      const connections = yield* Dev.inGuest(
         guest,
         `netstat -tn | awk '$4 ~ /:22$/ && $6 == "ESTABLISHED"' | wc -l`,
       );
@@ -274,7 +264,7 @@ unsigned.test.provider(
         `command [ssh -l root -o ConnectTimeout=30 -T -- ${guest.address} docker system dial-stdio] has exited with exit status 255`,
       );
       expect(String(error)).toContain("Permission denied (publickey)");
-      const networks = yield* inGuest(
+      const networks = yield* Dev.inGuest(
         guest,
         "docker network ls --filter type=custom --format '{{.Name}}'",
       );
@@ -303,12 +293,12 @@ selected.test.provider(
       const image = DockerSsh.LoadedImage("copy", { image: images.v1, context: "selected" });
       const loaded = yield* stack.deploy(image);
       expect(loaded.sourceId).toBe(images.v1);
-      const there = yield* inGuest(guest, "docker images -a -q --no-trunc");
+      const there = yield* Dev.inGuest(guest, "docker images -a -q --no-trunc");
       expect(there).toBe(images.v1);
       const again = yield* stack.plan(image);
       expect(actions(again)).toEqual({ copy: "noop" });
       yield* stack.destroy();
-      const left = yield* inGuest(guest, "docker images -a -q --no-trunc");
+      const left = yield* Dev.inGuest(guest, "docker images -a -q --no-trunc");
       expect(left).toBe("");
     }),
   { timeout: 120_000 },
@@ -331,7 +321,7 @@ elsewhere.test.provider(
         ),
       );
       expect(error).toBeInstanceOf(DockerSsh.SourceNotLocal);
-      const there = yield* inGuest(guest, "docker images -a -q --no-trunc");
+      const there = yield* Dev.inGuest(guest, "docker images -a -q --no-trunc");
       expect(there).toBe("");
       yield* stack.destroy();
     }),

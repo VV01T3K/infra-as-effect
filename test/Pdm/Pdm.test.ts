@@ -6,7 +6,6 @@ import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Proxmox from "@distilled.cloud/proxmox";
 import * as Access from "@distilled.cloud/proxmox/access";
-import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -26,8 +25,9 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as PdmProvider from "../../src/providers/Pdm/index.ts";
 import * as ProxmoxProvider from "../../src/providers/Proxmox/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
-import type * as Dev from "../fixtures/DevGuests.ts";
+import * as Dev from "../fixtures/DevGuests.ts";
 import { docker } from "../fixtures/Docker.ts";
+import { actions } from "../fixtures/Plan.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
 
 const login = Deferred.makeUnsafe<Options>();
@@ -96,14 +96,6 @@ const fixture = beforeAll(
   }),
   { timeout: 600_000 },
 );
-
-const stdoutInGuest = (guest: Dev.Guest, script: string) =>
-  docker(["exec", guest.name, "sh", "-c", script]);
-
-const actions = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.map(Plan.describePlan(plan).resources, (row) => [row.logicalId, row.action] as const),
-  );
 
 const rootPassword = "a-test-password-for-pdm";
 const newRootPassword = "another-test-password-for-pdm";
@@ -197,25 +189,25 @@ test.provider(
       expect(Arr.sort(held, Order.String)).toEqual(Arr.sort(privileges, Order.String));
 
       // On PDM's guest: the remote, its token, the paid source off, the services running, root's password set.
-      const remotes = yield* stdoutInGuest(
+      const remotes = yield* Dev.inGuest(
         guest,
         "proxmox-datacenter-manager-admin remote list --output-format json",
       );
       expect(remotes).toBe(
         `[{"authid":"pdm@pve!pdm","id":"torus","nodes":["${pveAddress},fingerprint=${Str.toUpperCase(pve.fingerprint)}"],"token":"","type":"pve"}]`,
       );
-      const token = yield* stdoutInGuest(
+      const token = yield* Dev.inGuest(
         guest,
         "awk '$1 == \"token\" { print $2 }' /etc/proxmox-datacenter-manager/remotes.shadow",
       );
       expect(token).toBe(Redacted.value(deployed.secret));
-      const sources = yield* stdoutInGuest(
+      const sources = yield* Dev.inGuest(
         guest,
         // apt reads only these: dpkg leaves the package's own copy beside ours as .dpkg-dist.
         "for f in $(grep -l enterprise.proxmox.com /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null); do grep -H '^Enabled:' $f || echo \"$f enabled\"; done",
       );
       expect(sources).toBe("/etc/apt/sources.list.d/pdm-enterprise.sources:Enabled: no");
-      const services = yield* stdoutInGuest(
+      const services = yield* Dev.inGuest(
         guest,
         "systemctl is-active proxmox-datacenter-api proxmox-datacenter-privileged-api",
       );
@@ -229,7 +221,7 @@ test.provider(
       expect(Arr.dedupe(Record.values(actions(again)))).toEqual(["noop"]);
 
       // root's password changed by hand: the plan sees it, the deploy sets it back.
-      yield* stdoutInGuest(guest, "echo root:changed-by-hand | chpasswd");
+      yield* Dev.inGuest(guest, "echo root:changed-by-hand | chpasswd");
       const changed = yield* stack.plan(lab1);
       expect(actions(changed)).toMatchObject({ "root-password-set": "update" });
       yield* stack.deploy(lab1);
@@ -241,7 +233,7 @@ test.provider(
       );
       const renewed = yield* stack.deploy(lab1);
       expect(renewed.secret.pipe(Redacted.value)).not.toBe(deployed.secret.pipe(Redacted.value));
-      const newToken = yield* stdoutInGuest(
+      const newToken = yield* Dev.inGuest(
         guest,
         "awk '$1 == \"token\" { print $2 }' /etc/proxmox-datacenter-manager/remotes.shadow",
       );
@@ -253,16 +245,16 @@ test.provider(
       const newHash = yield* sha512Crypt(newRootPassword);
       yield* stack.deploy(lab(guest.address, pveAddress, pve.fingerprint, newHash));
       yield* pdmGet(guest, "/version", newRootPassword);
-      const shadow = yield* stdoutInGuest(guest, "getent shadow root | cut -d: -f2");
+      const shadow = yield* Dev.inGuest(guest, "getent shadow root | cut -d: -f2");
       expect(shadow).toBe(Redacted.value(newHash));
-      const files = yield* stdoutInGuest(
+      const files = yield* Dev.inGuest(
         guest,
         `grep -rlF ${newRootPassword} /etc /root /var/lib 2>/dev/null || true`,
       );
       expect(files).toBe("");
 
       yield* stack.destroy();
-      const left = yield* stdoutInGuest(
+      const left = yield* Dev.inGuest(
         guest,
         "proxmox-datacenter-manager-admin remote list --output-format json",
       );

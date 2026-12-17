@@ -44,6 +44,27 @@ export interface Stage {
 const hostCertificateValidity = "1 day";
 
 /**
+ * What `script` prints in the guest, trimmed; fails when it exits non-zero. It runs through `docker exec`, without
+ * SSH, so what a test observes does not go through the providers. `stdin`, when given, is its standard input.
+ */
+export const inGuest = Effect.fnUntraced(function* (guest: Guest, script: string, stdin?: string) {
+  return yield* stdin === undefined
+    ? docker(["exec", guest.name, "sh", "-c", script])
+    : docker(["exec", "-i", guest.name, "sh", "-c", script], { stdin });
+});
+
+/** How `script` ends in the guest: its exit code and output, whatever the exit code. */
+export const execInGuest = Effect.fnUntraced(function* (guest: Guest, script: string) {
+  return yield* Process.exec("docker", ["exec", guest.name, "sh", "-c", script]);
+});
+
+/** Whether `script` exits 0 in the guest. */
+export const succeedsInGuest = Effect.fnUntraced(function* (guest: Guest, script: string) {
+  const output = yield* execInGuest(guest, script);
+  return output.exitCode === 0;
+});
+
+/**
  * Installs `certificate` as the guest's host certificate and waits until sshd presents it.
  * `make` uses it once per guest; tests use it to present a certificate from another CA.
  */
