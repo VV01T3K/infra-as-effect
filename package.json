@@ -31,7 +31,7 @@
     "@alchemy.run/test": "2.0.0-beta.88",
     "@effect/tsgo": "0.77.1",
     "@types/bun": "1.4.5",
-    "oxfmt": "0.82.0",
+    "oxfmt": "0.83.0",
     "oxlint": "1.97.0",
     "tsrs": "7.1.0-rc.3"
   },
