@@ -116,12 +116,32 @@ const probe = Arr.join(
   "\n",
 );
 
-/** sshd installed, and an ed25519 host key, whose public half it prints. */
+/**
+ * sshd installed, and an ed25519 host key, whose public half it prints. A guest just started brings its network up a
+ * moment later: until its init has run the network setup (OpenRC's or ifupdown's `networking`), a package install
+ * fails to connect.
+ */
 const prepare = `set -e
-if command -v apk >/dev/null; then
-  [ -x /usr/sbin/sshd ] || apk add --quiet openssh-server >&2
-else
-  [ -x /usr/sbin/sshd ] || { apt-get -qq update >&2 && DEBIAN_FRONTEND=noninteractive apt-get -y -qq --no-install-recommends install openssh-server >&2; }
+networked() {
+  if command -v rc-service >/dev/null; then
+    rc-service --quiet networking status
+  else
+    systemctl --quiet is-active networking
+  fi
+}
+if [ ! -x /usr/sbin/sshd ]; then
+  i=0
+  until networked; do
+    [ "$i" -lt 600 ] || { echo 'the guest did not bring its network up within 60 s' >&2; exit 1; }
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if command -v apk >/dev/null; then
+    apk add --quiet openssh-server >&2
+  else
+    apt-get -qq update >&2
+    DEBIAN_FRONTEND=noninteractive apt-get -y -qq --no-install-recommends install openssh-server >&2
+  fi
 fi
 [ -f ${hostKeyPath} ] || ssh-keygen -q -t ed25519 -N '' -f ${hostKeyPath} >&2
 cut -d' ' -f1,2 ${hostKeyPath}.pub
