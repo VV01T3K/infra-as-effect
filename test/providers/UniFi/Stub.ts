@@ -80,6 +80,11 @@ export interface Stub {
   readonly textIndices: Set<string>;
   /** The devices, by MAC, that answer a write and keep nothing of it. */
   readonly forgetful: Set<string>;
+  /**
+   * The devices, by MAC, that are still provisioning at the first read after a write, as a real one is: the provider
+   * then waits a poll (2 s) for it. Others have taken a write by the time it is read.
+   */
+  readonly provisioning: Set<string>;
 }
 
 const siteId = "88f7af54-98f8-306a-a1c7-c9349722b1f6";
@@ -478,6 +483,7 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
   const textIndices = new Set<string>();
   const forgetful = new Set<string>();
   const provisioning = new Set<string>();
+  const provisioningNext = new Set<string>();
   let unavailable = 0;
 
   const withZone = (network: Stored<NetworkSpec>) =>
@@ -547,7 +553,7 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
             : classicAnswer(statusCodes[found.refusal.status], [], found.refusal.message);
         }
         // Provisioning a write, the first time it is asked after one.
-        const state = provisioning.delete(mac) ? 5 : 1;
+        const state = provisioningNext.delete(mac) ? 5 : 1;
         return classicAnswer(200, [
           deviceJson(found.value, state, portExtras, textIndices.has(mac)),
         ]);
@@ -573,8 +579,8 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
         if (Arr.dedupe(indices).length !== indices.length) {
           return classicAnswer(400, [], "api.err.InvalidPayload");
         }
+        if (provisioning.has(device.mac)) provisioningNext.add(device.mac);
         if (forgetful.has(device.mac)) {
-          provisioning.add(device.mac);
           return classicAnswer(200, [
             deviceJson(device, 5, portExtras, textIndices.has(device.mac)),
           ]);
@@ -592,7 +598,6 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
         for (const override of overrides) {
           portExtras.set(`${device.mac}/${override.index}`, override.extras);
         }
-        provisioning.add(device.mac);
         return classicAnswer(200, [
           deviceJson(written.value, 5, portExtras, textIndices.has(device.mac)),
         ]);
@@ -771,6 +776,7 @@ export const serve = Effect.fn("UniFiStub.serve")(function* (
     portExtras,
     textIndices,
     forgetful,
+    provisioning,
   };
   return stub;
 });

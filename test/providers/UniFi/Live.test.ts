@@ -197,6 +197,7 @@ test(
     stub.portExtras.set(`${mac}/2`, { poe_mode: "auto", speed: 1000 });
     // Port numbers as strings: still the same ports, merged, not added again.
     stub.textIndices.add(mac);
+    stub.provisioning.add(mac);
     const before = stub.requests.length;
 
     const port = yield* withRouter(connectionTo(stub, certificate.certificate), (live) =>
@@ -222,7 +223,7 @@ test(
     expect(stub.portExtras.get(`${mac}/1`)).toEqual({ poe_mode: "off", stp_port_mode: true });
     expect(stub.portExtras.get(`${mac}/2`)).toEqual({ poe_mode: "auto", speed: 1000 });
 
-    // Read once to write, then until the device has taken it: the stub says "provisioning" once after a write.
+    // Read once to write, then until the device has taken it: it says "provisioning" once after the write.
     const sent = stub.requests.slice(before);
     const reads = Arr.filter(sent, (line) => Str.endsWith(`/stat/device/${mac}`)(line));
     expect(reads).toHaveLength(3);
@@ -265,7 +266,6 @@ test(
       : [];
     expect(Arr.sort(names, Order.String)).toEqual(["port 1", "port 2", "port 3"]);
   }),
-  // Each write waits for the device to provision (one poll of 2 seconds in the stub).
   { timeout: 30_000 },
 );
 
