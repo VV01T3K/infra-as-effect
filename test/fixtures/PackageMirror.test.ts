@@ -7,8 +7,10 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Random from "effect/Random";
 import * as Str from "effect/String";
 import * as Process from "../../src/lib/Process.ts";
+import { addressOn } from "./Docker.ts";
 import * as Check from "./ProxmoxVe.ts";
 
 const { test, beforeAll } = Test.make({ providers: Layer.empty });
@@ -177,6 +179,59 @@ test(
 );
 
 test(
+  "a just-started mirror is ready only once it serves Alpine requests, and logs them",
+  Effect.gen(function* () {
+    const shared = yield* mirror;
+    const image = yield* Process.run("docker", [
+      "inspect",
+      "--format",
+      "{{.Config.Image}}",
+      shared.name,
+    ]).pipe(Effect.map(Str.trim));
+    const suffix = yield* Random.nextIntBetween(0, 0xffff_ffff);
+    const name = `infra-as-effect-test-pkg-mirror-${suffix.toString(16)}`;
+    // Started like the shared mirror, with an empty cache of its own. Squid answers 502 for a moment after it listens,
+    // until it has reached the Alpine origin: how long depends on DNS and the network, often too short to land in.
+    yield* Effect.acquireRelease(
+      Process.run("docker", [
+        "run",
+        "--detach",
+        "--name",
+        name,
+        "--network",
+        shared.network,
+        "--sysctl",
+        "net.ipv6.conf.all.disable_ipv6=1",
+        "--dns",
+        "1.1.1.1",
+        "--dns",
+        "9.9.9.9",
+        "--dns-search",
+        ".",
+        "--volume",
+        "/var/spool/squid",
+        image,
+      ]),
+      () => Process.run("docker", ["rm", "--force", "--volumes", name]).pipe(Effect.orDie),
+    );
+    const address = yield* addressOn(name, shared.network);
+
+    yield* Check.waitForMirror(name, address);
+    const index = yield* HttpClient.get(
+      `http://${address}:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz`,
+    );
+    yield* index.arrayBuffer;
+    expect(index.status).toBe(200);
+
+    const logs = yield* Process.exec("docker", ["logs", name]);
+    expect(logs.exitCode).toBe(0);
+    expect(logs.stderr).not.toContain("Cannot open cache_log");
+    expect(logs.stdout).toMatch(/TCP_MISS\/200 .* GET \S+\/APKINDEX\.tar\.gz .* FIRSTUP_PARENT\//);
+  }),
+  { timeout: 60_000 },
+);
+
+test(
   "Squid Alpine accelerator caches .apk archives, never caches APKINDEX.tar.gz, and refuses non-GET/HEAD methods",
   Effect.gen(function* () {
     const { address } = yield* mirror;
@@ -233,14 +288,11 @@ test(
     );
     expect(statuses).toEqual(Arr.replicate(200, 12));
 
-    // Positive control on the container's startup log, and failure assertions scoped to this burst's window.
-    const startup = yield* Process.exec("docker", ["logs", name]);
-    expect(startup.exitCode).toBe(0);
-    expect(`${startup.stdout}\n${startup.stderr}`).toContain("Accepting HTTP Socket connections");
-
+    // Failure assertions scoped to this burst's window, with the burst's own access lines as their positive control.
     const burst = yield* Process.exec("docker", ["logs", "--since", since, name]);
     expect(burst.exitCode).toBe(0);
     const burstLogs = `${burst.stdout}\n${burst.stderr}`;
+    expect(burstLogs).toContain("TCP_MISS/200");
     expect(burstLogs).not.toContain("Connection to alpine_origin failed");
     expect(burstLogs).not.toContain("Detected DEAD Parent");
   }),

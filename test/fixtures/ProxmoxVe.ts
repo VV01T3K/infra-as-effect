@@ -144,8 +144,64 @@ docker run -d \
   --sysctl net.ipv6.conf.all.disable_ipv6=1 \
   --dns 1.1.1.1 --dns 9.9.9.9 --dns-search . \
   --stop-timeout 5 \
+  --log-opt max-size=10m --log-opt max-file=2 \
   --volume "$vol:/var/spool/squid" \
   "$image" >/dev/null`;
+
+/**
+ * Waits until the mirror container `name`, at `address`, serves: both listeners answer, and Squid can reach the Alpine
+ * origin. Squid takes connections before that: until it has the origin's address and has connected to it once, its
+ * cache manager reports the peer missing or down, and it answers Alpine requests 502 at once.
+ */
+export const waitForMirror = Effect.fn("Check.waitForMirror")(function* (
+  name: string,
+  address: string,
+) {
+  // Probe both Squid listeners with requests Squid answers locally (no upstream traffic).
+  yield* eventually(
+    Effect.all(
+      [
+        HttpClient.get(`http://${address}:3128/`).pipe(
+          Effect.filterOrFail(
+            (res) => res.status === 400 || res.status === 403,
+            (res) =>
+              CheckStageError.make({
+                message: `unexpected status ${res.status} on Squid forward port`,
+              }),
+          ),
+        ),
+        HttpClient.post(`http://${address}:3129/`).pipe(
+          Effect.filterOrFail(
+            (res) => res.status === 403,
+            (res) =>
+              CheckStageError.make({
+                message: `unexpected status ${res.status} on Squid Alpine port`,
+              }),
+          ),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    ),
+    { every: "100 millis", within: "30 seconds" },
+  );
+  yield* eventually(
+    docker([
+      "exec",
+      name,
+      "wget",
+      "-q",
+      "-O",
+      "-",
+      "http://127.0.0.1:3128/squid-internal-mgr/server_list",
+    ]).pipe(
+      Effect.filterOrFail(
+        (peers) => /^Status\s*:\s*Up$/m.test(peers),
+        () => CheckStageError.make({ message: "Squid's Alpine origin is not up yet" }),
+      ),
+    ),
+    { every: "100 millis", within: "30 seconds" },
+  );
+});
 
 /**
  * Ensures the single shared Squid caching package mirror for this image content is running and accepting
@@ -196,33 +252,7 @@ export const ensureMirror = Effect.fn("Check.ensureMirror")(
     ]);
 
     const address = yield* addressOn(name, network);
-    // Probe both Squid listeners with requests Squid answers locally (no upstream traffic).
-    yield* eventually(
-      Effect.all(
-        [
-          HttpClient.get(`http://${address}:3128/`).pipe(
-            Effect.filterOrFail(
-              (res) => res.status === 400 || res.status === 403,
-              (res) =>
-                CheckStageError.make({
-                  message: `unexpected status ${res.status} on Squid forward port`,
-                }),
-            ),
-          ),
-          HttpClient.post(`http://${address}:3129/`).pipe(
-            Effect.filterOrFail(
-              (res) => res.status === 403,
-              (res) =>
-                CheckStageError.make({
-                  message: `unexpected status ${res.status} on Squid Alpine port`,
-                }),
-            ),
-          ),
-        ],
-        { concurrency: "unbounded" },
-      ),
-      { every: "100 millis", within: "30 seconds" },
-    );
+    yield* waitForMirror(name, address);
 
     return { name, network, address, cacheVolume } satisfies PackageMirror;
   },
