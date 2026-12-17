@@ -317,10 +317,8 @@ accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), pre
 unattended once into a cached volume; a memory snapshot after boot; each run resumes it on a throwaway overlay and
 exposes the API on the stage's private-network address on port 8006. Nothing in it reaches the lab, ACME, or arbitrary hosts: the VM and its
 guests keep QEMU's user network with `restrict=on` (and no outbound access while building), no lab DNS, and on resume
-only `guestfwd` forwards (`10.0.2.250:3128` for apt, `10.0.2.250:3129` for Alpine apk) to a shared allowlisted Squid
-caching mirror (`images/check-pkg-mirror`, bounded 2 GiB Docker cache volume caching HTTP 200 `.deb`/`.udeb`/`.apk`
-archives only; Tailscale's HTTPS source uses `CONNECT` and still needs internet even with a warm cache). The image
-downloads the ISO and pinned Alpine and Debian templates (pointed at `10.0.2.250:3128`/`3129`) and hands them in. The
+only `guestfwd` forwards to the shared package mirror (`images/check-pkg-mirror`, see `docs/decisions.md`). The image
+downloads the ISO and pinned Alpine and Debian templates and hands them in. The
 node's SSH takes a key made at build time; each run makes the node trust its `CertificateAuthority` (`trust`), and
 reaches the guests through the node (`ProxyJump`) and their ports through ports of the stage container (`forward`,
 QEMU's `hostfwd_add`).
