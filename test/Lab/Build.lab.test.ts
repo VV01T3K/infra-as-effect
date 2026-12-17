@@ -235,8 +235,7 @@ const fixture = beforeAll(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    // Whole-lab drill builds eight guests twice with images, backups, and restores on one overlay, and runs alone.
-    const stage = yield* Check.stage("lab", { overlay: "disk" });
+    const stage = yield* Check.stage("lab");
     const authority = yield* CertificateAuthority.makeLocal;
     const through = yield* stage.trust(authority);
     const identity = yield* makeIdentity({ principals: ["root"], validity: "3 hours" }).pipe(

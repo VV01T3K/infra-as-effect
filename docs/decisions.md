@@ -143,9 +143,10 @@ record the new reason here.
   `mapped-ram`, every resumed Proxmox VE VM read ~2.8 GiB into private memory, so 3–5 concurrent check-stage files
   thrashed swap and timed out. The first boot's RAM is saved to `/cache/ram` (with `x-ignore-shared`, device state
   alone in `/cache/state`), and each resume maps it `share=off,readonly=on`: clean pages stay shared once in the host
-  page cache and each VM allocates only what it writes. On a cold page cache a resume faults in ~1.6 GiB and takes
-  10 s or more, so `Check.stage` waits for the node's SSH (60 s connect, 90 s in all) before it samples host UTC and
-  steps the clock, then gives `/api2/json/version` 60 s. Rejected: pre-reading `/cache/ram` on the host (19 s, and it
+  page cache and each VM allocates only what it writes. On a cold page cache a resume faults in ~1.6 GiB; since
+  Docker's data moved off VDO onto the SSD it answers in about 2 s (2026-12-17), so `Check.stage`'s limits stay as
+  upper bounds: it waits for the node's SSH (60 s connect, 90 s in all) before it samples host UTC and steps the
+  clock, then gives `/api2/json/version` 60 s. Rejected: pre-reading `/cache/ram` on the host (19 s, and it
   slowed Docker 10× under memory pressure), one Proxmox VE VM shared across test files (couples tests through tokens,
   the SSH CA and leftover guests), and `free-page-reporting` (fails on a read-only backing file).
 - **Test concurrency is capped with longest-first scheduling; fixture images build once and dev guests are capped**
@@ -154,8 +155,9 @@ record the new reason here.
   so parallel workers build once; Alpine and Debian dev guests default to 2 CPUs / 1024 MB instead of claiming all host
   threads and RAM.
 - **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
-  a load of 25 on the development laptop; two at once swap and time out. Agents sharing a computer run at most one
-  focused test file each while another check runs. No lock enforces it: a broken overlap only fails, and is re-run.
+  a load of 25 on the development laptop. Two at once passed (2026-12-17), at about 258 s each with 5 GB free;
+  three is too many. Agents sharing a computer run at most one focused test file each while another check runs. No
+  lock enforces it: a broken overlap only fails, and is re-run.
 - **The whole lab is built in the check stage by its own command** (phase 3 step 9). `bun run lab:check` builds it
   from nothing (`test/Lab/`, files named `*.lab.test.ts`); `bun run test` skips those. The VM takes 8 GiB and every
   guest runs at once, too much beside the rest of the suite on the development laptop (it ran out of memory on

@@ -220,12 +220,12 @@ build() {
     <<<"$token" >"$work/info.json"
 
   # Wait for multi-user boot (pvescheduler, etc.) to finish cleanly before freezing the snapshot so resumes don't
-  # compete with boot-time services while answering the first API request, then drop dead boot buffers and warm /version.
+  # compete with boot-time services while answering the first API request, then warm /version.
   local boot_report state failed
   boot_report=$(timeout 180 ssh -i "$work/node-key" -o BatchMode=yes -o ConnectTimeout=10 \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@127.0.0.1 \
-    's=$(timeout 120 systemctl is-system-running --wait || true); if [ "$s" = running ]; then sync; echo 3 >/proc/sys/vm/drop_caches; fi; printf "%s\n" "$s"; if [ "$s" != running ]; then systemctl --failed --plain --no-legend; fi') || {
+    's=$(timeout 120 systemctl is-system-running --wait || true); printf "%s\n" "$s"; if [ "$s" != running ]; then systemctl --failed --plain --no-legend; fi') || {
     log "waiting for systemd over SSH failed or timed out"
     kill "$pid" 2>/dev/null || true
     return 1

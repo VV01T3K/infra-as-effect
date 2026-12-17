@@ -407,26 +407,13 @@ const stageAddressIn = (subnet: string): Effect.Effect<string, CheckStageError> 
   return Effect.succeed(`${a}.${b}.${c}.${Number(d) + 2}`);
 };
 
-/** Options for {@link stage}. */
-export interface StageOptions {
-  /**
-   * Where the resumed QEMU container keeps its throwaway `/run/check-pve/overlay.qcow2`.
-   * Defaults to `"tmpfs"` (4 GiB in RAM) so parallel check stages do not contend with host Docker I/O;
-   * pass `"disk"` for standalone whole-lab drills whose single overlay can outgrow 4 GiB.
-   */
-  readonly overlay?: "tmpfs" | "disk";
-}
-
 /**
  * Brings the check stage up for the enclosing scope as the fixture stack `name` (test/fixtures/Stack.ts): resumes the
  * cached snapshot in a new container, steps its clock to host UTC, and verifies the API answers the stage's token.
  * Closing the scope removes the container and its overlay; after a killed run, the next run of the same name does.
  * Stages that may run at once need names of their own.
  */
-export const stage = Effect.fn("Check.stage")(function* (
-  stageName: string,
-  options?: StageOptions,
-) {
+export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   const [{ image, cacheVolume }, mirror] = yield* Effect.all([prepare(stageName), ensureMirror()], {
     concurrency: "unbounded",
   });
@@ -459,10 +446,6 @@ export const stage = Effect.fn("Check.stage")(function* (
             CHECK_PKG_PROXY: mirror.address,
             CHECK_PVE_BIND: stageAddress,
           },
-          // Keep the throwaway overlay.qcow2 in RAM so guest disk writes do not contend with host Docker I/O.
-          ...(options?.overlay === "disk"
-            ? {}
-            : { tmpfs: [{ path: "/run/check-pve", size: "4g" }] }),
           networks: [{ name: network.name, ipv4Address: stageAddress }, { name: mirror.network }],
           volumes: [{ hostPath: cacheVolume, containerPath: "/cache", readOnly: true }],
           start: true,

@@ -8,8 +8,6 @@ import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import * as Str from "effect/String";
-import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import { makeIdentity, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as Check from "./ProxmoxVe.ts";
@@ -49,19 +47,6 @@ test(
     expect(Array.map(nodes, (node) => node.node)).toEqual([pve.node]);
     expect(pve.template).toStartWith("local:vztmpl/alpine-");
     expect(Array.map(templates, (template) => template.volid)).toContain(pve.template);
-
-    const overlayFs = yield* Process.run("docker", [
-      "exec",
-      pve.container,
-      "stat",
-      "-f",
-      "-c",
-      "%T %b %S",
-      "/run/check-pve/overlay.qcow2",
-    ]).pipe(Effect.map(Str.trim));
-    const [fsType, blocks, blockSize] = Str.split(overlayFs, " ");
-    expect(fsType).toBe("tmpfs");
-    expect(Number(blocks) * Number(blockSize)).toBe(4 * 1024 ** 3);
   }),
   { timeout: 60_000 },
 );
