@@ -117,16 +117,6 @@ record the new reason here.
   request, refuse when CrowdSec can't answer); LAN routes use `live` (let through when it can't, clean answers cached
   for `decisionCacheSeconds`). Only `none` never reads that shared cache, so a client let in on a LAN route is never
   let in on a public one from it. Drop when the plugin keeps stream state per middleware.
-- **PEM certificates are checked with Bun's parser, not Go's** (2026-12-13; known limit). `src/lib/Pem.ts` takes a
-  backend's `tls.ca` or the apps proxy's certificate only when each block parses as an X.509 certificate in Bun
-  (BoringSSL), and writes it rendered anew. Traefik reads it with Go's `crypto/x509` (Go 1.23 and later), which is
-  stricter: a certificate with a negative serial number (`openssl req -x509 -set_serial -7`) passes here. In a
-  backend's CA, Go drops that certificate without a word: when no other CA in the bundle is usable, Traefik trusts
-  nothing for that backend and its requests fail. As the apps proxy's certificate, Traefik fails to load it, logs that,
-  and is left with no certificate to serve, so TLS handshakes fail. Accepted: such certificates are rare, and either
-  failure shows in the first request through the route, never as a wrong trust.
-  Rejected: a Go checker run at plan time (another toolchain in the repository for this one case).
-
 ## Forgejo
 
 - **Only `Forgejo.Instance` waits for Forgejo** (2026-12-06, owner; audit F2). Its `reconcile` polls the health
@@ -170,23 +160,14 @@ record the new reason here.
   fast while keeping template caches (doesn't cover uncached packages or the node, and forces a full VM snapshot
   rebuild whenever a package is added), or giving the VM general outbound access.
 - **Check-stage VMs share guest RAM copy-on-write via `memory-backend-file` (`MAP_PRIVATE`)** (2026-12-12). With
-  `mapped-ram`, every resumed Proxmox VE VM read ~2.8 GiB into private anonymous memory (~3.2 GiB anon each), so 3–5
-  concurrent check-stage files took ~10–14 GiB, thrashed swap and disk I/O (25–125 s resumes), and timed out. Saving
-  the first boot's RAM into `/cache/ram` (`share=on` on a build-only `/ram` tmpfs, copied sparsely after pausing) with
-  `x-ignore-shared` writes ~1 MB of device state (`/cache/state`), and each resume maps `/cache/ram` with
-  `share=off,readonly=on,rom=off,reserve=off`: warm resumes answer in ~1.5–2.3 s, clean guest pages stay shared once in
-  the host page cache (~1.7–1.8 GiB across the active PVE daemons), and each VM allocates only its private dirty writes
-  (~200 MB idle, ~1.2 GiB while running LXC tests). On a cold host page cache (0 MB cached), a single VM faults ~1.6 GiB
-  from `/cache/ram` and takes ~10.1 s for SSH+clock (0.6 s for `/version`); three partially warm VMs took up to 5.2 s
-  for SSH+clock and 11.2 s for `/version` (24.1 s total), and three cold VMs under full-check load exceeded a 10 s SSH
-  banner timeout. `Check.stage` therefore stops the snapshotted `chrony` and waits for `READY` over one SSH session
-  (60 s connect, 90 s total deadline) before sampling host UTC and writing it to stdin to step the clock, followed by a
-  60 s deadline on `/api2/json/version`. Rejected: pre-reading `/cache/ram` on the host before resuming (measured 19.4 s,
-  bloated page cache to ~4.6 GiB, and slowed Docker container create/delete 10×), one shared Proxmox VE VM across test
-  files (would couple tests through shared tokens, SSH CA, network attachments, and leftover guests on failure, and would
-  need an external lifecycle daemon across `bun test` workers), disabling PVE daemons or enabling
-  `virtio-balloon-pci,free-page-reporting` on `readonly=on` (saved only ~0.1% idle CPU and ~240 MB of already-shared
-  clean pages; `free-page-reporting` fails `ram_block_discard_range` on a read-only backing file).
+  `mapped-ram`, every resumed Proxmox VE VM read ~2.8 GiB into private memory, so 3–5 concurrent check-stage files
+  thrashed swap and timed out. The first boot's RAM is saved to `/cache/ram` (with `x-ignore-shared`, device state
+  alone in `/cache/state`), and each resume maps it `share=off,readonly=on`: clean pages stay shared once in the host
+  page cache and each VM allocates only what it writes. On a cold page cache a resume faults in ~1.6 GiB and takes
+  10 s or more, so `Check.stage` waits for the node's SSH (60 s connect, 90 s in all) before it samples host UTC and
+  steps the clock, then gives `/api2/json/version` 60 s. Rejected: pre-reading `/cache/ram` on the host (19 s, and it
+  slowed Docker 10× under memory pressure), one Proxmox VE VM shared across test files (couples tests through tokens,
+  the SSH CA and leftover guests), and `free-page-reporting` (fails on a read-only backing file).
 - **Test concurrency is capped with longest-first scheduling; fixture images build once and dev guests are capped**
   (2026-12-12). `bun test --parallel=6 --timings=test/timings.json` avoids spawning 20+ workers and 28 concurrent
   `docker build` processes at once; `src/lib/DockerImage.ts` caches local image builds by content hash with a file lock
@@ -212,13 +193,10 @@ record the new reason here.
   Forgejo's and Technitium's volumes are restored once their containers have started on empty ones, and the
   services deployed again, since a volume's name is known only once the stack makes it; restoring into a volume
   before its container first starts would need the components to take a snapshot to restore from.
-- **The check stage hosts guests as the lab does, with no way out** (2026-12-07; phase 3 step 9; package-caching
-  part superseded 2026-12-13 by the allowlisted Squid mirror above). Originally its templates carried the packages the
-  lab's guests install in their package caches, downloaded when the image was built (as the dev guest images still do),
-  with no mirror access; that part is replaced by the allowlisted Squid mirror over `guestfwd` while keeping
-  `restrict=on`. Still current: the node's SSH takes a key made at build time, used only to step the clock and make it
-  trust the run's `CertificateAuthority`; guests are reached through the node (`ProxyJump`) and their ports through
-  ports of the stage container (QEMU's `hostfwd_add`). The stage container has a network of its own outside Docker's
+- **The check stage hosts guests as the lab does, with no way out** (2026-12-07; phase 3 step 9). Packages come
+  only from the allowlisted Squid mirror above. The node's SSH takes a key made at build time, used only to step the
+  clock and make it trust the run's `CertificateAuthority`; guests are reached through the node (`ProxyJump`) and
+  their ports through ports of the stage container (QEMU's `hostfwd_add`). The stage container has a network of its own outside Docker's
   pools: QEMU hands a forwarded connection on from this computer's address on that network, and a guest's Docker engine
   holds the default pools, so an answer to 172.17.0.1 stayed in the guest. Right after resuming (before the first API
   call), the stage steps the VM's clock to host UTC and restarts chrony: the resumed clock lags the snapshot's age until

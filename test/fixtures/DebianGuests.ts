@@ -13,14 +13,14 @@ import { DevStageError, type Guest, type Stage } from "./DevGuests.ts";
 import { addressOn, defaultGuestCpus, docker, eventually, hex } from "./Docker.ts";
 import * as FixtureStack from "./Stack.ts";
 
+/** Default per-guest memory limit: enough for systemd, apt, PDM and Tailscale without claiming all host RAM. */
+const defaultMemory = "1024m";
+
 /**
  * Starts `guests` Debian guests on an internal network as the fixture stack `name` (test/fixtures/Stack.ts), ready
  * for SSH with the `CertificateAuthority`'s certificates. Closing the scope removes them; after a killed run, the next
  * run of the same name does. Stages that may run at once need names of their own.
  */
-/** Default per-guest memory limit: enough for systemd, apt, PDM and Tailscale without claiming all host RAM. */
-const defaultMemory = "1024m";
-
 export const make = Effect.fn("Debian.make")(
   function* (options: {
     readonly name: string;

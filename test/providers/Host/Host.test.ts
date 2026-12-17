@@ -3,12 +3,10 @@ import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import * as Plan from "alchemy/Plan";
-import { State } from "alchemy/State";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Predicate from "effect/Predicate";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
@@ -101,21 +99,6 @@ const stdoutInGuest = (guest: Dev.Guest, script: string) =>
 /** Whether `script` exits 0 in the guest. */
 const succeedsInGuest = (guest: Dev.Guest, script: string) =>
   inGuest(guest, script).pipe(Effect.map((output) => output.exitCode === 0));
-
-/** Drops `revision` from the stored output of `fqn`: a command stored before commands had one. */
-const withoutRevision = (fqn: string) =>
-  Effect.gen(function* () {
-    const state = yield* yield* State;
-    for (const stack of yield* state.listStacks()) {
-      for (const stage of yield* state.listStages(stack)) {
-        const record = yield* state.get({ stack, stage, fqn });
-        if (record === undefined || !Predicate.hasProperty(record, "attr")) continue;
-        if (!Predicate.isObject(record.attr)) continue;
-        const { revision: _, ...attr } = record.attr;
-        yield* state.set({ stack, stage, fqn, value: { ...record, attr } });
-      }
-    }
-  });
 
 /** Every planned action, by logical id; deletions included. */
 const actions = (plan: Plan.Plan) =>
@@ -362,15 +345,6 @@ test.provider(
       expect(back).toBe(true);
       // Run again: a new revision, so what reads its state at start is replaced.
       expect(redone.revision).not.toBe(made.revision);
-
-      // Stored before commands had a revision: one update gives it one, then nothing is planned.
-      yield* withoutRevision("marker");
-      const old = yield* stack.plan(marker);
-      expect(actions(old)).toEqual({ marker: "update" });
-      const given = yield* stack.deploy(marker);
-      expect(given.revision).toBeString();
-      const settled = yield* stack.plan(marker);
-      expect(actions(settled)).toEqual({ marker: "noop" });
 
       yield* stack.destroy();
       const left = yield* succeedsInGuest(guest, "[ -e /srv/marker ]");

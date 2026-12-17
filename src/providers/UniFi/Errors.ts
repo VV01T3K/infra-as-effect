@@ -140,13 +140,11 @@ export class ReplacementRequired extends Schema.TaggedError<
   changes: Schema.Array(Schema.String),
   /** Seen only while deploying, after a plan that didn't show it: planning again does. */
   planAgain: Schema.optional(Schema.Boolean),
-  /** What to do when planning again doesn't show it. */
-  otherwise: Schema.optional(Schema.String),
 }) {
   override get message(): string {
     const next =
       this.planAgain === true
-        ? `plan again to see the replacement${this.otherwise === undefined ? "" : `; ${this.otherwise}`}`
+        ? "plan again to see the replacement"
         : "set allowReplacement to replace it";
     return `${this.resourceType} ${this.object} would have to be replaced (${Arr.join(this.changes, "; ")}); ${next}`;
   }

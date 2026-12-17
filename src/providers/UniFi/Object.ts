@@ -282,9 +282,6 @@ export const lifecycle =
               object: kind.key(props),
               changes: Arr.map(lines, (line) => `${line} (known only while deploying)`),
               planAgain: true,
-              otherwise:
-                "if it shows a create instead (it redoes an interrupted removal), deploy once with the old " +
-                "value, then change it",
             });
           }
         }

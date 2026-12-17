@@ -98,11 +98,6 @@ export const CommandProvider = Provider.effect(
         if ((output?.host ?? olds.host) !== news.host) return { action: "replace" } as const;
         // Another check is other state: undo the old before bringing about the new, which may overlap it.
         if (olds.check !== news.check) return { action: "replace", deleteFirst: true } as const;
-        // Stored before commands had a revision: an update gives it one, once.
-        const stored: { readonly revision?: string } | undefined = output;
-        if (stored !== undefined && stored.revision === undefined) {
-          return { action: "update", stables: [] } as const;
-        }
         if (!(yield* holds(news.host, news.check)) || havePropsChanged(olds, news)) {
           return { action: "update", stables: [] } as const;
         }

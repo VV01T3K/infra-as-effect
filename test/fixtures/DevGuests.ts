@@ -96,14 +96,14 @@ export const bindMount = Effect.fn("Dev.bindMount")(function* (
   );
 });
 
+/** Default per-guest memory limit: enough for DinD services without claiming all host RAM. */
+const defaultMemoryMb = 1024;
+
 /**
  * Starts `guests` dev guests (at least one) as the fixture stack `name` (test/fixtures/Stack.ts), ready for SSH with
  * the `CertificateAuthority`'s certificates, dockerd running. Closing the scope removes them; after a killed run, the
  * next run of the same name does. Stages that may run at once need names of their own.
  */
-/** Default per-guest memory limit: enough for DinD services without claiming all host RAM. */
-const defaultMemoryMb = 1024;
-
 export const make = Effect.fn("Dev.make")(
   function* (options: {
     readonly name: string;

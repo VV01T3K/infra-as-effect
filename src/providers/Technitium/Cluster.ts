@@ -27,7 +27,6 @@ import {
   SplitBrain,
   TechnitiumRequestFailed,
 } from "./Errors.ts";
-import { clearPrimary, recordPrimary } from "./Primary.ts";
 import type { Providers } from "./Providers.ts";
 
 export interface ClusterNode {
@@ -536,12 +535,6 @@ export const ClusterProvider = Provider.effect(
             reason: "the nodes list it as their primary, but it is not one of the nodes",
           });
         }
-        if (assessment.primary.member !== undefined) {
-          yield* recordPrimary({
-            domain: props.domain,
-            url: assessment.primary.member.node.url,
-          });
-        }
         const attributes = attributesOf(props, node);
         return output === undefined ? Unowned(attributes) : attributes;
       }, Effect.provideContext(context)),
@@ -557,12 +550,6 @@ export const ClusterProvider = Provider.effect(
         const assessment = yield* observeAll(props).pipe(
           Effect.flatMap((observations) => assess(props, observations, output?.primary)),
         );
-        if (assessment.primary?.member !== undefined) {
-          yield* recordPrimary({
-            domain: props.domain,
-            url: assessment.primary.member.node.url,
-          });
-        }
         return converged(props, assessment, output)
           ? ({ action: "noop" } as const)
           : { action: "update" as const, stables: ["domain"] };
@@ -735,7 +722,6 @@ export const ClusterProvider = Provider.effect(
         }
         const failed = Arr.head(failures);
         if (Option.isSome(failed)) return yield* failed.value;
-        yield* recordPrimary({ domain: props.domain, url: primary.node.url });
         return attributesOf(props, primary.node);
       }, Effect.provideContext(context)),
 
@@ -785,7 +771,6 @@ export const ClusterProvider = Provider.effect(
               timeout: clusterCallTimeout,
             });
             yield* deleteDomainZone(props, api);
-            yield* clearPrimary(props.domain);
           }),
         );
       }, Effect.provideContext(context)),

@@ -439,10 +439,9 @@ const forwardOf = (f: Fixture, address: string, port: number) => {
 };
 
 /**
- * OpenBao's health through Traefik's LAN route, over the certificate Traefik got from Pebble, trusting Pebble's root
- * alone: Pebble makes it anew at each start, read through Traefik's container, the only client on Pebble's network.
+ * `https://<name><path>` through zoltan's Traefik, over its certificate from Pebble, trusting Pebble's root alone
+ * (made anew at each start, read through Traefik's container, the only client on Pebble's network): what it answers.
  */
-/** `https://<name><path>` through zoltan's Traefik, over Pebble's certificate: what it answers. */
 const throughTraefik = (
   f: Fixture,
   hosts: Lab.Hosts,
