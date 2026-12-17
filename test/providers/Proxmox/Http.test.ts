@@ -8,13 +8,30 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Str from "effect/String";
-import { proxmoxHttpClient } from "../../../src/providers/Proxmox/Http.ts";
+import { proxmoxHttpClient, startedNothing } from "../../../src/providers/Proxmox/Http.ts";
 
 const okResponse = (request: HttpClientRequest.HttpClientRequest, body = '{"data":"ok"}') =>
   HttpClientResponse.fromWeb(
     request,
     new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
   );
+
+const errorResponse = (
+  request: HttpClientRequest.HttpClientRequest,
+  message: string,
+  status = 500,
+) =>
+  HttpClientResponse.fromWeb(
+    request,
+    new Response(`{"message":"${message}\\n","data":null}`, {
+      status,
+      headers: { "content-type": "application/json" },
+    }),
+  );
+
+const eintr = "failed to read from command socket: Interrupted system call";
+const noUpid = "got no worker upid - start worker failed";
+const api = "https://pve.invalid/api2/json/nodes/pve";
 
 const withLoopbackServer = <A, E, R>(
   onRequest: (
@@ -196,4 +213,51 @@ describe("proxmoxHttpClient", () => {
           });
         }),
     ).pipe(Effect.provide(FetchHttpClient.layer), Effect.runPromise));
+
+  test("repeats only requests Proxmox VE started nothing for", () =>
+    Effect.gen(function* () {
+      const cases: ReadonlyArray<
+        readonly [HttpClientRequest.HttpClientRequest, string, number, boolean]
+      > = [
+        [HttpClientRequest.get(`${api}/lxc/300/status/current`), eintr, 500, true],
+        [HttpClientRequest.put(`${api}/lxc/300/config`), eintr, 500, false],
+        [HttpClientRequest.delete(`${api}/lxc/300?purge=1`), noUpid, 500, true],
+        [HttpClientRequest.put(`${api}/lxc/300/resize`), noUpid, 500, true],
+        [HttpClientRequest.post(`${api}/lxc/300/status/start`), noUpid, 500, true],
+        [HttpClientRequest.post(`${api}/lxc/300/status/shutdown`), noUpid, 500, true],
+        [HttpClientRequest.post(`${api}/lxc/300/status/reboot`), noUpid, 500, true],
+        [HttpClientRequest.post(`${api}/lxc`), noUpid, 500, false],
+        [HttpClientRequest.post(`${api}/lxc/300/status/start`), noUpid, 400, false],
+        [
+          HttpClientRequest.get(`${api}/lxc/300/status/current`),
+          "CT 300 does not exist",
+          500,
+          false,
+        ],
+      ];
+      for (const [request, message, status, expected] of cases) {
+        const repeated = yield* startedNothing(errorResponse(request, message, status));
+        expect({ url: request.url, message, status, repeated }).toEqual({
+          url: request.url,
+          message,
+          status,
+          repeated: expected,
+        });
+      }
+    }).pipe(Effect.runPromise));
+
+  test("sends such a request again and returns the next answer", () =>
+    Effect.gen(function* () {
+      let attempts = 0;
+      const base = HttpClient.make((request) => {
+        attempts++;
+        return Effect.succeed(
+          attempts === 1 ? errorResponse(request, noUpid) : okResponse(request),
+        );
+      });
+      const response = yield* base
+        .pipe(proxmoxHttpClient())
+        .execute(HttpClientRequest.delete(`${api}/lxc/300`));
+      expect({ attempts, status: response.status }).toEqual({ attempts: 2, status: 200 });
+    }).pipe(Effect.runPromise));
 });
