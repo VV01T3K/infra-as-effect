@@ -150,9 +150,9 @@ record the new reason here.
   slowed Docker 10× under memory pressure), one Proxmox VE VM shared across test files (couples tests through tokens,
   the SSH CA and leftover guests), and `free-page-reporting` (fails on a read-only backing file).
 - **Test concurrency is capped with longest-first scheduling; fixture images build once and dev guests are capped**
-  (2026-12-12). `bun test --parallel=6 --timings=test/timings.json` avoids spawning 20+ workers and 28 concurrent
-  `docker build` processes at once; `src/lib/DockerImage.ts` caches local image builds by content hash with a file lock
-  so parallel workers build once; Alpine and Debian dev guests default to 2 CPUs / 1024 MB instead of claiming all host
+  (2026-12-12). `bun test --parallel=8 --timings=test/timings.json` avoids spawning 20+ workers and 28 concurrent
+  `docker build` processes at once (8 since 2026-12-17, when five full checks in a row passed at 8);
+  `src/lib/DockerImage.ts` caches local image builds by content hash with a file lock so parallel workers build once; Alpine and Debian dev guests default to 2 CPUs / 1024 MB instead of claiming all host
   threads and RAM.
 - **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
   a load of 25 on the development laptop. Two at once passed (2026-12-17), at about 258 s each with 5 GB free;

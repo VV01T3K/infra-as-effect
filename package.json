@@ -9,7 +9,7 @@
     "format:check": "oxfmt --check",
     "lint": "EFFECT_TSGO_TSGOLINT_PATH=node_modules/.bin/tsrs-lint oxlint -c oxlint.config.ts",
     "typecheck": "tsrs --noEmit",
-    "test": "bun test --parallel=6 --timings=test/timings.json --path-ignore-patterns='**/*.lab.test.ts'",
+    "test": "bun test --parallel=8 --timings=test/timings.json --path-ignore-patterns='**/*.lab.test.ts'",
     "test:changed": "scripts/test-changed.sh",
     "lab:check": "bun test ./test/Lab/Build.lab.test.ts",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test"

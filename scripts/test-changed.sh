@@ -14,6 +14,6 @@ untracked=$(git ls-files --others --exclude-standard -- $untraced)
 deleted=$(git diff --name-only --no-renames --diff-filter=D "$base")
 if [ -n "$changed$untracked$deleted" ]; then
   echo "test:changed: a change since $base that imports can't trace (images, patches, dependencies, fixtures or a deletion); running every test" >&2
-  exec bun test --parallel=6 --timings=test/timings.json --path-ignore-patterns='**/*.lab.test.ts'
+  exec bun test --parallel=8 --timings=test/timings.json --path-ignore-patterns='**/*.lab.test.ts'
 fi
-exec bun test --changed="$base" --parallel=6 --timings=test/timings.json --path-ignore-patterns='**/*.lab.test.ts'
+exec bun test --changed="$base" --parallel=8 --timings=test/timings.json --path-ignore-patterns='**/*.lab.test.ts'
