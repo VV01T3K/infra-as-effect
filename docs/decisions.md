@@ -18,7 +18,9 @@ record the new reason here.
   put swarm `--env NAME=VALUE` arguments in its errors, so secrets passed as environment variables landed there.
   `patches/@alchemy.run%2Fdocker@*.patch` (`bun patch`, applied on install) writes `NAME=<redacted>` instead
   (`test/providers/Docker/Environment.test.ts`). An Alchemy upgrade makes the patch again; drop it once Alchemy
-  stops logging environment values.
+  stops logging environment values. The patch also removes containers with `docker container rm --volumes`
+  (2026-12-17): without it every delete or replace of a container whose image declares a `VOLUME` (Forgejo and its
+  runner) left an anonymous volume behind; named volumes are never touched.
 - **Services take their secrets as files, never as environment variables** (2026-12-07, owner; replaces "as
   environment variables" of 2026-12-05). Docker recommends files for secrets because they avoid accidental leaks:
   an environment shows in `docker inspect`, passes to every child process and lands in debug dumps (Alchemy's run

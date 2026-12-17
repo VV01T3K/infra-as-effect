@@ -19,17 +19,25 @@ export const challtestsrv: PinnedImage = {
 
 const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;
 
-/** Pebble's test CA, which signs the certificate its ACME API serves: read from its image on this computer. */
+/**
+ * Pebble's test CA, which signs the certificate its ACME API serves: read from its image on this computer, through a
+ * container that is created, copied from and removed in its own scope, not the caller's.
+ */
 export const pebbleCa = Effect.gen(function* () {
   yield* DockerImage.ensurePulled(ref(pebble));
   const created = yield* Effect.acquireRelease(
-    Process.run("docker", ["create", ref(pebble)]).pipe(Effect.map(Str.trim)),
-    (id) => Process.run("docker", ["rm", id]).pipe(Effect.orDie),
+    Process.run("docker", [
+      "create",
+      "--label",
+      "infra-as-effect.test=pebble-ca",
+      ref(pebble),
+    ]).pipe(Effect.map(Str.trim)),
+    (id) => Process.run("docker", ["rm", "--volumes", id]).pipe(Effect.orDie),
   );
   return yield* Process.run("docker", ["cp", `${created}:/test/certs/pebble.minica.pem`, "-"]).pipe(
     Effect.flatMap((tar) => Process.run("tar", ["-xO"], { stdin: tar })),
   );
-});
+}).pipe(Effect.scoped);
 
 /**
  * Pebble and its DNS server on `target`, on an internal network of their own (`network`): Traefik's `acme` for it

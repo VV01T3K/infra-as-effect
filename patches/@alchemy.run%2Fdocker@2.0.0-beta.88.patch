@@ -1,5 +1,5 @@
 diff --git a/src/Docker.ts b/src/Docker.ts
-index f7dee680f7524311f1cc31549665037975e82475..c404e2aca348e1941a8c4b75d36f4d0fa0224015 100644
+index f7dee680f7524311f1cc31549665037975e82475..f75b31316581676b2f1f0a2037af64762ffca4a6 100644
 --- a/src/Docker.ts
 +++ b/src/Docker.ts
 @@ -710,8 +710,10 @@ const makeDocker = (options: DockerOptions) =>
@@ -76,7 +76,26 @@ index f7dee680f7524311f1cc31549665037975e82475..c404e2aca348e1941a8c4b75d36f4d0f
        );
  
      // Merge `credentials` into the ambient auth config: the process's
-@@ -1243,6 +1248,49 @@ const failureOutput = (stderr: string, stdout: string) => {
+@@ -998,8 +1003,17 @@ const makeDocker = (options: DockerOptions) =>
+           ),
+         inspect: (name, context) =>
+           runInspect<Docker.Container>([...formatArgs({ context }), "container", "inspect", name]),
++        // `--volumes` removes the container's anonymous volumes with it (an image's
++        // `VOLUME`s); named volumes stay. Without it each delete or replace left one behind.
+         remove: (name, force, context) =>
+-          run([...formatArgs({ context }), "container", "rm", name, ...(force ? ["-f"] : [])]),
++          run([
++            ...formatArgs({ context }),
++            "container",
++            "rm",
++            "--volumes",
++            name,
++            ...(force ? ["-f"] : []),
++          ]),
+         start: (name, context) => run([...formatArgs({ context }), "container", "start", name]),
+         stop: (name, context) => run([...formatArgs({ context }), "container", "stop", name]),
+       },
+@@ -1243,6 +1257,49 @@ const failureOutput = (stderr: string, stdout: string) => {
    return output.length > 0 ? output.join("\n") : "the command wrote no output.";
  };
  
@@ -126,7 +145,7 @@ index f7dee680f7524311f1cc31549665037975e82475..c404e2aca348e1941a8c4b75d36f4d0f
  /** Constructs a PlatformError from a command execution result. */
  const systemError = (input: {
    _tag: SystemErrorTag;
-@@ -1254,8 +1302,8 @@ const systemError = (input: {
+@@ -1254,8 +1311,8 @@ const systemError = (input: {
      new SystemError({
        _tag: input._tag,
        module: "Docker",
