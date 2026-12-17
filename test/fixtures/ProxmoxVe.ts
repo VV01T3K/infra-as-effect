@@ -671,6 +671,15 @@ HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
 MaxSessions 64
 EOF
 systemctl reload ssh
+# \`reload\` returns once sshd is told to; sshd then closes its listener and starts again, and QEMU resets a connection
+# made meanwhile. Done once sshd serves the new certificate.
+certificate=$(cut -d' ' -f2 /etc/ssh/ssh_host_ed25519_key-cert.pub)
+i=0
+until ssh-keyscan -c -t ed25519 127.0.0.1 2>/dev/null | grep -qF "$certificate"; do
+  [ "$i" -lt 300 ] || { echo 'sshd did not serve the new host certificate within 30 s' >&2; exit 1; }
+  sleep 0.1
+  i=$((i + 1))
+done
 `;
       yield* Process.run("ssh", [...sshArgs(30), "sh -s"], { stdin: script });
       return {
