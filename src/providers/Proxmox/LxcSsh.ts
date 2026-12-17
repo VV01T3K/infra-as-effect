@@ -131,10 +131,17 @@ cut -d' ' -f1,2 ${hostKeyPath}.pub
 const write = (path: string, content: string) =>
   `cat > ${path} <<'INFRA_AS_EFFECT_EOF'\n${Str.trim(content)}\nINFRA_AS_EFFECT_EOF`;
 
+// A guest just started runs its init a moment later: systemctl fails until systemd has made its socket.
 const restart = `if command -v rc-service >/dev/null; then
   rc-update add sshd default >/dev/null
   rc-service --quiet sshd restart >&2
 else
+  i=0
+  until [ -S /run/systemd/private ]; do
+    [ "$i" -lt 600 ] || { echo 'systemd did not start within 60 s' >&2; exit 1; }
+    sleep 0.1
+    i=$((i + 1))
+  done
   systemctl enable --quiet ssh
   systemctl restart ssh
 fi`;
