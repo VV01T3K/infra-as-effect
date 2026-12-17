@@ -752,20 +752,26 @@ export const scenarios = ({
           volumeB,
         ]);
 
-        // Someone moves /srv/b's volume away, pending, while the props grow it and back it up: one deploy does all.
+        // Someone moves /srv/b's volume away, pending, while the props grow it and back it up: one deploy does all,
+        // leaving nothing pending.
         const away = Str.replace("mp=/srv/b", "mp=/srv/c")(mountAt(restarted, "/srv/b") ?? "");
         yield* env.outside.update(id, { [keyB]: away }, [], [], undefined);
         const grown = [a, { ...b, size: 2, backup: true }];
         yield* stack.deploy(guest(grown));
         const settled = yield* stack.plan(guest(grown));
         expect(actions(settled)).toEqual({ guest: "noop", "guest-restart": "noop" });
-        yield* env.outside.reboot(id);
+        const afterGrowth = yield* env.outside.pending(id);
+        expect(afterGrowth).toEqual([]);
         const last = yield* env.outside.config(id, { current: true });
-        expect(volumeAt(last, "/srv/b")).toBe(volumeB);
-        expect(mountAt(last, "/srv/b")).toContain("size=2G");
-        expect(mountAt(last, "/srv/b")).toContain("backup=1");
+        const grownB = (config: typeof last) => {
+          expect(volumeAt(config, "/srv/b")).toBe(volumeB);
+          expect(mountAt(config, "/srv/b")).toContain("size=2G");
+          expect(mountAt(config, "/srv/b")).toContain("backup=1");
+        };
+        grownB(last);
 
         // Someone mounts /srv/a read-only, pending: an option the props do not describe, which the deploy keeps.
+        // One restart applies it, and /srv/b is still the grown volume.
         yield* env.outside.update(
           id,
           { [keyA]: `${mountAt(last, "/srv/a") ?? ""},ro=1` },
@@ -779,6 +785,7 @@ export const scenarios = ({
         yield* env.outside.reboot(id);
         const applied = yield* env.outside.config(id, { current: true });
         expect(mountAt(applied, "/srv/a")).toContain("ro=1");
+        grownB(applied);
         const unchanged = yield* stack.plan(guest(grown));
         expect(actions(unchanged)).toEqual({ guest: "noop", "guest-restart": "noop" });
         yield* stack.destroy();
