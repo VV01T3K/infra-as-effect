@@ -1,6 +1,7 @@
 // Pebble, Let's Encrypt's test ACME server, and its challenge test server: the ACME side of a stage that must never
 // reach a real one. Both run next to Traefik on its target; Traefik joins their network.
 import * as Docker from "@alchemy.run/docker";
+import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
 import * as Str from "effect/String";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
@@ -32,12 +33,13 @@ export const pebbleCa = Effect.gen(function* () {
 
 /**
  * Pebble and its DNS server on `target`, on an internal network of their own (`network`): Traefik's `acme` for it
- * is `acme(ca)`.
+ * is `acme(ca)`. `network` is known only once both have started, so Traefik, which joins it, starts after them: its
+ * ACME client tries once at start and not again until its routes change.
  */
 export const Pebble = (target: Target) =>
   Effect.gen(function* () {
     const network = yield* Docker.Network("acme", { context: target.context, internal: true });
-    yield* Docker.Container("challtestsrv", {
+    const testServer = yield* Docker.Container("challtestsrv", {
       context: target.context,
       image: yield* pinnedImage("challtestsrv-image", challtestsrv, target),
       // Only its DNS server and management API.
@@ -56,7 +58,12 @@ export const Pebble = (target: Target) =>
       dnsSearch: ["."],
       start: true,
     });
-    return { network: network.name, container: server.name };
+    return {
+      network: Output.all(network.name, testServer.name, server.name).pipe(
+        Output.map(([name]) => name),
+      ),
+      container: server.name,
+    };
   });
 
 /** Traefik's ACME settings for the Pebble `Pebble` runs, whose CA is `ca` (`pebbleCa`). */
