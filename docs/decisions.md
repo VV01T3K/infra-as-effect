@@ -141,6 +141,13 @@ record the new reason here.
   runs, an exception to fixture-stack ownership (below): one Squid must own its `cache_dir` across workers and
   worktrees. Rejected: a hand-written caching proxy, pre-installed packages (weakens what `Host.Package` proves),
   failing unreachable sources fast (misses the node and uncached packages), and general outbound access.
+- **At most a quarter of the computer's CPUs' worth of check stages run at once** (2026-12-17, owner). Each VM has 4
+  CPUs; `Check.stage` takes one of nproc/4 flock slots in `os.tmpdir()/iae-build-locks`, counting every checkout,
+  and holds it while the stage runs. A VM starved of CPU held Proxmox VE's local-lvm lock for 1–1.5 s per volume (0.1 s
+  unstarved), and a guest create waiting on it gives up after a fixed 10 s (`Lxc.check.mounts`). A full check
+  overlaps 3 stages, so on this 16-CPU computer the cap never made one wait (tests 146–166 s, main 154–172 s); it
+  binds when checkouts' runs overlap. The check-pve snapshot also has the thin pool's tpool device made, so no stage's
+  first volume runs `thin_check` under that lock. Measured and not taken: 2 CPUs per VM with no cap (162 and 166 s).
 - **Check-stage VMs share guest RAM copy-on-write via `memory-backend-file` (`MAP_PRIVATE`)** (2026-12-12). With
   `mapped-ram`, every resumed Proxmox VE VM read ~2.8 GiB into private memory, so 3–5 concurrent check-stage files
   thrashed swap and timed out. The first boot's RAM is saved to `/cache/ram` (with `x-ignore-shared`, device state

@@ -21,6 +21,12 @@ debian=$(basename /mnt/template/debian-*.tar.zst)
 cp "/mnt/template/$template" "/mnt/template/$debian" /var/lib/vz/template/cache/
 umount /mnt/template
 
+# The thin pool's tpool device, made now so the memory snapshot has it. LVM makes it with the pool's first thin volume
+# and checks the pool twice for that (thin_check, about a second in all, several under load), which every stage's
+# first guest create paid inside Proxmox VE's storage lock: the other creates waiting on that lock give up after 10 s.
+lvcreate -qq -V 4M --name check-pve-warm --thinpool pve/data
+lvremove -qq -y pve/check-pve-warm
+
 # Route the node's apt through the check-stage caching package mirror (QEMU guestfwd at 10.0.2.250:3128), turn off the
 # subscription-only enterprise sources (which answer 401 without a subscription), and add pve-no-subscription.
 for paid in /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources; do

@@ -144,6 +144,7 @@ docker run -d \
   --sysctl net.ipv6.conf.all.disable_ipv6=1 \
   --dns 1.1.1.1 --dns 9.9.9.9 --dns-search . \
   --stop-timeout 5 \
+  --oom-score-adj 1000 \
   --log-opt max-size=10m --log-opt max-file=2 \
   --volume "$vol:/var/spool/squid" \
   "$image" >/dev/null`;
@@ -227,7 +228,7 @@ export const ensureMirror = Effect.fn("Check.ensureMirror")(
     const hash = Function.pipe(
       new Bun.CryptoHasher("sha256")
         .update(layers)
-        .update("\0net.ipv6.conf.all.disable_ipv6=1")
+        .update("\0net.ipv6.conf.all.disable_ipv6=1\0oom-score-adj=1000")
         .digest("hex"),
       Str.slice(0, 16),
     );
@@ -264,13 +265,68 @@ export const ensureMirror = Effect.fn("Check.ensureMirror")(
 );
 
 /** What the build and the stage's containers share: QEMU's device, and public resolvers only (this computer's
- * resolver and search domain are the lab's). Removed at once: nothing in them is kept. */
+ * resolver and search domain are the lab's). Removed at once: nothing in them is kept. When memory runs out, the
+ * kernel kills a VM before anything of the desktop's. */
 const machine = {
   devices: [{ hostPath: "/dev/kvm", containerPath: "/dev/kvm" }],
   dns: ["1.1.1.1", "9.9.9.9"],
   dnsSearch: ["."],
   stopTimeout: 0,
+  oomScoreAdjustment: 1000,
 } satisfies Partial<Docker.ContainerProps>;
+
+/**
+ * At most this many stages run at once, counting every checkout on this computer, so their VMs' CPUs (4 each,
+ * images/check-pve) fit its own. A VM starved of CPU holds Proxmox VE's storage lock for seconds per volume, and a
+ * guest create waiting on that lock gives up after 10 s.
+ */
+const stageSlots = Math.max(1, Math.floor(os.availableParallelism() / 4));
+
+/**
+ * Waits for the first free slot lock of those given, prints `held`, and holds it until its stdin closes. While it waits
+ * it reads stdin too, so it exits once the run that started it is gone. A slot lock it cannot open or take ends it
+ * (75 is `flock`'s answer for one another process holds).
+ */
+const holdSlotScript = `while :; do
+  for f in "$@"; do
+    exec 9>>"$f" || exit 1
+    flock -n -E 75 9
+    case $? in 0) echo held; exec cat >/dev/null ;; 75) ;; *) exit 1 ;; esac
+  done
+  exec 9>&-
+  read -r -t 0.25 _
+  [ $? -gt 128 ] || exit 1
+done`;
+
+/** Holds one of the `stageSlots` stage slots for the enclosing scope, waiting for one to come free. */
+const stageSlot = Effect.fn("Check.stageSlot")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const locks = path.join(os.tmpdir(), "iae-build-locks");
+  yield* fs.makeDirectory(locks, { recursive: true });
+  const files = Array.from({ length: stageSlots }, (_, i) =>
+    path.join(locks, `check-stage-slot-${i}.lock`),
+  );
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const since = performance.now();
+  const child = yield* spawner.spawn(
+    ChildProcess.make("bash", ["-c", holdSlotScript, "_", ...files], {
+      stdin: Stream.never,
+      stdout: "pipe",
+      stderr: "pipe",
+    }),
+  );
+  const first = yield* child.stdout.pipe(Stream.decodeText(), Stream.splitLines, Stream.runHead);
+  if (!Option.contains(first, "held")) {
+    const stderr = yield* child.stderr.pipe(Stream.decodeText(), Stream.mkString);
+    const exitCode = yield* child.exitCode;
+    return yield* CheckStageError.make({
+      message: `taking a stage slot failed (exit ${exitCode}): ${Str.trim(stderr) || "no output"}`,
+    });
+  }
+  yield* Effect.logInfo(`check stage: slot after ${seconds(since)}`);
+  return undefined;
+});
 
 /** Container names for the stage `name`: unique per checkout and stage. */
 const containerPrefix = (name: string) =>
@@ -418,6 +474,9 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
     concurrency: "unbounded",
   });
 
+  yield* stageSlot().pipe(
+    Effect.mapError((cause) => CheckStageError.make({ message: `stage slot: ${cause.message}` })),
+  );
   const since = performance.now();
   const name = yield* containerPrefix(stageName);
   const stack = yield* FixtureStack.make(`check-pve-${stageName}`, Docker.providers()).pipe(

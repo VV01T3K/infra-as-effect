@@ -1,5 +1,6 @@
 // Brings up check stages in parallel, round after round, and counts those that fail: a resume that fails only under
-// load shows here, not in one test run. Each stage is removed before the next round.
+// load shows here, not in one test run. Each stage is removed before the next round. Stages past this computer's
+// cap (`Check.stage`: a quarter of its CPUs, counting other runs' stages) wait for a slot.
 //   bun scripts/check-stress.ts [parallel=4] [rounds=5]
 import * as BunServices from "@effect/platform-bun/BunServices";
 import * as Arr from "effect/Array";
