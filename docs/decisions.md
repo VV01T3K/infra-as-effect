@@ -153,7 +153,11 @@ record the new reason here.
   unstarved), and a guest create waiting on it gives up after a fixed 10 s (`Lxc.check.mounts`). A full check
   overlaps 3 stages, so on this 16-CPU computer the cap never made one wait (tests 146–166 s, main 154–172 s); it
   binds when checkouts' runs overlap. The check-pve snapshot also has the thin pool's tpool device made, so no stage's
-  first volume runs `thin_check` under that lock. Measured and not taken: 2 CPUs per VM with no cap (162 and 166 s).
+  first volume runs `thin_check` under that lock. Measured and not taken: 2 CPUs per VM with no cap (162 and 166 s). It
+  still timed out once in a full check (2026-12-20, three creates at once), so the provider now takes the lock's turn
+  itself (2026-12-20, owner): one create, configuration change, resize or delete at a time per machine
+  (`storageTurns` in `src/providers/Proxmox/Live.ts`), waiting without a limit. That also holds for production,
+  where a deploy may create several guests on one machine.
 - **Check-stage VMs share guest RAM copy-on-write via `memory-backend-file` (`MAP_PRIVATE`)** (2026-12-12). With
   `mapped-ram`, every resumed Proxmox VE VM read ~2.8 GiB into private memory, so 3–5 concurrent check-stage files
   thrashed swap and timed out. The first boot's RAM is saved to `/cache/ram` (with `x-ignore-shared`, device state

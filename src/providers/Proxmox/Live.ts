@@ -12,6 +12,7 @@ import * as Record from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Str from "effect/String";
 import { quote, SshClient } from "../../lib/Ssh/SshClient.ts";
 import { rootOnly, tags } from "./Config.ts";
@@ -88,6 +89,23 @@ const describe = (operation: string, guest: Guest) => `${operation} of guest ${g
 /** Whether `key` names a device: only root@pam may set, delete or revert one. A bind mount's the token may delete. */
 const isDevice = (key: string) => /^dev\d+$/.test(key);
 
+/**
+ * One call that may take a machine's storage lock (create, configuration change, resize, delete) at a time per Proxmox
+ * VE machine, across every stack of this process. Proxmox VE runs them one at a time anyway, under the lock, but a
+ * call waiting on the lock gives up after a fixed 10 s: a loaded machine holds it 1–1.5 s per volume, and a few
+ * guest creates at once timed out (`Lxc.check.mounts`). Waiting here has no such limit.
+ */
+const storageTurns = new Map<string, Semaphore.Semaphore>();
+
+const storageTurn = (endpoint: string, node: string) => {
+  const key = `${endpoint} ${node}`;
+  const found = storageTurns.get(key);
+  if (found !== undefined) return found;
+  const made = Semaphore.makeUnsafe(1);
+  storageTurns.set(key, made);
+  return made;
+};
+
 /** `pct set` options setting each key. */
 const setArgs = (set: Readonly<Record<string, string>>) =>
   Arr.map(Record.toEntries(set), ([key, value]) => `--${key} ${quote(value)}`);
@@ -108,6 +126,12 @@ export const LiveNode: Layer.Layer<
     const http = rawHttp.pipe(proxmoxHttpClient());
     const context = Context.add(rawContext, HttpClient.HttpClient, http);
     const sshClient = yield* Effect.serviceOption(SshClient);
+    const { endpoint } = yield* yield* Proxmox.Credentials;
+    /** Runs `effect` in the machine's turn at its storage (`storageTurns`). */
+    const inStorageTurn =
+      (node: string) =>
+      <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        storageTurn(endpoint, node).withPermits(1)(effect);
 
     /**
      * Runs a call with the stack's credentials: a refusal becomes `ProxmoxForbidden`, any other failure
@@ -329,7 +353,7 @@ export const LiveNode: Layer.Layer<
             setArgs(Record.map(root, (value) => `${value}`)),
             digest,
           );
-        }),
+        }).pipe(inStorageTurn(guest.node)),
 
       update: (guest, set, remove, revert, digest) =>
         Effect.gen(function* () {
@@ -370,14 +394,14 @@ export const LiveNode: Layer.Layer<
               }),
             );
           }
-        }),
+        }).pipe(inStorageTurn(guest.node)),
 
       resize: (guest, disk, size) =>
         task(
           guest.node,
           describe(`resizing ${disk}`, guest),
           Lxc.putNodesByNodeLxcByVmidResize({ ...guest, disk, size }),
-        ),
+        ).pipe(inStorageTurn(guest.node)),
 
       start: (guest) =>
         task(
@@ -414,7 +438,7 @@ export const LiveNode: Layer.Layer<
             // Already gone: deleting is idempotent.
             Effect.catchTag("GuestNotFound", () => Effect.void),
           ),
-        ),
+        ).pipe(inStorageTurn(guest.node)),
     });
   }),
 );
