@@ -173,7 +173,7 @@ record the new reason here.
   `docker build` processes at once (8 since 2026-12-17, when five full checks in a row passed at 8);
   `src/lib/DockerImage.ts` caches local image builds by content hash with a file lock so parallel workers build once; Alpine and Debian dev guests default to 2 CPUs / 1024 MB instead of claiming all host
   threads and RAM.
-  A known small win, not urgent (owner, 2026-12-17; a full check takes about 150 s): Bun 1.4.5 splits the files, in
+  A known small win, not urgent (owner, 2026-12-17; a full check takes about 150 s): Bun (1.4.5, and 1.5.0 the same) splits the files, in
   path order, into one range per worker of about equal total time, and runs each range longest-first. So
   `Lxc.check.mounts` and `Lxc.check`, next to each other by path, share a range and run one after the other (about
   161 s) and set the wall time; one shared longest-first queue would take about 143 s. That fix belongs in Bun;
