@@ -119,7 +119,8 @@ const probe = Arr.join(
 /**
  * sshd installed, and an ed25519 host key, whose public half it prints. A guest just started brings its network up a
  * moment later: until its init has run the network setup (OpenRC's or ifupdown's `networking`), a package install
- * fails to connect.
+ * fails to connect, and so does whatever logs in once this resource is set up, also when sshd was there already (a
+ * guest that Proxmox restarted for a change).
  */
 const prepare = `set -e
 networked() {
@@ -129,13 +130,13 @@ networked() {
     systemctl --quiet is-active networking
   fi
 }
+i=0
+until networked; do
+  [ "$i" -lt 600 ] || { echo 'the guest did not bring its network up within 60 s' >&2; exit 1; }
+  sleep 0.1
+  i=$((i + 1))
+done
 if [ ! -x /usr/sbin/sshd ]; then
-  i=0
-  until networked; do
-    [ "$i" -lt 600 ] || { echo 'the guest did not bring its network up within 60 s' >&2; exit 1; }
-    sleep 0.1
-    i=$((i + 1))
-  done
   if command -v apk >/dev/null; then
     apk add --quiet openssh-server >&2
   else
