@@ -28,7 +28,6 @@ export interface AclAttributes {
 /** One entry of Proxmox VE's access control list: `roleid` for `userid` on `path`, inherited below it. */
 export interface Acl extends Resource<"Proxmox.Acl", AclProps, AclAttributes, never, Providers> {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const Acl = Resource<Acl>("Proxmox.Acl");
 
 const same = (a: AclProps, b: AclProps) =>

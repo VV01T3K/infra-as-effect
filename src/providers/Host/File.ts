@@ -77,7 +77,6 @@ export interface FileAttributes extends OnDisk {
  */
 export interface File extends Resource<"Host.File", FileProps, FileAttributes, never, Providers> {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const File = Resource<File>("Host.File");
 
 const resourceType = "Host.File";

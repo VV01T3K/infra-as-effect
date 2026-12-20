@@ -68,7 +68,6 @@ export interface FirewallPolicy extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const FirewallPolicy = Resource<FirewallPolicy>("UniFi.FirewallPolicy");
 
 const invalid = (prop: string, reason: string) =>

@@ -51,7 +51,6 @@ export interface Repository extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const Repository = Resource<Repository>("Forgejo.Repository");
 
 const resourceType = "Forgejo.Repository";

@@ -44,7 +44,6 @@ export interface Blocklists extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const Blocklists = Resource<Blocklists>("Technitium.Blocklists");
 
 const wanted = (props: BlocklistsProps): BlocklistsAttributes => ({

@@ -56,7 +56,6 @@ export interface Command extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const Command = Resource<Command>("Host.Command");
 
 /** A value no earlier run of any command produced. */

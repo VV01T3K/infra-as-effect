@@ -72,7 +72,6 @@ export interface SshRole extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const SshRole = Resource<SshRole>("OpenBao.SshRole");
 
 /** An empty `allowedCriticalOptions` is written as this name no sshd knows: OpenBao reads an empty list as "any". */

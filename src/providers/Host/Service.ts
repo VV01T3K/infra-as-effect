@@ -66,7 +66,6 @@ export interface Service extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const Service = Resource<Service>("Host.Service");
 
 /** Init script names: nothing a shell or a path would read. */

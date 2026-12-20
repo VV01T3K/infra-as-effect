@@ -72,7 +72,6 @@ export interface AppRole extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const AppRole = Resource<AppRole>("OpenBao.AppRole");
 
 const resourceType = "OpenBao.AppRole";

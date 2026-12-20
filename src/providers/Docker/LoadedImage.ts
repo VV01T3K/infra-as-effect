@@ -105,7 +105,6 @@ export interface LoadedImage extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const LoadedImage = Resource<LoadedImage>("DockerSsh.LoadedImage");
 
 /** What names the source image here: its id when known, else its reference. */

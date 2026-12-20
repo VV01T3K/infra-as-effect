@@ -47,7 +47,6 @@ export interface FirewallZone extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const FirewallZone = Resource<FirewallZone>("UniFi.FirewallZone");
 
 const validate = Effect.fnUntraced(function* (props: FirewallZoneProps) {

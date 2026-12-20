@@ -56,7 +56,6 @@ export interface LxcGuest extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const LxcGuest = Resource<LxcGuest>("Proxmox.Lxc", { defaultRemovalPolicy: "retain" });
 
 const ownerTagOf = Effect.fnUntraced(function* (fqn: string) {

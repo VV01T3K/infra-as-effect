@@ -46,7 +46,6 @@ export interface Package extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const Package = Resource<Package>("Host.Package");
 
 /** Package names of apk and apt: no spaces, no leading dash, nothing a shell would read. */

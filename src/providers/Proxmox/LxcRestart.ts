@@ -35,7 +35,6 @@ export interface LxcRestart extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const LxcRestart = Resource<LxcRestart>("Proxmox.LxcRestart");
 
 const ofKind = (found: ReadonlyArray<Change>, kind: Change["kind"]) =>

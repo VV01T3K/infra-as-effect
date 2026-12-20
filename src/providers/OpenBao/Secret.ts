@@ -71,7 +71,6 @@ export interface GeneratedSecret extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const GeneratedSecret = Resource<GeneratedSecret>("OpenBao.GeneratedSecret");
 
 const resourceType = "OpenBao.GeneratedSecret";
@@ -186,10 +185,10 @@ export const GeneratedSecretProvider = Provider.effect(
         const handedOn = output?.values ?? {};
         const same =
           Arr.every(want.keys, (key) =>
-            Option.match(Record.get(handedOn, key), {
-              onNone: () => false,
-              onSome: (value) => Redacted.value(value) === observed.data[key],
-            }),
+            Option.exists(
+              Record.get(handedOn, key),
+              (value) => Redacted.value(value) === observed.data[key],
+            ),
           ) && Record.size(handedOn) === want.keys.length;
         return same
           ? ({ action: "noop", stables: ["mount", "path"] } as const)

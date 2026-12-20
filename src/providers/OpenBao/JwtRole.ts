@@ -68,7 +68,6 @@ export interface JwtRole extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const JwtRole = Resource<JwtRole>("OpenBao.JwtRole");
 
 const roleType = "OpenBao.JwtRole";

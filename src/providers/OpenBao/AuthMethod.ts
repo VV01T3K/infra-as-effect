@@ -30,7 +30,6 @@ export interface AuthMethod extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const AuthMethod = Resource<AuthMethod>("OpenBao.AuthMethod");
 
 export const AuthMethodProvider = Provider.effect(

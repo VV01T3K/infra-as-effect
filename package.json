@@ -29,11 +29,11 @@
   },
   "devDependencies": {
     "@alchemy.run/test": "2.0.0-beta.88",
-    "@effect/tsgo": "0.77.1",
+    "@effect/tsgo": "0.79.0",
     "@types/bun": "1.4.5",
     "oxfmt": "0.83.0",
-    "oxlint": "1.97.0",
-    "tsrs": "7.1.0-rc.3"
+    "oxlint": "1.98.0",
+    "tsrs": "7.1.0"
   },
   "patchedDependencies": {
     "@alchemy.run/docker@2.0.0-beta.88": "patches/@alchemy.run%2Fdocker@2.0.0-beta.88.patch"

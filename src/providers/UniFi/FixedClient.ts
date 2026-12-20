@@ -55,7 +55,6 @@ export interface FixedClient extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const FixedClient = Resource<FixedClient>("UniFi.FixedClient");
 
 const invalid = (prop: string, reason: string) =>

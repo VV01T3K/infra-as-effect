@@ -71,7 +71,6 @@ export interface LxcSsh extends Resource<
   SshProviders
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const LxcSsh = Resource<LxcSsh>("Proxmox.LxcSsh");
 
 const settingsPath = "/etc/ssh/sshd_config.d/00-infra-as-effect.conf";

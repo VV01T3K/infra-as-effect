@@ -36,7 +36,6 @@ export interface Role extends Resource<
   Providers
 > {}
 
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- an Alchemy resource constructor: (id, props) only.
 export const Role = Resource<Role>("Proxmox.Role");
 
 export const RoleProvider = Provider.effect(
