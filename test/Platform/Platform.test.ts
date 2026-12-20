@@ -15,7 +15,9 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import { nameLabel } from "../../src/Platform/Contract.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
 import App from "./app/alchemy.run.ts";
@@ -108,6 +110,31 @@ test(
     // Reached through the proxy only: nothing published on this computer.
     const published = yield* docker(["port", app.container]);
     expect(published).toBe("");
+
+    // The app's other container: reached by its name on the Platform's network, unpublished, with its name label (the
+    // lab's backups find it by), and no route.
+    const resolved = yield* docker([
+      "exec",
+      app.container,
+      "python",
+      "-c",
+      "import socket; print(socket.gethostbyname('demo-store'))",
+    ]);
+    expect(resolved).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+    const storePublished = yield* docker(["port", app.store]);
+    expect(storePublished).toBe("");
+    const labels = yield* docker([
+      "inspect",
+      "--format",
+      "{{json .Config.Labels}}",
+      app.store,
+    ]).pipe(
+      Effect.flatMap(
+        Schema.decodeEffect(Schema.fromJsonString(Schema.Record(Schema.String, Schema.String))),
+      ),
+    );
+    expect(labels[nameLabel]).toBe("demo-store");
+    expect(Arr.filter(Record.keys(labels), Str.startsWith("traefik."))).toEqual([]);
 
     // Its volume goes with it: the deploy's policy is `destroy`.
     const volume = app.volumes[0]?.hostPath ?? "";

@@ -26,6 +26,18 @@ export default Alchemy.Stack(
         'printf "%s\\n" "$GREETING" > /srv/index.html && exec python -m http.server 8080 -d /srv',
       ],
     });
-    return { url: web.url, container: web.container.name, volumes: web.volumes };
+    // A container without a route, as a database would be.
+    const store = yield* Platform.service("store", {
+      name: "demo-store",
+      image,
+      volumes: { data: "/data" },
+      command: ["sleep", "infinity"],
+    });
+    return {
+      url: web.url,
+      container: web.container.name,
+      volumes: web.volumes,
+      store: store.container.name,
+    };
   }),
 );

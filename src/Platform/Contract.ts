@@ -129,23 +129,34 @@ const localSecrets = (keys: ReadonlyArray<string>) =>
     { concurrency: 1 },
   ).pipe(Effect.map(Record.fromEntries));
 
-export interface AppProps {
-  /** A DNS label: the app's name at the Platform's domain, and its router's. */
+/** The Docker label every container of an app carries, with its `name`: how the lab finds it (its backup, for one). */
+export const nameLabel = "platform.name";
+
+export interface ServiceProps {
+  /** A DNS label, unique on the Platform: the name other containers of the app reach it by. */
   readonly name: string;
   /** The image to run: a reference the Docker endpoint can pull, or one it has. */
   readonly image: string;
   /** The image's command, if not its own. */
   readonly command?: ReadonlyArray<string>;
-  /** The port the app answers HTTP on. */
-  readonly port: number;
   readonly environment?: Readonly<Record<string, string>>;
   /**
    * Keys of the app's secret, passed as environment variables of the same names: read from OpenBao on the
    * Platform, from this computer's environment without it.
    */
   readonly secrets?: ReadonlyArray<string>;
-  /** Named volumes, by name, and where each is mounted. Kept when the app goes, unless the policy is `destroy`. */
+  /**
+   * Named volumes, by name, and where each is mounted. Kept when the app goes, unless the policy is `destroy`. The
+   * lab backs them up only if its inventory says how (src/Backups/Restic.ts, `AppJob`).
+   */
   readonly volumes?: Readonly<Record<string, string>>;
+}
+
+export interface AppProps extends ServiceProps {
+  /** The app's name at the Platform's domain, and its router's. */
+  readonly name: string;
+  /** The port the app answers HTTP on. */
+  readonly port: number;
 }
 
 /** Labels that give the app a router in the lab's proxy, on `platform`'s network. */
@@ -162,13 +173,10 @@ export const routeLabels = (platform: Outputs, name: string, port: number) => {
 };
 
 /**
- * An app with an HTTP route and its volumes. At a local stage ({@link isLocal}): on this computer's Docker, published
- * on a free port of 127.0.0.1, its secrets from environment variables, and `url` is that address. At any other stage:
- * on the Platform's Docker endpoint, joined to its network with route labels, its secrets from OpenBao, and `url` is
- * its name at the Platform's domain.
+ * A container of the app, with an HTTP route on `port` or none. `url` is the route's address, for {@link app}, which
+ * always has one.
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
-export const app = (id: string, props: AppProps) =>
+const deploy = (id: string, props: ServiceProps, port: number | undefined) =>
   Effect.gen(function* () {
     const stage = yield* Stage;
     const keys = props.secrets ?? [];
@@ -204,11 +212,12 @@ export const app = (id: string, props: AppProps) =>
         context: "default",
         environment: { ...props.environment, ...secrets },
         volumes,
-        ports: [{ external: "127.0.0.1:0", internal: props.port }],
+        ...(port === undefined ? {} : { ports: [{ external: "127.0.0.1:0", internal: port }] }),
       });
-      const url = container.ports.pipe(
-        Output.map((ports) => `http://127.0.0.1:${String(ports[`${props.port}/tcp`])}`),
-      );
+      const url = () =>
+        container.ports.pipe(
+          Output.map((ports) => `http://127.0.0.1:${String(ports[`${String(port)}/tcp`])}`),
+        );
       return { container, volumes, url };
     }
     // Checked against this copy of the contract: a stored record without a field must not reach Docker as `undefined`,
@@ -233,13 +242,46 @@ export const app = (id: string, props: AppProps) =>
       context,
       environment: secrets.pipe(Output.map((values) => ({ ...props.environment, ...values }))),
       volumes,
-      networks: [{ name: platform.pipe(Output.map((outputs: Outputs) => outputs.network)) }],
+      // On the apps' network by its name, which the app's other containers use.
+      networks: [
+        {
+          name: platform.pipe(Output.map((outputs: Outputs) => outputs.network)),
+          aliases: [props.name],
+        },
+      ],
       labels: platform.pipe(
-        Output.map((outputs: Outputs) => routeLabels(outputs, props.name, props.port)),
+        Output.map((outputs: Outputs) => ({
+          ...(port === undefined ? {} : routeLabels(outputs, props.name, port)),
+          [nameLabel]: props.name,
+        })),
       ),
     });
-    const url = platform.pipe(
-      Output.map((outputs: Outputs) => `${outputs.scheme}://${props.name}.${outputs.domain}`),
-    );
+    const url = () =>
+      platform.pipe(
+        Output.map((outputs: Outputs) => `${outputs.scheme}://${props.name}.${outputs.domain}`),
+      );
     return { container, volumes, url };
   });
+
+/**
+ * An app with an HTTP route and its volumes. At a local stage ({@link isLocal}): on this computer's Docker, published
+ * on a free port of 127.0.0.1, its secrets from environment variables, and `url` is that address. At any other stage:
+ * on the Platform's Docker endpoint, joined to its network with route labels, its secrets from OpenBao, and `url` is
+ * its name at the Platform's domain.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
+export const app = (id: string, props: AppProps) =>
+  deploy(id, props, props.port).pipe(
+    Effect.map(({ container, volumes, url }) => ({ container, volumes, url: url() })),
+  );
+
+/**
+ * A container of an app without a route, such as its database: like {@link app}, but nothing reaches it from
+ * outside. On the Platform the app's other containers reach it on the apps' network by its `name`; at a local stage
+ * it is on this computer's Docker, unpublished.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
+export const service = (id: string, props: ServiceProps) =>
+  deploy(id, props, undefined).pipe(
+    Effect.map(({ container, volumes }) => ({ container, volumes })),
+  );

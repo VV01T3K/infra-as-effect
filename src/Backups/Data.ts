@@ -90,8 +90,7 @@ const declare = Effect.fnUntraced(function* (
   const declared: Declared = yield* Restic.Job(`${id}-backup`, {
     client: decision.client,
     name,
-    source,
-    ...(decision.dump === undefined ? {} : { dump: decision.dump }),
+    source: decision.dump === undefined ? source : { dump: decision.dump },
   });
   return declared;
 });

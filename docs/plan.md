@@ -203,8 +203,13 @@ Not settled yet:
   own, with the Platform writing its output there too, is the way out if that is too wide.
 - zoltan's Traefik lists each public name (Target architecture, "Proxy"): a new app is also a line in the inventory
   here.
-- App volumes are kept when the app goes (the policy `retain` unless the deploy says `destroy`), but nothing backs
-  them up yet (rule 7): the Platform's output can carry what the backups need when the first app with data comes.
+- App volumes are kept when the app goes (the policy `retain` unless the deploy says `destroy`). They are backed up
+  only as the lab declares, per app container: a dump run in it while it runs, its output saved by an ordinary
+  restic job `app-<name>` (`Restic.AppJob`; restored into the running container by `Restic.restoreApp`). The lab finds
+  the container by the label `platform.name` the contract sets. Declaring them for the live Platform comes with its
+  live stack (phase 4).
+- An app's containers without a route (its database) use `Platform.service`: on the apps' network by their name,
+  unpublished.
 - The endpoint pulls the app's image from its registry, unlike components, whose images are loaded over SSH.
 - Only the local endpoint is tested; the endpoint over SSH is the Docker provider's, tested in
   `test/providers/Docker`.

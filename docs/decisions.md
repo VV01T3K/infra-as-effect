@@ -125,6 +125,15 @@ record the new reason here.
   request, refuse when CrowdSec can't answer); LAN routes use `live` (let through when it can't, clean answers cached
   for `decisionCacheSeconds`). Only `none` never reads that shared cache, so a client let in on a LAN route is never
   let in on a public one from it. Drop when the plugin keeps stream state per middleware.
+## Platform
+
+- **Apps' backups are declared in the lab, taken while the app runs** (2026-12-20, owner). The lab's inventory says,
+  per app container, the dump to run in it, the folder the dump writes, and the command that loads a restore
+  (`Restic.AppJob`, `Restic.restoreApp`); each is an ordinary backup job, `app-<name>`. The app's repository says
+  nothing about backups; whether apps need to choose more themselves is left for later. Rejected: pausing the app to
+  copy its volumes (as Forgejo's backup does), since apps must not stop for it; and a nightly job that finds apps
+  by their labels, which silently skips an app whose container is down, where a declared job fails and alerts.
+
 ## Forgejo
 
 - **Only `Forgejo.Instance` waits for Forgejo** (2026-12-06, owner). Its `reconcile` polls the health

@@ -17,6 +17,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { quote, SshClient } from "../lib/Ssh/SshClient.ts";
+import { nameLabel } from "../Platform/Contract.ts";
 import * as Host from "../providers/Host/index.ts";
 import { type PinnedImage, pinnedImage, type Target, type Value } from "../Target.ts";
 import * as Data from "./Data.ts";
@@ -566,16 +567,20 @@ echo '${settings}' > ${mark}`,
 // ---------------------------------------------------------------------------------------------------------------
 // Jobs
 
-/** What a job backs up: a Docker volume by name, or a host directory. */
-export type Source = { readonly volume: Value<string> } | { readonly path: string };
+/**
+ * What a job backs up: a Docker volume by name, a host directory, or what `dump` (shell) writes into `"$DUMP"`, a
+ * consistent copy of data that can't be read as it is (Data.BackedUp, AppJob).
+ */
+export type Source =
+  | { readonly volume: Value<string> }
+  | { readonly path: string }
+  | { readonly dump: Value<string> };
 
 export interface JobProps {
   readonly client: Client;
   /** The job's name, unique in the repository: its restic tag and its script's name. */
   readonly name: string;
   readonly source: Source;
-  /** Shell that writes a consistent copy into `"$DUMP"`, which is backed up instead of `source` (Data.BackedUp). */
-  readonly dump?: Value<string>;
 }
 
 /** A backup job: what `snapshots` and `restore` take, once deployed. */
@@ -589,29 +594,28 @@ export interface Job {
 }
 
 /** What a job's script backs up, settled. */
-type Settled = { readonly volume: string } | { readonly path: string };
+type Settled = { readonly volume: string } | { readonly path: string } | { readonly dump: string };
 
 /** The nightly script of a job. */
 const jobScript = (options: {
   readonly name: string;
   readonly directory: string;
   readonly source: Settled;
-  readonly dump: string | undefined;
 }) => {
-  const { name, directory, dump, source } = options;
+  const { name, directory, source } = options;
   const keep = `--keep-daily ${retention.daily} --keep-weekly ${retention.weekly} --keep-monthly ${retention.monthly}`;
   const target = `target=${backupPath("$name")},readonly`;
   // The data must be there: a volume Docker would make empty, or a directory missing (a dataset not mounted), fails
   // the backup instead of recording an empty snapshot that `forget` then keeps in place of the real ones.
   const prepare =
-    dump !== undefined
+    "dump" in source
       ? `DUMP=$(mktemp -d "/var/tmp/infra-backup-$name.XXXXXX") || fail "no directory for the dump"
 trap 'rm -rf "$DUMP"' EXIT
 export DUMP
 # Not in a condition, where set -e would stop nothing in the dump.
 out=$( (
 set -eo pipefail
-${dump}
+${source.dump}
 ) 2>&1)
 status=$?
 if [ "$status" -ne 0 ]; then fail "the dump failed: $(printf '%s' "$out" | tail -n 3 | tr '\\n' ' ')"; fi
@@ -658,14 +662,15 @@ export const Job = (id: string, props: JobProps) =>
     const source: Output.Output<Settled> =
       "volume" in props.source
         ? Output.map(Output.asOutput(props.source.volume), (volume) => ({ volume }))
-        : Output.asOutput({ path: yield* checkPath("source", props.source.path) });
-    const dump = Output.asOutput(props.dump);
+        : "dump" in props.source
+          ? Output.map(Output.asOutput(props.source.dump), (dump) => ({ dump }))
+          : Output.asOutput({ path: yield* checkPath("source", props.source.path) });
     const script = yield* Host.File(id, {
       host: client.ready,
       // run-parts runs names of letters, digits, - and _ only.
       path: `/etc/periodic/daily/infra-backup-${name}`,
-      content: Output.map(Output.all(source, dump), ([from, dumped]) =>
-        jobScript({ name, directory: client.directory, source: from, dump: dumped }),
+      content: Output.map(source, (from) =>
+        jobScript({ name, directory: client.directory, source: from }),
       ),
       mode: "0755",
     });
@@ -675,6 +680,56 @@ export const Job = (id: string, props: JobProps) =>
 
 /** The path of a job's script, to run one more backup now. */
 export const jobScriptPath = (name: string) => `/etc/periodic/daily/infra-backup-${name}`;
+
+// ---------------------------------------------------------------------------------------------------------------
+// The Platform's apps
+
+/**
+ * How one container of a Platform app (src/Platform/Contract.ts) is backed up, while it runs: the lab's inventory
+ * says it per app, the app's repository says nothing.
+ */
+export interface AppBackup {
+  /** The container's `name` in the contract (its label `platform.name`): also the job's, `app-<name>`. */
+  readonly name: string;
+  /** Shell run in the container (`sh -c`) that writes a consistent copy of its data into `files`. */
+  readonly dump: string;
+  /** The absolute path of the folder in the container the dump writes to: what is saved, and emptied on a restore. */
+  readonly files: string;
+  /** Shell run in the container after a restore has put the saved files back into `files`. */
+  readonly restore?: string;
+}
+
+/** The job, and restic tag, of an app's backup. */
+export const appJobName = (name: string) => `app-${name}`;
+
+/** Shell that finds the one running container of the app `name` into `$container`, or fails. */
+const findApp = (name: string) =>
+  `container=$(docker ps --quiet --filter ${quote(`label=${nameLabel}=${name}`)})
+[ "$(printf '%s\n' "$container" | grep -c .)" -eq 1 ] || { echo ${quote(`not one running container of ${name}`)} >&2; exit 1; }`;
+
+/**
+ * The nightly backup of a Platform app's container, on the client's machine (the Platform's Docker endpoint): an
+ * ordinary {@link Job} whose dump runs the app's `dump` in its container and copies `files` out. A container that
+ * isn't running fails the backup, with the alert.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
+export const AppJob = (
+  id: string,
+  props: { readonly client: Client; readonly backup: AppBackup },
+) =>
+  Effect.gen(function* () {
+    const { backup } = props;
+    const files = yield* checkPath("files", backup.files);
+    return yield* Job(id, {
+      client: props.client,
+      name: appJobName(backup.name),
+      source: {
+        dump: `${findApp(backup.name)}
+docker exec "$container" sh -c ${quote(backup.dump)}
+docker cp "$container":${quote(`${files}/.`)} - | tar -C "$DUMP" -xf -`,
+      },
+    });
+  });
 
 // ---------------------------------------------------------------------------------------------------------------
 // Restoring
@@ -774,4 +829,42 @@ export const check = Effect.fn("Restic.check")(function* (
     client.host,
     `${resticOn(client)} -- check${options.readData ? " --read-data" : ""}`,
   );
+});
+
+/**
+ * Restores a snapshot of a Platform app's backup (an id, or `latest`) into its running container: empties `files`,
+ * puts the saved files there, and runs `restore` if there is one. The app is never stopped for it. Returns the
+ * snapshot.
+ */
+export const restoreApp = Effect.fn("Restic.restoreApp")(function* (
+  client: Pick<Deployed, "host" | "directory">,
+  backup: AppBackup,
+  options: { readonly snapshot: string },
+) {
+  const ssh = yield* SshClient;
+  const job = yield* checkName("name", appJobName(backup.name));
+  const files = yield* checkPath("files", backup.files);
+  const into = `/var/tmp/infra-restore-${job}`;
+  yield* ssh.run(client.host, `rm -rf ${quote(into)}`);
+  const snapshot = yield* restore(
+    { name: job, host: client.host, directory: client.directory },
+    { snapshot: options.snapshot, into },
+  );
+  yield* ssh.run(
+    client.host,
+    Arr.join(
+      [
+        "set -eu",
+        `trap 'rm -rf ${quote(into)}' EXIT`,
+        findApp(backup.name),
+        `docker exec "$container" sh -c 'rm -rf "$1" && mkdir -p "$1"' sh ${quote(files)}`,
+        `tar -C ${quote(into)} -cf - . | docker cp - "$container":${quote(files)}`,
+        ...(backup.restore === undefined
+          ? []
+          : [`docker exec "$container" sh -c ${quote(backup.restore)}`]),
+      ],
+      "\n",
+    ),
+  );
+  return snapshot;
 });
