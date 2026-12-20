@@ -3,14 +3,12 @@
 // mount ID-mapped as for an unprivileged guest), the second runs an app backed up there over SFTP.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Namespace from "alchemy/Namespace";
 import * as Plan from "alchemy/Plan";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
@@ -21,46 +19,30 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Backups from "../../src/Backups/index.ts";
-import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
+import { makeIdentity, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
-import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
+import { pinnedImage, type Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
-import { docker } from "../fixtures/Docker.ts";
+import { alpineImage, docker, smbclientImage } from "../fixtures/Docker.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
 
 const { Data, Restic } = Backups;
 
-/** The image infra-as-effect's dev guests are built on. */
-const alpine: PinnedImage = {
-  name: "docker.io/library/alpine",
-  tag: "3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
-};
-const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;
+const alpine = alpineImage;
 
 /** Where the app's backup failures go, on its guest. */
 const alertLog = "/tmp/infra-backup-alerts";
 const sambaUid = 1000;
 
-const login = Deferred.makeUnsafe<Options>();
-const dockerConfig = Deferred.makeUnsafe<string>();
+const harness = Dev.harness();
 
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(DockerSsh.providers(), Host.providers(), Backups.providers()).pipe(
-    Layer.provide(
-      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
-    ),
-    Layer.provide(
-      dockerConfig.pipe(
-        Deferred.await,
-        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        Layer.effect(DockerEnvironment),
-      ),
-    ),
+    Layer.provide(harness.layer),
     Layer.orDie,
   ),
 });
@@ -78,25 +60,13 @@ const fixture = beforeAll(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const http = yield* HttpClient.HttpClient;
-    const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ name: "backups", guests: 2 }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
+    const { ca, stage, options, directory } = yield* harness.start({ name: "backups", guests: 2 });
     const storage = yield* Effect.fromOption(Arr.get(stage.guests, 0));
     const app = yield* Effect.fromOption(Arr.get(stage.guests, 1));
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    const options: Options = { identity, knownHosts: stage.knownHosts, user: "root" };
     // A login the guests' CA signed for the repository's account: what its keys alone must keep out.
     const resticIdentity = yield* makeIdentity({ principals: ["restic"], validity: "1 hour" }).pipe(
       Effect.provideService(CertificateAuthority, ca),
     );
-    yield* Deferred.succeed(login, options);
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-backups-test-" });
-    const config = path.join(directory, "docker");
-    yield* fs.makeDirectory(config);
-    yield* Deferred.succeed(dockerConfig, config);
 
     // The storage machine: the pool's backups dataset, and the files dataset in the NAS guest, ID-mapped as for an
     // unprivileged guest. Its own host key, which writers pin, and another that is not its.
@@ -136,11 +106,7 @@ const fixture = beforeAll(
     const resticPassword = yield* read("services/backups", "restic_password");
     const sambaPassword = yield* read("services/samba", "samba_wojtek_password");
 
-    // smbclient, in a container on this computer, built once per content hash: Alpine's samba-client.
-    const smbclient = yield* DockerImage.buildInlineOnce({
-      name: "smbclient",
-      dockerfile: `FROM ${ref(alpine)}\nRUN apk add --no-cache samba-client\n`,
-    });
+    const smbclient = yield* smbclientImage;
     const ssh = yield* SshClient.make(options);
     return {
       stage,

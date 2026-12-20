@@ -33,23 +33,32 @@ export interface Certificate {
   readonly certificate: string;
   /** PEM, its private key. */
   readonly key: Redacted.Redacted;
-  /** The certificate and key as PKCS#12 without a password, in base64. */
+  /** The certificate and key as PKCS#12, in base64. */
   readonly pfx: Redacted.Redacted;
+  /** Path to the PKCS#12 file written in `directory`. */
+  readonly pfxPath: string;
 }
 
-/** A certificate from the CA `makeCa` made in `directory`, for `name` and `addresses` (IPv4). */
+/** A certificate from the CA `makeCa` made in `directory`, for `name` and optional `addresses` (IPv4). */
 export const certificate = Effect.fnUntraced(function* (options: {
   readonly directory: string;
   readonly name: string;
-  readonly addresses: ReadonlyArray<string>;
+  readonly addresses?: ReadonlyArray<string>;
+  /** Include `DNS:${name}` in `subjectAltName`. Set `false` for IP-only certificates. @default true */
+  readonly dns?: boolean;
+  /** Basename for the generated files in `directory`. @default options.name */
+  readonly file?: string;
+  /** PKCS#12 export passphrase. @default "" */
+  readonly passphrase?: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const file = (suffix: string) => path.join(options.directory, `${options.name}.${suffix}`);
+  const base = options.file ?? options.name;
+  const file = (suffix: string) => path.join(options.directory, `${base}.${suffix}`);
   const ca = (suffix: string) => path.join(options.directory, `ca.${suffix}`);
   const names = [
-    `DNS:${options.name}`,
-    ...Arr.map(options.addresses, (address) => `IP:${address}`),
+    ...(options.dns === false ? [] : [`DNS:${options.name}`]),
+    ...Arr.map(options.addresses ?? [], (address) => `IP:${address}`),
   ];
   yield* Process.run("openssl", [
     "req",
@@ -79,24 +88,30 @@ export const certificate = Effect.fnUntraced(function* (options: {
     "-extfile",
     file("ext"),
   ]);
-  yield* Process.run("openssl", [
-    "pkcs12",
-    "-export",
-    "-out",
-    file("pfx"),
-    "-inkey",
-    file("key"),
-    "-in",
-    file("pem"),
-    "-passout",
-    "pass:",
-  ]);
-  const pfx = yield* fs.readFile(file("pfx"));
+  yield* Process.run(
+    "openssl",
+    [
+      "pkcs12",
+      "-export",
+      "-out",
+      file("pfx"),
+      "-inkey",
+      file("key"),
+      "-in",
+      file("pem"),
+      "-passout",
+      "stdin",
+    ],
+    { stdin: `${options.passphrase ?? ""}\n` },
+  );
+  const pfxPath = file("pfx");
+  const pfx = yield* fs.readFile(pfxPath);
   const pem = yield* fs.readFileString(file("pem"));
   const key = yield* fs.readFileString(file("key"));
   return {
     certificate: pem,
     key: Redacted.make(key),
     pfx: Redacted.make(Buffer.from(pfx).toString("base64")),
+    pfxPath,
   } satisfies Certificate;
 });

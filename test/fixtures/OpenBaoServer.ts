@@ -12,7 +12,8 @@ import * as Process from "../../src/lib/Process.ts";
 import { OpenBaoClient } from "../../src/providers/OpenBao/Client.ts";
 import { Credentials } from "../../src/providers/OpenBao/Credentials.ts";
 import { deployPolicy } from "../../src/providers/OpenBao/Providers.ts";
-import { addressOn, eventually, hex } from "./Docker.ts";
+import { openBaoImage } from "../../src/Secrets/OpenBao.ts";
+import { addressOn, eventually, hex, imageRef } from "./Docker.ts";
 import * as FixtureStack from "./Stack.ts";
 
 export class OpenBaoStageError extends Schema.TaggedError<
@@ -23,9 +24,8 @@ export class OpenBaoStageError extends Schema.TaggedError<
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
-/** The version the lab runs (infra-as-script's services/openbao/versions.yml), pinned by digest. */
-export const image =
-  "quay.io/openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9";
+/** The version the lab runs, pinned by digest. */
+export const image = imageRef(openBaoImage);
 
 export interface OpenBaoStage {
   /** The container's name, unique to the stage. */

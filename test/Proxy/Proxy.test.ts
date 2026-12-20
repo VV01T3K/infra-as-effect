@@ -3,14 +3,12 @@
 // reaches a real ACME server or the lab.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Plan from "alchemy/Plan";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -23,30 +21,24 @@ import * as Str from "effect/String";
 import * as Inventory from "../../src/Inventory.ts";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
-import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
 import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
 import * as Acme from "../fixtures/Acme.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
-import { addressOn, eventually } from "../fixtures/Docker.ts";
+import { addressOn, eventually, imageRef, whoamiImage as whoami } from "../fixtures/Docker.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
 import * as Tls from "../fixtures/Tls.ts";
 
 /** How long LAN routes trust a clean answer from CrowdSec in this test. */
 const lanCacheSeconds = 5;
 
-const whoami: PinnedImage = {
-  name: "docker.io/traefik/whoami",
-  tag: "v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44",
-};
 const coredns: PinnedImage = {
   name: "docker.io/coredns/coredns",
   tag: "1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
 };
-const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;
+const ref = imageRef;
 
 /**
  * Cloudflare's edge as the guest's resolver answers it: two regions (cloudflared wants at least two) at an address
@@ -72,22 +64,11 @@ const edgeZone = Arr.join(
   "\n",
 );
 
-const login = Deferred.makeUnsafe<Options>();
-// The Docker contexts go to a config of the run's own, not this computer's ~/.docker.
-const dockerConfig = Deferred.makeUnsafe<string>();
+const harness = Dev.harness();
 
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(DockerSsh.providers(), Host.providers()).pipe(
-    Layer.provide(
-      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
-    ),
-    Layer.provide(
-      dockerConfig.pipe(
-        Deferred.await,
-        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        Layer.effect(DockerEnvironment),
-      ),
-    ),
+    Layer.provide(harness.layer),
     Layer.orDie,
   ),
 });
@@ -96,22 +77,11 @@ const fixture = beforeAll(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const ca = yield* CertificateAuthority.makeLocal;
     // Opened before `Dev.make` so a killed run's `edge-dns` container is removed before `stage.network`.
     const dnsStack = yield* FixtureStack.make("proxy-edge-dns", Docker.providers());
-    const stage = yield* Dev.make({ name: "proxy", guests: 1 }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
+    const { stage, directory } = yield* harness.start({ name: "proxy", guests: 1 });
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
     yield* resolveEdge(dnsStack, stage, guest);
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-proxy-test-" });
-    const config = path.join(directory, "docker");
-    yield* fs.makeDirectory(config);
-    yield* Deferred.succeed(dockerConfig, config);
 
     const pebbleCa = yield* Acme.pebbleCa;
 

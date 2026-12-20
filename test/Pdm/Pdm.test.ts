@@ -18,8 +18,6 @@ import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Str from "effect/String";
 import * as Process from "../../src/lib/Process.ts";
-import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import { Pdm, PdmAccess, privileges } from "../../src/Pdm/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as PdmProvider from "../../src/providers/Pdm/index.ts";
@@ -30,7 +28,7 @@ import { docker } from "../fixtures/Docker.ts";
 import { actions } from "../fixtures/Plan.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
 
-const login = Deferred.makeUnsafe<Options>();
+const harness = Dev.sshHarness();
 const pveReady = Deferred.makeUnsafe<Check.CheckStage>();
 
 const credentials = (pve: Check.CheckStage, tokenId: string, tokenSecret: Redacted.Redacted) => ({
@@ -39,12 +37,6 @@ const credentials = (pve: Check.CheckStage, tokenId: string, tokenSecret: Redact
   tokenSecret,
 });
 
-const ssh = login.pipe(
-  Deferred.await,
-  Effect.flatMap(SshClient.make),
-  Layer.effect(SshClient),
-  Layer.orDie,
-);
 const connection = Layer.mergeAll(
   pveReady.pipe(
     Deferred.await,
@@ -60,8 +52,8 @@ const connection = Layer.mergeAll(
 
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(
-    Host.providers().pipe(Layer.provide(ssh)),
-    PdmProvider.providers().pipe(Layer.provide(ssh)),
+    Host.providers().pipe(Layer.provide(harness.ssh)),
+    PdmProvider.providers().pipe(Layer.provide(harness.ssh)),
     ProxmoxProvider.providers().pipe(Layer.provide(connection)),
   ),
   sidecar: false,
@@ -69,14 +61,8 @@ const { test, beforeAll } = Test.make({
 
 const fixture = beforeAll(
   Effect.gen(function* () {
-    const ca = yield* CertificateAuthority.makeLocal;
-    const [pve, stage] = yield* Effect.all(
-      [
-        Check.stage("pdm"),
-        Debian.make({ name: "pdm", guests: 1 }).pipe(
-          Effect.provideService(CertificateAuthority, ca),
-        ),
-      ],
+    const [pve, { stage }] = yield* Effect.all(
+      [Check.stage("pdm"), harness.start(Debian.make({ name: "pdm", guests: 1 }))],
       { concurrency: "unbounded" },
     );
     yield* Deferred.succeed(pveReady, pve);
@@ -87,10 +73,6 @@ const fixture = beforeAll(
       docker(["network", "disconnect", pve.network, guest.name]).pipe(Effect.orDie),
     );
     const pveAddress = pve.address;
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
     const http = yield* HttpClient.HttpClient;
     return { guest, pve, http, pveAddress };
   }),

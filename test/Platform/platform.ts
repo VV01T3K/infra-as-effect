@@ -5,9 +5,10 @@ import * as Output from "alchemy/Output";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Platform from "../../src/Platform/Contract.ts";
+import { appsProxyImage } from "../../src/Proxy/AppsProxy.ts";
+import { imageRef } from "../fixtures/Docker.ts";
 
-const traefik =
-  "docker.io/library/traefik:v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267";
+const traefik = imageRef(appsProxyImage);
 
 /** The base domain of the local stage: never resolved, requests name it in their Host header. */
 export const domain = "apps.test";

@@ -11,14 +11,12 @@ import * as Effect from "effect/Effect";
 import type * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as Str from "effect/String";
-import { docker } from "../../fixtures/Docker.ts";
+import { alpineImage, docker, imageRef } from "../../fixtures/Docker.ts";
 import * as RunLog from "../../fixtures/RunLog.ts";
 
 const { test } = Test.make({ providers: Docker.providers() });
 
-/** The dev guests' base image, so usually here already. */
-const alpine =
-  "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+const alpine = imageRef(alpineImage);
 
 const secret = Redacted.make(`fake-secret-${SecureRandom.uuidV4Unsafe()}`);
 const plain = `fake-plain-${SecureRandom.uuidV4Unsafe()}`;

@@ -28,6 +28,7 @@ import * as Secrets from "../../src/Secrets/index.ts";
 import { Tailscale } from "../../src/Tailscale/index.ts";
 import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
 import * as Acme from "../fixtures/Acme.ts";
+import { whoamiImage } from "../fixtures/Docker.ts";
 import * as Headscale from "../fixtures/Headscale.ts";
 import type * as Check from "../fixtures/ProxmoxVe.ts";
 
@@ -264,10 +265,7 @@ export const tailnet = { tag: "tag:interloper", routes: ["10.0.2.0/24"] } as con
 export const appsProxyName = "mantis";
 /** A public app on mantis, standing in for the owner's: whoami, answering with the request it got. */
 export const shop = { name: "shop", port: 80 } as const;
-const whoami: PinnedImage = {
-  name: "docker.io/traefik/whoami",
-  tag: "v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44",
-};
+const whoami = whoamiImage;
 
 /** Where Headscale is published on zoltan: Traefik holds 443. */
 export const headscalePort = 8443;

@@ -6,7 +6,6 @@ import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -17,9 +16,6 @@ import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
-import * as Process from "../../src/lib/Process.ts";
-import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as TailscaleProvider from "../../src/providers/Tailscale/index.ts";
 import { policy, Tailscale } from "../../src/Tailscale/index.ts";
@@ -33,6 +29,7 @@ import {
 } from "../fixtures/Headscale.ts";
 import { actions } from "../fixtures/Plan.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
+import * as Tls from "../fixtures/Tls.ts";
 
 const tag = "tag:interloper";
 /** A second tag, for a node that changes its tags. */
@@ -40,17 +37,11 @@ const spare = "tag:spare";
 const routes = ["10.1.0.30/32", "10.20.0.11/32"];
 const exitRoutes = ["0.0.0.0/0", "::/0"];
 
-const login = Deferred.makeUnsafe<Options>();
-const ssh = login.pipe(
-  Deferred.await,
-  Effect.flatMap(SshClient.make),
-  Layer.effect(SshClient),
-  Layer.orDie,
-);
+const harness = Dev.sshHarness();
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(
-    Host.providers().pipe(Layer.provide(ssh)),
-    TailscaleProvider.providers().pipe(Layer.provide(ssh)),
+    Host.providers().pipe(Layer.provide(harness.ssh)),
+    TailscaleProvider.providers().pipe(Layer.provide(harness.ssh)),
   ),
 });
 
@@ -58,26 +49,18 @@ const fixture = beforeAll(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Debian.make({ name: "tailscale", guests: 1 }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
+    const { stage } = yield* harness.start(Debian.make({ name: "tailscale", guests: 1 }));
 
     // Headscale as a fixture stack of its own on the stage's network, removed before the network. Its files, in the
     // stack's directory: its configuration, the policy, and a certificate for "headscale" from a CA of this run.
     const name = `${stage.network}-headscale`;
     const headscaleStack = yield* FixtureStack.make("tailscale-headscale", Docker.providers());
     const dir = headscaleStack.directory;
-    yield* Process.run("sh", [
-      "-ec",
-      `cd ${dir}
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.crt -days 1 -subj /CN=stage-ca 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout tls.key -out tls.csr -subj /CN=headscale 2>/dev/null
-printf 'subjectAltName=DNS:headscale\\n' > ext
-openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile ext -out tls.crt 2>/dev/null
-chmod 644 tls.key
-mkdir headscale && mv tls.crt tls.key headscale/`,
-    ]);
+    yield* Tls.makeCa(dir);
+    const cert = yield* Tls.certificate({ directory: dir, name: "headscale" });
+    yield* fs.makeDirectory(path.join(dir, "headscale"));
+    yield* fs.writeFileString(path.join(dir, "headscale/tls.crt"), cert.certificate);
+    yield* fs.writeFileString(path.join(dir, "headscale/tls.key"), Redacted.value(cert.key));
     yield* fs.writeFileString(
       path.join(dir, "headscale/config.yaml"),
       headscaleConfig({ serverUrl: "https://headscale" }),
@@ -138,7 +121,7 @@ mkdir headscale && mv tls.crt tls.key headscale/`,
         Effect.gen(function* () {
           yield* docker([
             "cp",
-            path.join(dir, "ca.crt"),
+            path.join(dir, "ca.pem"),
             `${guest.name}:/usr/local/share/ca-certificates/stage-ca.crt`,
           ]);
           yield* docker(["exec", guest.name, "update-ca-certificates"]);
@@ -146,10 +129,6 @@ mkdir headscale && mv tls.crt tls.key headscale/`,
       { concurrency: "unbounded" },
     );
 
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
     const first = yield* Effect.fromOption(Arr.get(stage.guests, 0));
     return {
       first,

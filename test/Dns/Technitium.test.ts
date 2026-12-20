@@ -3,7 +3,6 @@
 // answer DNS for a zone set up on the primary, over the web service's certificate from a CA made for the run.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
@@ -21,20 +20,18 @@ import * as Str from "effect/String";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Dns from "../../src/Dns/index.ts";
 import * as Process from "../../src/lib/Process.ts";
-import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as Technitium from "../../src/providers/Technitium/index.ts";
 import type { Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
+import * as Tls from "../fixtures/Tls.ts";
 import * as Nodes from "../providers/Technitium/nodes.ts";
 
 const password = Redacted.make(`test-${SecureRandom.uuidV4Unsafe()}`);
 const domain = "dns.test.invalid";
-const login = Deferred.makeUnsafe<Options>();
-const dockerConfig = Deferred.makeUnsafe<string>();
+const harness = Dev.harness();
 const ca = Deferred.makeUnsafe<string>();
 
 const { test, beforeAll } = Test.make({
@@ -56,24 +53,9 @@ const { test, beforeAll } = Test.make({
         ),
       ),
     ),
-  ).pipe(
-    Layer.provide(
-      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
-    ),
-    Layer.provide(
-      dockerConfig.pipe(
-        Deferred.await,
-        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        Layer.effect(DockerEnvironment),
-      ),
-    ),
-    Layer.orDie,
-  ),
+  ).pipe(Layer.provide(harness.layer), Layer.orDie),
 });
 
-const openssl = (args: ReadonlyArray<string>) => Process.run("openssl", args);
-
-/** A certificate for `name` at `address` from the run's CA, as PKCS#12 without a password, in base64. */
 const certificateFor = Effect.fnUntraced(function* (
   directory: string,
   name: string,
@@ -81,91 +63,26 @@ const certificateFor = Effect.fnUntraced(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const file = (suffix: string) => path.join(directory, `${name}.${suffix}`);
-  const ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"];
-  yield* openssl([
-    "req",
-    ...ec,
-    "-keyout",
-    file("key"),
-    "-out",
-    file("csr"),
-    "-subj",
-    `/CN=${name}.${domain}`,
-  ]);
-  yield* fs.writeFileString(file("ext"), `subjectAltName=DNS:${name}.${domain},IP:${address}\n`);
-  yield* openssl([
-    "x509",
-    "-req",
-    "-in",
-    file("csr"),
-    "-CA",
-    path.join(directory, "ca.pem"),
-    "-CAkey",
-    path.join(directory, "ca.key"),
-    "-CAcreateserial",
-    "-out",
-    file("pem"),
-    "-days",
-    "1",
-    "-extfile",
-    file("ext"),
-  ]);
-  yield* openssl([
-    "pkcs12",
-    "-export",
-    "-out",
-    file("pfx"),
-    "-inkey",
-    file("key"),
-    "-in",
-    file("pem"),
-    "-passout",
-    "pass:",
-  ]);
-  const pfx = yield* fs.readFile(file("pfx"));
-  yield* fs.remove(file("key"));
-  yield* fs.remove(file("pfx"));
-  return Redacted.make(Buffer.from(pfx).toString("base64"));
+  const cert = yield* Tls.certificate({
+    directory,
+    name: `${name}.${domain}`,
+    addresses: [address],
+    file: name,
+  });
+  yield* fs.remove(path.join(directory, `${name}.key`));
+  yield* fs.remove(cert.pfxPath);
+  return cert.pfx;
 });
 
 const fixture = beforeAll(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const authority = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ name: "dns-technitium", guests: 2 }).pipe(
-      Effect.provideService(CertificateAuthority, authority),
-    );
+    const { stage, directory } = yield* harness.start({ name: "dns-technitium", guests: 2 });
     const [first, second] = yield* Effect.fromOption(
       Option.all([Arr.get(stage.guests, 0), Arr.get(stage.guests, 1)]),
     );
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, authority),
-    );
-    yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-technitium-test-" });
-    const config = path.join(directory, "docker");
-    yield* fs.makeDirectory(config);
-    yield* Deferred.succeed(dockerConfig, config);
-    yield* openssl([
-      "req",
-      "-x509",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:P-256",
-      "-nodes",
-      "-keyout",
-      path.join(directory, "ca.key"),
-      "-out",
-      path.join(directory, "ca.pem"),
-      "-days",
-      "1",
-      "-subj",
-      "/CN=iae-technitium-server-test-ca",
-    ]);
-    const caPem = yield* fs.readFileString(path.join(directory, "ca.pem"));
+    const caPem = yield* Tls.makeCa(directory);
     yield* Deferred.succeed(ca, caPem);
     const guests = [
       {

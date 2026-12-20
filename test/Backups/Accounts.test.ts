@@ -7,12 +7,11 @@ import * as Layer from "effect/Layer";
 import { addUser, deleteUser } from "../../src/Backups/Restic.ts";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
 import { quote } from "../../src/lib/Ssh/SshClient.ts";
-import { docker } from "../fixtures/Docker.ts";
+import { alpineImage, docker, imageRef } from "../fixtures/Docker.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
 
-const alpine =
-  "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+const alpine = imageRef(alpineImage);
 
 /** Runs every script at once in the background, then fails if any of them failed. */
 const atOnce = (scripts: ReadonlyArray<string>) =>

@@ -7,13 +7,11 @@ import * as Test from "@alchemy.run/test/Bun";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Process from "../../../src/lib/Process.ts";
-import { docker } from "../../fixtures/Docker.ts";
+import { alpineImage, docker, imageRef } from "../../fixtures/Docker.ts";
 
 const { test } = Test.make({ providers: Docker.providers() });
 
-/** The dev guests' base image, so usually here already. */
-const alpine =
-  "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+const alpine = imageRef(alpineImage);
 
 /** An image declaring a `VOLUME`, its own per run (identical builds share an id); removed with the scope. */
 const withVolume = Effect.acquireRelease(

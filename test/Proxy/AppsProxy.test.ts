@@ -3,12 +3,10 @@
 // guest as the front proxy (zoltan): only that guest's forwarded headers are kept, also after its settings drift. Nothing reaches the lab.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Output from "alchemy/Output";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -17,21 +15,16 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Process from "../../src/lib/Process.ts";
-import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import { type Outputs, routeLabels } from "../../src/Platform/Contract.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
-import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
+import { pinnedImage, type Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
-import { eventually } from "../fixtures/Docker.ts";
+import { eventually, whoamiImage } from "../fixtures/Docker.ts";
 import * as Tls from "../fixtures/Tls.ts";
 
-const whoami: PinnedImage = {
-  name: "docker.io/traefik/whoami",
-  tag: "v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44",
-};
+const whoami = whoamiImage;
 
 /** The proxy's name, as the front proxy asks for it. */
 const serverName = "mantis.lab.example.test";
@@ -39,22 +32,11 @@ const domain = "example.test";
 /** An address the visitor claims to come from. */
 const claimed = "203.0.113.7";
 
-const login = Deferred.makeUnsafe<Options>();
-// The Docker contexts go to a config of the run's own, not this computer's ~/.docker.
-const dockerConfig = Deferred.makeUnsafe<string>();
+const harness = Dev.harness();
 
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(DockerSsh.providers(), Host.providers()).pipe(
-    Layer.provide(
-      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
-    ),
-    Layer.provide(
-      dockerConfig.pipe(
-        Deferred.await,
-        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        Layer.effect(DockerEnvironment),
-      ),
-    ),
+    Layer.provide(harness.layer),
     Layer.orDie,
   ),
 });
@@ -63,20 +45,9 @@ const fixture = beforeAll(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ name: "apps-proxy", guests: 2 }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
+    const { stage, directory } = yield* harness.start({ name: "apps-proxy", guests: 2 });
     const front = yield* Effect.fromOption(Arr.get(stage.guests, 0));
     const mantis = yield* Effect.fromOption(Arr.get(stage.guests, 1));
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-apps-proxy-test-" });
-    const config = path.join(directory, "docker");
-    yield* fs.makeDirectory(config);
-    yield* Deferred.succeed(dockerConfig, config);
     const tls = path.join(directory, "tls");
     yield* fs.makeDirectory(tls);
     yield* Tls.makeCa(tls);

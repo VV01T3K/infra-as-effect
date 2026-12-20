@@ -3,7 +3,6 @@
 // to log in to OpenBao: only the deploy runner's job on main may.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Output from "alchemy/Output";
 import * as Plan from "alchemy/Plan";
@@ -26,8 +25,6 @@ import * as Str from "effect/String";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Git from "../../src/Git/index.ts";
 import * as Process from "../../src/lib/Process.ts";
-import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Forgejo from "../../src/providers/Forgejo/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
@@ -36,6 +33,7 @@ import type { PinnedImage, Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
+import * as Tls from "../fixtures/Tls.ts";
 
 /** What jobs run in: a small pinned Alpine image with sh, curl, sed and sha256sum. */
 const jobImage: PinnedImage = {
@@ -52,8 +50,7 @@ const audience = "https://bao.example.test";
 const deployRole = "ci-deploy";
 const deploySecretPath = "ci/deploy";
 
-const login = Deferred.makeUnsafe<Options>();
-const dockerConfig = Deferred.makeUnsafe<string>();
+const harness = Dev.harness();
 const baoConnection = Deferred.makeUnsafe<OpenBao.Connection>();
 
 const { test, beforeAll } = Test.make({
@@ -64,103 +61,37 @@ const { test, beforeAll } = Test.make({
     OpenBao.providers().pipe(
       Layer.provide(baoConnection.pipe(Deferred.await, Layer.succeed(OpenBao.Credentials))),
     ),
-  ).pipe(
-    Layer.provide(
-      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
-    ),
-    Layer.provide(
-      dockerConfig.pipe(
-        Deferred.await,
-        Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-        Layer.effect(DockerEnvironment),
-      ),
-    ),
-    Layer.orDie,
-  ),
+  ).pipe(Layer.provide(harness.layer), Layer.orDie),
 });
-
-const openssl = (args: ReadonlyArray<string>) => Process.run("openssl", args);
 
 /** A CA, and a certificate from it for Forgejo at `address`: what the lab's CA would give Forgejo. */
 const makeTls = Effect.fnUntraced(function* (directory: string, address: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const file = (name: string) => path.join(directory, name);
-  const ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"];
-  yield* openssl([
-    "req",
-    "-x509",
-    ...ec,
-    "-keyout",
-    file("ca.key"),
-    "-out",
-    file("ca.pem"),
-    "-days",
-    "1",
-    "-subj",
-    "/CN=iae-forgejo-test-ca",
-  ]);
-  yield* openssl([
-    "req",
-    ...ec,
-    "-keyout",
-    file("tls.key"),
-    "-out",
-    file("tls.csr"),
-    "-subj",
-    `/CN=${address}`,
-  ]);
-  yield* fs.writeFileString(file("ext"), `subjectAltName=IP:${address}\n`);
-  yield* openssl([
-    "x509",
-    "-req",
-    "-in",
-    file("tls.csr"),
-    "-CA",
-    file("ca.pem"),
-    "-CAkey",
-    file("ca.key"),
-    "-CAcreateserial",
-    "-out",
-    file("tls.pem"),
-    "-days",
-    "1",
-    "-extfile",
-    file("ext"),
-  ]);
-  const key = yield* fs.readFileString(file("tls.key"));
-  const tls: Git.ForgejoTls = {
-    certificate: yield* fs.readFileString(file("tls.pem")),
-    key: Redacted.make(key),
-    ca: yield* fs.readFileString(file("ca.pem")),
-  };
-  yield* fs.remove(file("ca.key"));
-  yield* fs.remove(file("tls.key"));
-  return { tls, caFile: file("ca.pem") };
+  const ca = yield* Tls.makeCa(directory);
+  const cert = yield* Tls.certificate({
+    directory,
+    name: address,
+    addresses: [address],
+    dns: false,
+    file: "tls",
+  });
+  const tls: Git.ForgejoTls = { certificate: cert.certificate, key: cert.key, ca };
+  yield* fs.remove(path.join(directory, "ca.key"));
+  yield* fs.remove(path.join(directory, "tls.key"));
+  yield* fs.remove(cert.pfxPath);
+  return { tls, caFile: path.join(directory, "ca.pem") };
 });
 
 const fixture = beforeAll(
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const ca = yield* CertificateAuthority.makeLocal;
     // Before the guests: the next run after a killed one then removes OpenBao, which is on the guests' network, before
     // that network.
     const bao = yield* OpenBaoStage.make({ name: "git-forgejo" });
-    const stage = yield* Dev.make({ name: "git-forgejo", guests: 3 }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
+    const { stage, directory } = yield* harness.start({ name: "git-forgejo", guests: 3 });
     const [forgejoGuest, checkGuest, deployGuest] = yield* Effect.fromOption(
       Option.all([Arr.get(stage.guests, 0), Arr.get(stage.guests, 1), Arr.get(stage.guests, 2)]),
     );
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-forgejo-test-" });
-    const config = path.join(directory, "docker");
-    yield* fs.makeDirectory(config);
-    yield* Deferred.succeed(dockerConfig, config);
 
     // OpenBao on the guests' network too: it fetches Forgejo's keys there, and jobs log in there. Disconnected
     // before the stages go.

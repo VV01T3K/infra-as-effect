@@ -15,13 +15,11 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Str from "effect/String";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
-import { docker } from "../fixtures/Docker.ts";
+import { alpineImage, docker, imageRef } from "../fixtures/Docker.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
 
-/** The dev guests' base image, so usually here already. */
-const alpine =
-  "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+const alpine = imageRef(alpineImage);
 
 /** This run's own name: tags of other runs and checkouts are never pruned by it. */
 const name = `test-prune-${Str.slice(0, 8)(SecureRandom.uuidV4Unsafe())}`;

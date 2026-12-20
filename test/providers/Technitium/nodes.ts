@@ -11,15 +11,15 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Num from "effect/Number";
-import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import * as Process from "../../../src/lib/Process.ts";
-import { addressOn, docker, eventually } from "../../fixtures/Docker.ts";
+import { technitiumImage } from "../../../src/Dns/Technitium.ts";
+import { addressOn, docker, eventually, imageRef } from "../../fixtures/Docker.ts";
 import * as FixtureStack from "../../fixtures/Stack.ts";
+import * as Tls from "../../fixtures/Tls.ts";
 
-/** The version the lab runs (infra-as-script's `services/technitium/versions.yml`). */
-export const image = "docker.io/technitium/dns-server:15.6.2";
+/** The version the lab runs, pinned by digest. */
+export const image = imageRef(technitiumImage);
 
 export const username = "admin";
 
@@ -36,8 +36,6 @@ export class NodeFixtureError extends Schema.TaggedError<
   NodeFixtureError,
   { readonly brand: unique symbol }
 >()("NodeFixtureError", { message: Schema.String }) {}
-
-const openssl = (args: ReadonlyArray<string>) => Process.run("openssl", args).pipe(Effect.asVoid);
 
 /** Bun's fetch options that trust the run's CA, for any of its certificates (they name the nodes, not addresses). */
 export const requestInit = (ca: string): BunFetchRequestInit => ({
@@ -98,31 +96,12 @@ interface Server {
  */
 export const make = Effect.fn("TechnitiumNodes.make")(function* (password: string) {
   const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
   const client = yield* HttpClient.HttpClient;
   const prefix = `iae-tn-${yield* FixtureStack.worktree}`;
   const stack = yield* FixtureStack.make("technitium-nodes", Docker.providers());
   // The stack's own: the servers mount their certificates from it.
   const { directory } = stack;
-  const file = (name: string) => path.join(directory, name);
-  yield* openssl([
-    "req",
-    "-x509",
-    "-newkey",
-    "ec",
-    "-pkeyopt",
-    "ec_paramgen_curve:P-256",
-    "-nodes",
-    "-keyout",
-    file("ca.key"),
-    "-out",
-    file("ca.pem"),
-    "-days",
-    "1",
-    "-subj",
-    "/CN=iae-technitium-test-ca",
-  ]);
-  const ca = yield* fs.readFileString(file("ca.pem"));
+  const ca = yield* Tls.makeCa(directory);
 
   const network = prefix;
   const servers = yield* Ref.make<ReadonlyArray<Server>>([]);
@@ -192,52 +171,14 @@ export const make = Effect.fn("TechnitiumNodes.make")(function* (password: strin
   const prepareServer = Effect.fnUntraced(function* (name: string) {
     const n = yield* Ref.updateAndGet(generation, Num.increment);
     const container = `${prefix}-${name}-${n}`;
-    yield* openssl([
-      "req",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:P-256",
-      "-nodes",
-      "-keyout",
-      file(`${container}.key`),
-      "-out",
-      file(`${container}.csr`),
-      "-subj",
-      `/CN=${name}`,
-    ]);
-    yield* fs.writeFileString(file(`${container}.ext`), `subjectAltName=DNS:${name}\n`);
-    yield* openssl([
-      "x509",
-      "-req",
-      "-in",
-      file(`${container}.csr`),
-      "-CA",
-      file("ca.pem"),
-      "-CAkey",
-      file("ca.key"),
-      "-CAcreateserial",
-      "-out",
-      file(`${container}.pem`),
-      "-days",
-      "1",
-      "-extfile",
-      file(`${container}.ext`),
-    ]);
-    yield* openssl([
-      "pkcs12",
-      "-export",
-      "-out",
-      file(`${container}.pfx`),
-      "-inkey",
-      file(`${container}.key`),
-      "-in",
-      file(`${container}.pem`),
-      "-passout",
-      "pass:test",
-    ]);
-    yield* fs.chmod(file(`${container}.pfx`), 0o644);
-    const server: Server = { name, container, certificate: file(`${container}.pfx`) };
+    const cert = yield* Tls.certificate({
+      directory,
+      name,
+      file: container,
+      passphrase: "test",
+    });
+    yield* fs.chmod(cert.pfxPath, 0o644);
+    const server: Server = { name, container, certificate: cert.pfxPath };
     yield* Ref.update(servers, Arr.append(server));
     return server;
   });

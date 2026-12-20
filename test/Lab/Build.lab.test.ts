@@ -35,7 +35,6 @@ import * as Backups from "../../src/Backups/Providers.ts";
 import * as Restic from "../../src/Backups/Restic.ts";
 import { webPort } from "../../src/Dns/Technitium.ts";
 import { dataPath as forgejoData } from "../../src/Git/Forgejo.ts";
-import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
@@ -53,7 +52,7 @@ import * as TechnitiumClient from "../../src/providers/Technitium/Client.ts";
 import * as Technitium from "../../src/providers/Technitium/index.ts";
 import * as Secrets from "../../src/Secrets/index.ts";
 import * as Acme from "../fixtures/Acme.ts";
-import { eventually } from "../fixtures/Docker.ts";
+import { eventually, smbclientImage } from "../fixtures/Docker.ts";
 import * as GuestReach from "../fixtures/GuestReach.ts";
 import * as Headscale from "../fixtures/Headscale.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
@@ -74,10 +73,6 @@ const forwarded = [
   [zoltan.address, 443],
   [nas.address, 445],
 ] as const;
-
-/** The image the dev guests are built on (test/Backups/Backups.test.ts), for smbclient. */
-const alpine =
-  "docker.io/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
 
 /** Fetch options that trust the run's CA (`ca`); the name is checked against the guest's (GuestReach). */
 const trusting = (ca: string): BunFetchRequestInit => ({ tls: { ca } });
@@ -312,11 +307,7 @@ const fixture = beforeAll(
     const services = yield* FixtureStack.make("lab-services", servicesProviders, {
       durable: false,
     });
-    // smbclient, in a container on this computer, built once per content hash (as test/Backups/Backups.test.ts).
-    const smbclient = yield* DockerImage.buildInlineOnce({
-      name: "smbclient",
-      dockerfile: `FROM ${alpine}\nRUN apk add --no-cache samba-client\n`,
-    });
+    const smbclient = yield* smbclientImage;
     const http = yield* HttpClient.HttpClient;
     const smbAuth = path.join(directory, "smb-auth");
     yield* fs.writeFileString(

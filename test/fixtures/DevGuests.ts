@@ -2,16 +2,26 @@
 // searching no domain and publishing no ports, so nothing reaches the lab. This computer reaches them on the
 // network's bridge.
 import * as Docker from "@alchemy.run/docker";
+import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as PveApi from "@distilled.cloud/proxmox";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
+import {
+  makeIdentity,
+  type Options as SshOptions,
+  SshClient,
+} from "../../src/lib/Ssh/SshClient.ts";
 import * as Proxmox from "../../src/providers/Proxmox/index.ts";
 import { containerName } from "../../src/providers/Proxmox/Local.ts";
 import { defaultGuestCpus, docker, eventually, hex } from "./Docker.ts";
@@ -65,18 +75,19 @@ export const succeedsInGuest = Effect.fnUntraced(function* (guest: Guest, script
 });
 
 /**
- * Installs `certificate` as the guest's host certificate and waits until sshd presents it.
- * `make` uses it once per guest; tests use it to present a certificate from another CA.
+ * Installs `certificate` as the guest's host certificate, reloads sshd with `reload`, and waits until sshd presents
+ * it. `setupHostSsh` uses it once per guest; tests use it to present a certificate from another CA.
  */
 export const installHostCertificate = Effect.fn("Dev.installHostCertificate")(function* (
   guest: Guest,
   certificate: string,
+  reload: ReadonlyArray<string> = ["rc-service", "--quiet", "sshd", "reload"],
 ) {
   yield* docker(
     ["exec", "-i", guest.name, "sh", "-c", "cat > /etc/ssh/ssh_host_ed25519_key-cert.pub"],
     { stdin: `${certificate}\n` },
   );
-  yield* docker(["exec", guest.name, "rc-service", "--quiet", "sshd", "reload"]);
+  yield* docker(["exec", guest.name, ...reload]);
   // The certificate's key type and blob, as ssh-keyscan -c prints them.
   const expected = Arr.join(Arr.take(Str.split(certificate, " "), 2), " ");
   yield* eventually(
@@ -87,7 +98,29 @@ export const installHostCertificate = Effect.fn("Dev.installHostCertificate")(fu
           : DevStageError.make({ message: `${guest.name} does not present its new certificate` }),
       ),
     ),
+    { every: "250 millis" },
   );
+});
+
+/**
+ * Installs the `CertificateAuthority`'s user CA on `guest`, signs its ed25519 host key for a day, installs the
+ * certificate, reloads sshd with `reload`, and waits until sshd presents it.
+ */
+export const setupHostSsh = Effect.fn("Dev.setupHostSsh")(function* (
+  guest: Guest,
+  reload: ReadonlyArray<string> = ["rc-service", "--quiet", "sshd", "reload"],
+) {
+  const ca = yield* CertificateAuthority;
+  yield* docker(["exec", "-i", guest.name, "sh", "-c", "cat > /etc/ssh/user_ca.pub"], {
+    stdin: `${ca.userCaPublicKey}\n`,
+  });
+  const hostKey = yield* docker(["exec", guest.name, "cat", "/etc/ssh/ssh_host_ed25519_key.pub"]);
+  const certificate = yield* ca.signHostKey({
+    publicKey: hostKey,
+    principals: [guest.name, guest.address],
+    validity: hostCertificateValidity,
+  });
+  yield* installHostCertificate(guest, certificate, reload);
 });
 
 /**
@@ -194,16 +227,7 @@ export const make = Effect.fn("Dev.make")(
       yield* eventually(
         docker(["exec", name, "sh", "-c", "rc-service --quiet sshd status && docker info"]),
       );
-      yield* docker(["exec", "-i", name, "sh", "-c", "cat > /etc/ssh/user_ca.pub"], {
-        stdin: `${ca.userCaPublicKey}\n`,
-      });
-      const hostKey = yield* docker(["exec", name, "cat", "/etc/ssh/ssh_host_ed25519_key.pub"]);
-      const certificate = yield* ca.signHostKey({
-        publicKey: hostKey,
-        principals: [name, address],
-        validity: hostCertificateValidity,
-      });
-      yield* installHostCertificate(guest, certificate);
+      yield* setupHostSsh(guest);
       return guest;
     });
 
@@ -225,3 +249,65 @@ export const make = Effect.fn("Dev.make")(
       : DevStageError.make({ message: `dev stage: ${cause.message}`, cause }),
   ),
 );
+
+/**
+ * Deferred SSH login and `SshClient` layer for a test whose guests start in `beforeAll`, after `Test.make` declares
+ * its providers. Call `start` with the stage-building effect (such as `Dev.make` or `Debian.make`) to make a local CA,
+ * run the stage with it, sign a root identity, and resolve `ssh`.
+ */
+export const sshHarness = () => {
+  const login = Deferred.makeUnsafe<SshOptions>();
+  const ssh = login.pipe(
+    Deferred.await,
+    Effect.flatMap(SshClient.make),
+    Layer.effect(SshClient),
+    Layer.orDie,
+  );
+  const start = Effect.fnUntraced(function* <E, R>(makeStage: Effect.Effect<Stage, E, R>) {
+    const ca = yield* CertificateAuthority.makeLocal;
+    const stage = yield* makeStage.pipe(Effect.provideService(CertificateAuthority, ca));
+    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
+      Effect.provideService(CertificateAuthority, ca),
+    );
+    const options: SshOptions = { identity, knownHosts: stage.knownHosts, user: "root" };
+    yield* Deferred.succeed(login, options);
+    return { ca, stage, identity, options };
+  });
+  return { ssh, start };
+};
+
+/**
+ * Deferred SSH login, isolated `DOCKER_CONFIG` directory, and their layers for a dev-guest test whose guests start in
+ * `beforeAll`. Call `start` to create the CA, dev guests, root identity, and a temporary directory with `docker/`.
+ */
+export const harness = () => {
+  const { ssh, start: startSsh } = sshHarness();
+  // The Docker contexts go to a config of the run's own, not this computer's ~/.docker.
+  const dockerConfig = Deferred.makeUnsafe<string>();
+  const dockerEnvironment = (extra: Readonly<Record<string, string>> = {}) =>
+    dockerConfig.pipe(
+      Deferred.await,
+      Effect.map((directory) => ({ ...extra, DOCKER_CONFIG: directory })),
+      Layer.effect(DockerEnvironment),
+    );
+  const dockerLayer = dockerEnvironment();
+  const layer = Layer.mergeAll(ssh, dockerLayer);
+  const start = Effect.fnUntraced(function* (options: {
+    readonly name: string;
+    readonly guests: number;
+    readonly cores?: number;
+    readonly memory?: number;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const started = yield* startSsh(make(options));
+    const directory = yield* fs.makeTempDirectoryScoped({
+      prefix: yield* Owner.prefix(`iae-${options.name}-test`),
+    });
+    const config = path.join(directory, "docker");
+    yield* fs.makeDirectory(config);
+    yield* Deferred.succeed(dockerConfig, config);
+    return { ...started, directory, dockerConfig: config };
+  });
+  return { ssh, docker: dockerLayer, dockerEnvironment, layer, dockerConfig, start };
+};

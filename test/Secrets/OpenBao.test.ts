@@ -3,24 +3,19 @@
 // snapshot its backup's dump took brings its data back into a new one after the old is lost.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Process from "../../src/lib/Process.ts";
-import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
+import { SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
@@ -32,22 +27,13 @@ import { eventually } from "../fixtures/Docker.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
 
 const port = 8200;
-const login = Deferred.makeUnsafe<Options>();
-const dockerConfig = Deferred.makeUnsafe<string>();
+const harness = Dev.harness();
 /** The token the OpenBao providers use: one with the deploy policy, made after `initialize`. */
 const connection = Ref.makeUnsafe<OpenBao.Connection | undefined>(undefined);
 
-const ssh = login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient));
-const environment = dockerConfig.pipe(
-  Deferred.await,
-  Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
-  Layer.effect(DockerEnvironment),
-);
-
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(DockerSsh.providers(), Host.providers()).pipe(
-    Layer.provide(ssh),
-    Layer.provide(environment),
+    Layer.provide(harness.layer),
     Layer.orDie,
   ),
 });
@@ -66,7 +52,7 @@ const contentProviders = Layer.mergeAll(
       ),
     ),
   ),
-).pipe(Layer.provide(ssh), Layer.orDie);
+).pipe(Layer.provide(harness.ssh), Layer.orDie);
 
 const leftovers = (guest: Dev.Guest) =>
   Effect.all(
@@ -81,22 +67,8 @@ const leftovers = (guest: Dev.Guest) =>
 
 const fixture = beforeAll(
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ name: "secrets-openbao", guests: 1 }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
+    const { stage, options } = yield* harness.start({ name: "secrets-openbao", guests: 1 });
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    const options: Options = { identity, knownHosts: stage.knownHosts, user: "root" };
-    yield* Deferred.succeed(login, options);
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-openbao-test-" });
-    const config = path.join(directory, "docker");
-    yield* fs.makeDirectory(config);
-    yield* Deferred.succeed(dockerConfig, config);
     const client = yield* SshClient.make(options);
     const content = yield* FixtureStack.make("secrets-openbao-content", contentProviders);
     const http = yield* HttpClient.HttpClient;

@@ -6,7 +6,6 @@
 import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Record from "effect/Record";
@@ -14,8 +13,6 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Alerts from "../../src/Alerts/index.ts";
-import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
@@ -23,34 +20,18 @@ import { docker } from "../fixtures/Docker.ts";
 import { actions } from "../fixtures/Plan.ts";
 import * as Webhook from "../fixtures/Webhook.ts";
 
-const login = Deferred.makeUnsafe<Options>();
+const harness = Dev.sshHarness();
 
 const { test, beforeAll } = Test.make({
-  providers: Host.providers().pipe(
-    Layer.provide(
-      login.pipe(
-        Deferred.await,
-        Effect.flatMap(SshClient.make),
-        Layer.effect(SshClient),
-        Layer.orDie,
-      ),
-    ),
-  ),
+  providers: Host.providers().pipe(Layer.provide(harness.ssh)),
 });
 
 const { hooks, webhook, fakeWebhook } = Webhook;
 
 const fixture = beforeAll(
   Effect.gen(function* () {
-    const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Debian.make({ name: "alerts", guests: 1 }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
+    const { stage } = yield* harness.start(Debian.make({ name: "alerts", guests: 1 }));
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
     yield* docker(["exec", "-i", guest.name, "sh", "-c", "cat > /root/webhook.pl"], {
       stdin: fakeWebhook,
     });

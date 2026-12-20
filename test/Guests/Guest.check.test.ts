@@ -25,14 +25,11 @@ import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClie
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as Proxmox from "../../src/providers/Proxmox/index.ts";
-import { type PinnedImage, pinnedImage } from "../../src/Target.ts";
-import { eventually } from "../fixtures/Docker.ts";
+import { pinnedImage } from "../../src/Target.ts";
+import { eventually, whoamiImage } from "../fixtures/Docker.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
 
-const whoami: PinnedImage = {
-  name: "docker.io/traefik/whoami",
-  tag: "v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44",
-};
+const whoami = whoamiImage;
 
 const login = Deferred.makeUnsafe<Options>();
 const ca = Deferred.makeUnsafe<CertificateAuthority["Service"]>();

@@ -6,61 +6,51 @@ import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Record from "effect/Record";
 import * as Schedule from "effect/Schedule";
 import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
-import { CertificateAuthority } from "../../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../../src/lib/Ssh/SshClient.ts";
+import { type Options, SshClient } from "../../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../../src/providers/Docker/index.ts";
 import * as Dev from "../../fixtures/DevGuests.ts";
+import { alpineImage, imageRef } from "../../fixtures/Docker.ts";
 import { actions } from "../../fixtures/Plan.ts";
 
 // The stage starts in `beforeAll`, after the providers are declared: they wait for its login and Docker config.
-const signedLogin = Deferred.makeUnsafe<Options>();
+const harness = Dev.harness();
 const unsignedLogin = Deferred.makeUnsafe<Options>();
-// The contexts the tests create go to a Docker config of their own, not this computer's ~/.docker.
-const dockerConfig = Deferred.makeUnsafe<string>();
 
-const providersFor = (
-  login: Deferred.Deferred<Options>,
-  environment: Readonly<Record<string, string>> = {},
-) =>
-  DockerSsh.providers().pipe(
-    Layer.provide(
-      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
-    ),
-    Layer.provide(
-      dockerConfig.pipe(
-        Deferred.await,
-        Effect.map((directory) => ({ ...environment, DOCKER_CONFIG: directory })),
-        Layer.effect(DockerEnvironment),
-      ),
-    ),
-    Layer.orDie,
-  );
-
-const { test, beforeAll } = Test.make({ providers: providersFor(signedLogin) });
+const { test, beforeAll } = Test.make({
+  providers: DockerSsh.providers().pipe(Layer.provide(harness.layer), Layer.orDie),
+});
 // The same providers, logging in with a key that has no certificate.
-const unsigned = Test.make({ providers: providersFor(unsignedLogin) });
+const unsigned = Test.make({
+  providers: DockerSsh.providers().pipe(
+    Layer.provide(
+      unsignedLogin.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
+    ),
+    Layer.provide(harness.docker),
+    Layer.orDie,
+  ),
+});
 // The same providers in an environment that selects the guest's engine (`DOCKER_CONTEXT`), as a shell may.
 const selected = Test.make({
-  providers: providersFor(signedLogin, { DOCKER_CONTEXT: "selected" }),
+  providers: DockerSsh.providers().pipe(
+    Layer.provide(harness.ssh),
+    Layer.provide(harness.dockerEnvironment({ DOCKER_CONTEXT: "selected" })),
+    Layer.orDie,
+  ),
 });
 /** The guest's address, once the stage runs. */
 const guestAddress = Deferred.makeUnsafe<string>();
 // The same providers in an environment whose default engine is the guest's (`DOCKER_HOST`).
 const elsewhere = Test.make({
   providers: DockerSsh.providers().pipe(
-    Layer.provide(
-      signedLogin.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
-    ),
+    Layer.provide(harness.ssh),
     Layer.provide(
       Layer.effect(
         DockerEnvironment,
-        Effect.all([Deferred.await(dockerConfig), Deferred.await(guestAddress)], {
+        Effect.all([Deferred.await(harness.dockerConfig), Deferred.await(guestAddress)], {
           concurrency: 2,
         }).pipe(
           Effect.map(([directory, address]) => ({
@@ -74,9 +64,7 @@ const elsewhere = Test.make({
   ),
 });
 
-/** The guests' base image, which the dev stage has just built from: on this computer, no pull needed. */
-const base =
-  "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+const base = imageRef(alpineImage);
 
 /**
  * A tiny HTTP server answering `$MESSAGE` on 8080, distinct per `variant`: identical builds share an image id, which
@@ -98,24 +86,14 @@ const buildServer = (variant: string) =>
 
 const fixture = beforeAll(
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const ca = yield* CertificateAuthority.makeLocal;
-    const stage = yield* Dev.make({ name: "docker", guests: 1 }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
+    const { stage, identity } = yield* harness.start({ name: "docker", guests: 1 });
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "1 hour" }).pipe(
-      Effect.provideService(CertificateAuthority, ca),
-    );
-    yield* Deferred.succeed(signedLogin, { identity, knownHosts: stage.knownHosts, user: "root" });
     yield* Deferred.succeed(guestAddress, guest.address);
     yield* Deferred.succeed(unsignedLogin, {
       identity: { key: identity.key, certificate: `${identity.key}-missing-cert.pub` },
       knownHosts: stage.knownHosts,
       user: "root",
     });
-    const config = yield* fs.makeTempDirectoryScoped({ prefix: "iae-docker-config-" });
-    yield* Deferred.succeed(dockerConfig, config);
 
     // Two versions of the server's image on this computer, untagged, removed with the fixture.
     const images = yield* Effect.all(
@@ -230,7 +208,7 @@ test.provider(
       yield* stack.destroy();
       const after = yield* guestDocker(guest);
       expect(after).toEqual(before);
-      const config = yield* Deferred.await(dockerConfig);
+      const config = yield* Deferred.await(harness.dockerConfig);
       const contexts = yield* Process.run("docker", [
         "--config",
         config,
@@ -278,7 +256,7 @@ selected.test.provider(
   (stack) =>
     Effect.gen(function* () {
       const { guest, images } = yield* fixture;
-      const directory = yield* Deferred.await(dockerConfig);
+      const directory = yield* Deferred.await(harness.dockerConfig);
       // In the fixture's Docker config, removed with it.
       yield* Process.run("docker", [
         "--config",
