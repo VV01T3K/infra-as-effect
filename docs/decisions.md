@@ -20,7 +20,8 @@ record the new reason here.
   (`test/providers/Docker/Environment.test.ts`). An Alchemy upgrade makes the patch again; drop it once Alchemy
   stops logging environment values. The patch also removes containers with `docker container rm --volumes`
   (2026-12-17): without it every delete or replace of a container whose image declares a `VOLUME` (Forgejo and its
-  runner) left an anonymous volume behind; named volumes are never touched.
+  runner) left an anonymous volume behind; named volumes are never touched. And it compares a stopped or restarting
+  container's fixed address by its reservation (2026-12-20, Tests).
 - **Services take their secrets as files, never as environment variables** (2026-12-07, owner; replaces "as
   environment variables" of 2026-12-05). Docker recommends files for secrets because they avoid accidental leaks:
   an environment shows in `docker inspect`, passes to every child process and lands in debug dumps (Alchemy's run
@@ -205,9 +206,10 @@ record the new reason here.
   pveproxy's socket timeout mid-request. cloudflared dials an edge
   that answers nothing (`edge`): looking Cloudflare's edge up fails in the stage, and then it exits and Docker restarts
   it again and again. A stand-in resolver the lab's DNS forwards to doesn't do: Technitium validates DNSSEC and no
-  stand-in proves an answer unsigned. Open (2026-12-13, engine gap): `@alchemy.run/docker` reads a container between
-  restarts as off its networks, plans an update and fails on `network disconnect`, so a container that crash-loops
-  blocks every deploy of its stack. Rejected: giving the VM general outbound access, or a proxy in the container for
+  stand-in proves an answer unsigned. `@alchemy.run/docker` read a container with a fixed address between restarts as
+  off its networks (Docker reports no address then), planned an update and failed on `network disconnect`, so a
+  container that crash-loops blocked every deploy of its stack; the patch below reads its reserved address instead
+  (2026-12-20, owner; `test/providers/Docker/Restarting.test.ts`). Rejected: giving the VM general outbound access, or a proxy in the container for
   forwarded ports (another process per port).
 - **Fixture networks take a /27 of 172.16.0.0/16** (2026-12-06). Docker's default pools hold about 30 networks on an
   engine, in /16 and /20 blocks, and two runs' fixtures on one engine need more at once. 172.16.0.0/16 is outside

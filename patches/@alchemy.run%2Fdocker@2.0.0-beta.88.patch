@@ -1,8 +1,44 @@
+diff --git a/src/Container.ts b/src/Container.ts
+index ca48a871e659325e58150344c0b4635c1be544d7..48d398c96d4912e77fc008ce71efc7698b3f81c5 100644
+--- a/src/Container.ts
++++ b/src/Container.ts
+@@ -1223,9 +1223,12 @@ const matchesNetworkEndpoint = (
+   // An explicit IPAM reservation differs from a coincidentally identical
+   // Docker-assigned address. When removing a reservation, reattach once so
+   // Docker can assign the address itself.
++  // Not running now (restarting in a crash loop, or stopped), a container has no endpoint and so no address: its
++  // reservation is the address it gets when it starts.
++  const running = (entry.EndpointID ?? "") !== "";
+   if (desired.ipv4Address !== undefined) {
+     if (
+-      !sameIpAddress(entry.IPAddress, desired.ipv4Address) ||
++      !sameIpAddress(running ? entry.IPAddress : entry.IPAMConfig?.IPv4Address, desired.ipv4Address) ||
+       !sameIpAddress(entry.IPAMConfig?.IPv4Address, desired.ipv4Address)
+     )
+       return false;
+@@ -1234,7 +1237,7 @@ const matchesNetworkEndpoint = (
+   }
+   if (desired.ipv6Address !== undefined) {
+     if (
+-      !sameIpAddress(entry.GlobalIPv6Address, desired.ipv6Address) ||
++      !sameIpAddress(running ? entry.GlobalIPv6Address : entry.IPAMConfig?.IPv6Address, desired.ipv6Address) ||
+       !sameIpAddress(entry.IPAMConfig?.IPv6Address, desired.ipv6Address)
+     )
+       return false;
 diff --git a/src/Docker.ts b/src/Docker.ts
-index f7dee680f7524311f1cc31549665037975e82475..f75b31316581676b2f1f0a2037af64762ffca4a6 100644
+index f7dee680f7524311f1cc31549665037975e82475..458f335fac179f35941b50f505a00442005d00e7 100644
 --- a/src/Docker.ts
 +++ b/src/Docker.ts
-@@ -710,8 +710,10 @@ const makeDocker = (options: DockerOptions) =>
+@@ -601,6 +601,8 @@ export declare namespace Docker {
+         string,
+         {
+           NetworkID: string;
++          /** Empty while the container isn't running. */
++          EndpointID?: string;
+           Aliases: string[] | null;
+           IPAMConfig?: { IPv4Address?: string; IPv6Address?: string } | null;
+           IPAddress?: string;
+@@ -710,8 +712,10 @@ const makeDocker = (options: DockerOptions) =>
      ) =>
        Effect.gen(function* () {
          const ambient = yield* DockerEnvironment;
@@ -14,7 +50,7 @@ index f7dee680f7524311f1cc31549665037975e82475..f75b31316581676b2f1f0a2037af6476
              stdin: "ignore",
              stdout: "pipe",
              stderr: "pipe",
-@@ -725,15 +727,17 @@ const makeDocker = (options: DockerOptions) =>
+@@ -725,15 +729,17 @@ const makeDocker = (options: DockerOptions) =>
            Effect.all(
              {
                exitCode: child.exitCode,
@@ -34,7 +70,7 @@ index f7dee680f7524311f1cc31549665037975e82475..f75b31316581676b2f1f0a2037af6476
                  Stream.mkString,
                  Effect.map((stderr) => stderr.trim()),
                ),
-@@ -753,30 +757,31 @@ const makeDocker = (options: DockerOptions) =>
+@@ -753,30 +759,31 @@ const makeDocker = (options: DockerOptions) =>
          Effect.tap((result) => {
            if (result.exitCode === 0) return Effect.void;
            const stderr = result.stderr.replace(/^Error response from daemon: /, "");
@@ -76,7 +112,7 @@ index f7dee680f7524311f1cc31549665037975e82475..f75b31316581676b2f1f0a2037af6476
        );
  
      // Merge `credentials` into the ambient auth config: the process's
-@@ -998,8 +1003,17 @@ const makeDocker = (options: DockerOptions) =>
+@@ -998,8 +1005,17 @@ const makeDocker = (options: DockerOptions) =>
            ),
          inspect: (name, context) =>
            runInspect<Docker.Container>([...formatArgs({ context }), "container", "inspect", name]),
@@ -95,7 +131,7 @@ index f7dee680f7524311f1cc31549665037975e82475..f75b31316581676b2f1f0a2037af6476
          start: (name, context) => run([...formatArgs({ context }), "container", "start", name]),
          stop: (name, context) => run([...formatArgs({ context }), "container", "stop", name]),
        },
-@@ -1243,6 +1257,49 @@ const failureOutput = (stderr: string, stdout: string) => {
+@@ -1243,6 +1259,49 @@ const failureOutput = (stderr: string, stdout: string) => {
    return output.length > 0 ? output.join("\n") : "the command wrote no output.";
  };
  
@@ -145,7 +181,7 @@ index f7dee680f7524311f1cc31549665037975e82475..f75b31316581676b2f1f0a2037af6476
  /** Constructs a PlatformError from a command execution result. */
  const systemError = (input: {
    _tag: SystemErrorTag;
-@@ -1254,8 +1311,8 @@ const systemError = (input: {
+@@ -1254,8 +1313,8 @@ const systemError = (input: {
      new SystemError({
        _tag: input._tag,
        module: "Docker",
