@@ -11,10 +11,10 @@ export const publicKeySha256 = (certificate: string | Buffer): string =>
     .digest("base64");
 
 /** The `code` of the error a refused key fails a request with. */
-export const keyMismatchCode = "ERR_UNIFI_PINNED_KEY_MISMATCH";
+const keyMismatchCode = "ERR_UNIFI_PINNED_KEY_MISMATCH";
 
 /** Bun's fetch options that trust only `certificate`, at any address, and only with its key. */
-export const pinnedTls = (certificate: string): NonNullable<BunFetchRequestInit["tls"]> => {
+const pinnedTls = (certificate: string): NonNullable<BunFetchRequestInit["tls"]> => {
   const pinned = publicKeySha256(certificate);
   return {
     ca: certificate,
@@ -31,7 +31,7 @@ export const pinnedTls = (certificate: string): NonNullable<BunFetchRequestInit[
 };
 
 /** The `code` of the error a request that is not HTTPS fails with: the pin can't apply to it. */
-export const notHttpsCode = "ERR_UNIFI_NOT_HTTPS";
+const notHttpsCode = "ERR_UNIFI_NOT_HTTPS";
 
 const urlOf = (input: string | URL | Request) =>
   input instanceof Request ? new URL(input.url) : new URL(input);

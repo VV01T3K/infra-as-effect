@@ -763,13 +763,6 @@ const sameOptions = (
   keys: ReadonlyArray<string>,
 ) => Arr.every(keys, (key) => want[key] === have[key]);
 
-/**
- * Whether Proxmox VE applies `change` to a running container at once. The local node behaves the same way; the
- * live node does what Proxmox VE does, which this mirrors.
- */
-export const appliesLive = (change: Change): boolean =>
-  change.kind === "live" || change.kind === "resize";
-
 /** The tag that marks a guest as this resource's, so a lost state is rebuilt from the guest. */
 export const ownerTag = (owner: {
   readonly stack: string;

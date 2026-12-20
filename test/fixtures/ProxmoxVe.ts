@@ -31,7 +31,7 @@ import { addressOn, docker, eventually, hex } from "./Docker.ts";
 import * as FixtureStack from "./Stack.ts";
 
 /** Keep the same as infra-as-script's `inventory/hosts.yml` (`proxmox_iso`). */
-export const proxmoxIso = {
+const proxmoxIso = {
   file: "proxmox-ve_9.3-1.iso",
   sha256: "cc4fc97b9ac3a5712ad5b665195753571923a18e11f5c2ebb113fdc29a50bd36",
 } as const;
@@ -117,7 +117,7 @@ const label = prefix;
 const isoVolume = `${prefix}-iso`;
 
 /** Running shared Squid package mirror for this checkout's `images/check-pkg-mirror` content. */
-export interface PackageMirror {
+interface PackageMirror {
   readonly name: string;
   readonly network: string;
   readonly address: string;

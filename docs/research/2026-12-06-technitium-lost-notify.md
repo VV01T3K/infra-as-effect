@@ -1,6 +1,6 @@
 # Technitium loses a NOTIFY to a node replaced at the same address
 
-R8 of [the workaround audit](2026-12-05-workaround-audit.md), reproduced and explained, 2026-12-06. Technitium 15.6.2
+Reproduced and explained, 2026-12-06. Technitium 15.6.2
 (tag `v15.6.2`, 0dd592a), the version the lab runs.
 
 ## Summary
@@ -24,7 +24,7 @@ serves `.12`. The cause is in Technitium, not in the provider or in the join:
 6. ns1 now holds an older serial with `syncFailed: false`, and nothing refreshes it until the zone's SOA refresh: 900 s
    for a new primary zone (`PrimaryZone.cs:97`).
 
-The audit's suspect ("a node that just joined misses a change made within ~150 ms") is close but wrong: a write right
+The initial suspect ("a node that just joined misses a change made within ~150 ms") is close but wrong: a write right
 after a join replicates fine. Losing a change takes a NOTIFY still in flight to the node's address, from before the node
 was replaced.
 

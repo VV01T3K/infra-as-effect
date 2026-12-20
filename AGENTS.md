@@ -63,7 +63,8 @@ dependencies changed); the full check still runs before every PR and merge.
   Installing re-patches (`prepare`).
 - Lint is strict: every rule of every Effect preset as an error, oxlint's correctness, suspicious and perf
   categories, and the type-aware TypeScript rules. Turning a rule off needs a reason in a comment next to it
-  (`oxlint.config.ts`).
+  (`oxlint.config.ts`). Piped `bun run lint` output truncates at ~64 KiB under Bun (exit code stays 1); send
+  long lint output to a file instead of a pipe.
 - `@effect/tsgo` supports only certain oxlint and tsrs versions: upgrade the three together; the patch output
   lists the supported versions.
 - `bun test` runs only `test/` (`bunfig.toml`): `vendor/` holds tests that deploy to real clouds.

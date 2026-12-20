@@ -35,7 +35,7 @@ export const LocalNodeOptions = Context.Reference<LocalNodeOptions>(
 );
 
 /** Every privilege the emulated token has. */
-export const allPrivileges: ReadonlySet<string> = new Set([
+const allPrivileges: ReadonlySet<string> = new Set([
   "Datastore.Allocate",
   "Datastore.AllocateSpace",
   "Datastore.Audit",

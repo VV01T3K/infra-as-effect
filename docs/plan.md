@@ -79,8 +79,8 @@ fields, an empty `allowed_critical_options` allows any; the USB bridge quirk.
 Layers, each using only the one below, laid out as Alchemy's `project-structure/file-layout` page describes:
 
 1. **Stack** (`alchemy.run.ts`): the composition root; wires lab units to machines, and `alchemy deploy` or
-   `alchemy dev` picks live or local providers. Today a smoke stack: the lab is composed in `test/` until the
-   whole-lab step.
+   `alchemy dev` picks live or local providers. Today a smoke stack: the whole lab is composed in `test/Lab/`
+   (`bun run lab:check`) until phase 4 wires the live stack.
 2. **Lab units** (`src/<Concern>/`): the platform services, grouped by what changes together: `Proxy` (Traefik,
    CrowdSec, cloudflared, the Cloudflare edge), `Git` (Forgejo, its runners, CI's OpenBao login), `Backups` (restic,
    Samba, the `Data` declarations), `Secrets` (the OpenBao server and its backup's login), `Dns` (a Technitium
@@ -123,7 +123,7 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
 - Backups (`src/Backups/Restic.ts`): one restic repository on the storage machine, written over SFTP by an
   account jailed in it that takes only the writers' keys; each writer pins the storage machine's host key. A job is a
   script in `/etc/periodic/daily` that crond runs; retention 7 daily, 4 weekly, 6 monthly; a failure runs the client's
-  alert hook (syslog until Discord's). `Restic.snapshots`, `restore` (with `--verify`) and `check` are the restore
+  alert hook (Discord via `src/Alerts/Discord.ts`, defaulting to syslog). `Restic.snapshots`, `restore` (with `--verify`) and `check` are the restore
   side. The repository's password comes from OpenBao; the writers' keys are Alchemy `KeyPair`s, sealed in state.
 - Settings a stage without a way out needs are props, not forks: ACME against Pebble and pebble-challtestsrv
   (`provider: "challtestsrv"`), CrowdSec `offline` (local API only: its agent installs hub items from the internet at
@@ -244,8 +244,6 @@ Tailscale SSH.
 2. Owner decisions not needed before phase 3 (2026-12-03):
    - Router changes from CI with confirm-or-revert, or owner-only.
    - No standing OpenBao root token (scoped logins; generate-root with the recovery key when needed).
-   - OpenBao's seal key on zoltan next to its data (as today), or unseal by hand. Decided (owner, 2026-12-12): the
-     seal key file next to the data, so a rebuild opens by itself; root on zoltan reads both (docs/decisions.md).
    - The cosmetic Proxmox and PDM patches: keep, keep only the subscription pop-up hide, or drop.
    - A printed sheet of the root secrets for losing both YubiKeys (today there is no paper recovery key).
 3. For the review before switch-over: a copy of the repositories outside the lab (today a GitHub push mirror,
@@ -273,7 +271,7 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
    each release's notes for what helps: a fixed engine gap, a workaround or patch that can go (e.g. the Alchemy log
    patch), a new resource that replaces our own code. The whole lab is built and drilled again on the new versions.
    Last step, a review before switch-over (owner, 2026-12-03): with the whole lab built, check what each component
-   really costs (provider code, workarounds, test time, flakiness, Alchemy engine gaps such as S13/S4), whether the
+   really costs (provider code, workarounds, test time, flakiness, Alchemy engine gaps in `docs/decisions.md`), whether the
    components kept on purpose (CrowdSec, PDM, two CI runners, the DNS cluster, apps-proxy) still earn their place,
    and whether the from-nothing build plus restore works without cycles and how long it takes. Not a new rethink:
    decisions are reopened only on that evidence. The owner answers the open questions here.
@@ -287,66 +285,6 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
       off-site copy) and the router. Before trusting the NAS, torus's bad memory stick is replaced;
    4. the public apps deploy from their own repositories onto the Platform; Arcane removed;
    5. retire infra-as-script: move its still-true docs (state, decisions, recovery) here, then archive it.
-
-## Phase 1 design
-
-Shared by every phase 1 pull request. Alchemy's conventions apply: `vendor/alchemy/AGENTS.md` ("Reconciler
-doctrine", "Typed Error Doctrine", "Provider Modes & Local Providers") and its Docker provider as the worked example.
-
-**Layout**
-
-| Path | What |
-|---|---|
-| `images/dev-guest/` | Dockerfile of a dev guest: Alpine, OpenRC as PID 1, sshd, dockerd |
-| `images/check-pve/` | Dockerfile running QEMU with KVM, and the unattended Proxmox VE install |
-| `test/fixtures/DevGuests.ts`, `test/fixtures/ProxmoxVe.ts` | Bring a stage up and down; tests use them as fixtures |
-| `test/fixtures/Stack.ts` | A fixture's containers and networks as an Alchemy stack in this worktree's state |
-| `src/lib/Owner.ts` | Names the process behind each temporary directory; removes a killed run's |
-| `src/lib/Ssh/` | `CertificateAuthority` service and the SSH transport (OpenSSH client) |
-| `src/providers/Proxmox/` | `Lxc` (`LxcGuest` and `LxcRestart`); live on `@distilled.cloud/proxmox`, local on a dev guest container; `LxcSsh` sets a guest's sshd up through its machine (`pct exec`) |
-| `src/Guests/` | A guest as the lab makes one (`Lxc` and `LxcSsh`), a Docker host in an Alpine guest, and a target on it |
-| `src/providers/Host/` | `File`, `Package`, `Service`, `Command` resources over the SSH transport |
-| `src/providers/Docker/` | Alchemy's Docker providers over the SSH transport, and `LoadedImage` |
-| `test/<path>/*.test.ts` | Tests, mirroring `src/`, that create real guests and destroy them in `afterAll` |
-
-**Dev guest:** a guest of the local Proxmox node (`Proxmox.Lxc` in `alchemy dev`): a privileged container on its own Docker network, `dns_search: ["."]`, no published ports. sshd
-accepts only certificates from `CertificateAuthority` (`TrustedUserCAKeys`), presents a host certificate
-(`HostCertificate`), no passwords, no `authorized_keys`. dockerd runs inside, for the Docker-over-SSH tests.
-
-**Check stage:** Proxmox VE 9.3 (the ISO and SHA-256 infra-as-script's `inventory/hosts.yml` pins), installed
-unattended once into a cached volume; a memory snapshot after boot; each run resumes it on a throwaway overlay and
-exposes the API on the stage's private-network address on port 8006. Nothing in it reaches the lab, ACME, or arbitrary hosts: the VM and its
-guests keep QEMU's user network with `restrict=on` (and no outbound access while building), no lab DNS, and on resume
-only `guestfwd` forwards to the shared package mirror (`images/check-pkg-mirror`, see `docs/decisions.md`). The image
-downloads the ISO and pinned Alpine and Debian templates and hands them in. The
-node's SSH takes a key made at build time; each run makes the node trust its `CertificateAuthority` (`trust`), and
-reaches the guests through the node (`ProxyJump`) and their ports through ports of the stage container (`forward`,
-QEMU's `hostfwd_add`).
-
-**Killed runs:** a stage's finalizers remove what it made, but Ctrl-C ends `bun test` without them. A stage's
-containers and networks are Alchemy resources of a named fixture stack in this worktree's `.alchemy` state
-(`test/fixtures/Stack.ts`), so the next run of the same name destroys what a killed one left. Stages that may run at
-once take names of their own: the local state has no lease. Temporary directories name the process that made them,
-and the next stage to start removes those whose process is gone (`src/lib/Owner.ts`).
-
-**`CertificateAuthority`:** signs user keys (logins) and host keys. Local implementation: `ssh-keygen` with a CA
-key made per run in a temporary directory. OpenBao implementation (`makeOpenBao`): each signing goes to an SSH
-engine's `sign/<role>`; the CA keys never leave OpenBao.
-
-**SSH transport:** the OpenSSH client (certificates, agents and YubiKeys work as for a person), one
-`ControlMaster` connection per host, `known_hosts` with one `@cert-authority` line, never accept-on-first-use.
-
-**`Proxmox.Lxc`:** props follow infra-as-script's guest entries (node, vmid, hostname, template, cores, memory,
-disk, address, gateway, bridge, unprivileged, features). A change that needs replacement fails the plan with a
-typed error; existing guests are taken over only with `--adopt`; resources are kept on stack removal unless the
-removal policy says destroy.
-
-**Docker over SSH:** Alchemy's `Docker.Context` with `host=ssh://root@<guest>`, using the SSH transport's
-certificate and `known_hosts`. The Docker CLI runs `ssh` from `PATH`, so the providers put a wrapper first on it
-that runs ssh with the transport's config; Docker's commands then share the transport's connection to the guest,
-so Docker engine hosts set sshd's `MaxSessions 64` (docs/decisions.md).
-Guests have no registry: `LoadedImage` copies an image from this computer (`docker save`, `docker load` over the
-same connection) under a reference of its own, and removes it with the resource.
 
 ## State
 

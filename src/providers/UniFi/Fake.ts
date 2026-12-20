@@ -76,7 +76,7 @@ export interface FakeRouter {
 }
 
 /** The built-in zones a new router has, by name. `Internal` holds the default network. */
-export const builtInZones = ["Internal", "External", "Gateway", "Vpn", "Hotspot", "Dmz"];
+const builtInZones = ["Internal", "External", "Gateway", "Vpn", "Hotspot", "Dmz"];
 
 const same = (a: string, b: string) => Str.toLowerCase(a) === Str.toLowerCase(b);
 

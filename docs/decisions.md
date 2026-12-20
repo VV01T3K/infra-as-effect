@@ -59,13 +59,13 @@ record the new reason here.
   undocumented `PermitOpen` behaviour), a limiter in the tests (the Docker CLI's sessions bypass our client, and deploys
   would still fail), a second master connection for Docker (the Docker CLI alone held 15 sessions at once, past 10 on
   any one connection).
-- **Credentials from outside the stack come from a lazy `Credentials` service** (2026-12-06; audit). Cloudflare,
+- **Credentials from outside the stack come from a lazy `Credentials` service** (2026-12-06). Cloudflare,
   OpenBao, Technitium and UniFi each take a `Credentials` service whose value is an effect, run only when a call needs
   it (`yield* yield* Credentials`), as Alchemy's packages and Distilled's SDKs (Proxmox) do: building the providers
   never reads them, and a stack that never calls one (UniFi's local mode) gives it `Effect.die`. Forgejo's
   administrator is made by the stack's own Forgejo, so it stays a prop of every Forgejo resource, which orders each
   after the Forgejo it names.
-- **Distilled calls retry with Alchemy's `DeployRetry.policy`** (2026-12-06; audit U1), on every SDK that has a
+- **Distilled calls retry with Alchemy's `DeployRetry.policy`** (2026-12-06), on every SDK that has a
   `Retry` service (Cloudflare, Forgejo, UniFi). UniFi's leaves out a refused certificate pin, refused again on every
   attempt, and never retries a create (owner): router objects carry no tags, so a create sent again after its answer
   was lost would make a second object that the state never records. Proxmox's and Technitium's clients have no retry
@@ -109,7 +109,9 @@ record the new reason here.
   refusal broke adoption; the fix belongs in the engine (admit at apply, and pass the admitted observation on).
   The same holds, with no race, for a guest declared at an id another one left with `renamedFrom`: Alchemy skips
   the adoption probe for it, so a guest already at its vmid is taken over at the first deploy. Until the engine
-  probes it, a renamed guest's old id is not used again.
+  probes it, a renamed guest's old id is not used again. After a failed destroy, a `deleting` row also recovers as a
+  create keeping its old attributes without rechecking adoption, so a different guest that took the vmid meanwhile
+  would be treated as ours; that fix belongs in the engine too.
 
 ## Proxy
 
@@ -121,7 +123,7 @@ record the new reason here.
   let in on a public one from it. Drop when the plugin keeps stream state per middleware.
 ## Forgejo
 
-- **Only `Forgejo.Instance` waits for Forgejo** (2026-12-06, owner; audit F2). Its `reconcile` polls the health
+- **Only `Forgejo.Instance` waits for Forgejo** (2026-12-06, owner). Its `reconcile` polls the health
   check, and again for each new container (`revision`). The other resources take a connection that depends on it and
   fail when Forgejo doesn't answer, after only the client's deploy retries (some 20 seconds), so a Forgejo that went
   down mid-deploy fails the deploy instead of holding every resource for minutes. Plans and deletes don't wait either.
@@ -208,13 +210,13 @@ record the new reason here.
   engine, in /16 and /20 blocks, and two runs' fixtures on one engine need more at once. 172.16.0.0/16 is outside
   those pools and unused by the lab. A stack starts at a slot hashed from the checkout's id and its name and takes
   the next one while Docker answers that another network holds it (`test/fixtures/Stack.ts`).
-- **Fixtures' containers and networks are owned by Alchemy state** (2026-12-06, owner; audit F4). Each fixture is a
+- **Fixtures' containers and networks are owned by Alchemy state** (2026-12-06, owner). Each fixture is a
   named stack in the worktree's `.alchemy` (`test/fixtures/Stack.ts`); the next run of the same name destroys what a
   killed run left, as Alchemy's own durable scratch stacks do. No label sweep and no lock: fixtures that may run at
   once take names of their own. Docker names carry an id drawn once per checkout, so checkouts at one path that share
   a Docker engine (CI jobs) differ. Only temporary directories still name their process (`src/lib/Owner.ts`).
   Provider tests keep `test.provider`'s in-memory state: what they make is the subject, not a fixture. The local
   Proxmox suite empties its own node, which no other run uses, before and after it runs.
-- **Tests inject faults from test code** (2026-12-06, owner; audit F1): a refusing wrapper around the local Proxmox
+- **Tests inject faults from test code** (2026-12-06, owner): a refusing wrapper around the local Proxmox
   node (`Lxc.dev.test.ts`) and around the in-memory UniFi router (`test/providers/UniFi/Refusing.ts`), never a knob in
   `src`.

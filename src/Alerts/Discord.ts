@@ -20,7 +20,7 @@ export interface Discord {
   readonly webhook: Value<Redacted.Redacted>;
 }
 
-export const directoryPath = "/etc/infra-alert";
+const directoryPath = "/etc/infra-alert";
 export const scriptPath = "/usr/local/sbin/infra-alert";
 
 /**

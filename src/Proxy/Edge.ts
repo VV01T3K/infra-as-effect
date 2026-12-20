@@ -79,7 +79,7 @@ const isRooted = (name: string) =>
   Arr.every(Str.split(Str.slice(0, -1)(name), "."), (part) => label.test(part));
 
 /** Why `origin` can't be the tunnel's origin, or nothing. */
-export const originProblem = (origin: string) =>
+const originProblem = (origin: string) =>
   ipv4.test(origin) || isRooted(origin)
     ? undefined
     : `origin "${origin}" is neither an IPv4 address nor a DNS name ending in a dot`;

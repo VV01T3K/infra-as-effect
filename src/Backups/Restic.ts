@@ -28,7 +28,7 @@ export const image: PinnedImage = {
 };
 
 /** How many snapshots of each job `forget` keeps. */
-export const retention = { daily: 7, weekly: 4, monthly: 6 } as const;
+const retention = { daily: 7, weekly: 4, monthly: 6 } as const;
 
 /** Inside the restic container. */
 const sshDirectory = "/root/.ssh";
@@ -104,7 +104,7 @@ const ed25519Prefix = "302a300506032b6570032100";
  * An Ed25519 public key, PEM SubjectPublicKeyInfo (what `KeyPair` makes), in OpenSSH's one-line format. Throws on
  * anything else: `KeyPair` with `ed25519` makes nothing else.
  */
-export const openSshPublicKey = (pem: string): string => {
+const openSshPublicKey = (pem: string): string => {
   const body = Arr.join(
     Arr.filter(Str.split(Str.trim(pem), "\n"), (line) => !Str.startsWith("-----")(line)),
     "",
@@ -348,7 +348,7 @@ export interface Alert {
 }
 
 /** The stub until Discord's comes: the message goes to syslog. */
-export const syslogAlert: Alert = { command: `logger -p user.err -t infra-backup -- "$1"` };
+const syslogAlert: Alert = { command: `logger -p user.err -t infra-backup -- "$1"` };
 
 export interface ClientProps {
   /** The machine with the data. */
