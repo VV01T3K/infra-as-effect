@@ -212,10 +212,29 @@ const layersHash = (layers: string, extra: string) =>
     Str.slice(0, 16),
   );
 
+const mirrorNamePrefix = `${prefix}-pkg-mirror-`;
+const mirrorCachePrefix = `${prefix}-pkg-cache-`;
+
+/** The names of the label's containers (all, stopped too) or volumes that start with `start`, without it. */
+const labelled = (kind: "container" | "volume", start: string) =>
+  Effect.map(
+    Process.run(
+      "docker",
+      kind === "container"
+        ? ["container", "ls", "--all", "--filter", `label=${label}`, "--format", "{{.Names}}"]
+        : ["volume", "ls", "--filter", `label=${label}`, "--format", "{{.Name}}"],
+    ),
+    (listed) =>
+      Arr.map(
+        Arr.filter(Str.split(Str.trim(listed), "\n"), Str.startsWith(start)),
+        Str.slice(start.length),
+      ),
+  );
+
 /** The mirror's resources for the content hash `hash`: container and network share the name. */
 const mirrorNames = (hash: string) => ({
-  name: `${prefix}-pkg-mirror-${hash}`,
-  cacheVolume: `${prefix}-pkg-cache-${hash}`,
+  name: `${mirrorNamePrefix}${hash}`,
+  cacheVolume: `${mirrorCachePrefix}${hash}`,
 });
 
 const mirrorLock = Effect.fnUntraced(function* (hash: string) {
@@ -238,27 +257,35 @@ docker rm --force --volumes "$name" >/dev/null 2>&1 || true
 docker network rm "$name" >/dev/null 2>&1 || true
 docker volume rm "$vol" >/dev/null 2>&1 || true`;
 
-const mirrorNamePrefix = `${prefix}-pkg-mirror-`;
-
 /**
  * The mirrors a `check-pkg-mirror` image ran, removed when that image's tag is pruned: the one of its key, and those
- * it ran under earlier run options, which are in the key too, found by their image.
+ * it ran under earlier run options, which are in the key too, found by their image. Without an image (it is gone),
+ * the one of its key.
  */
 const mirrorDerived: DockerImage.Derived = {
   key: (layers) => layersHash(layers, "\0net.ipv6.conf.all.disable_ipv6=1\0oom-score-adj=1000"),
+  list: Effect.map(
+    Effect.all([labelled("container", mirrorNamePrefix), labelled("volume", mirrorCachePrefix)], {
+      concurrency: 1,
+    }),
+    ([containers, volumes]) => Arr.dedupe([...containers, ...volumes]),
+  ),
   remove: (key, image) =>
     Effect.gen(function* () {
-      const listed = yield* Process.run("docker", [
-        "container",
-        "ls",
-        "--all",
-        "--filter",
-        `label=${label}`,
-        "--filter",
-        `ancestor=${image}`,
-        "--format",
-        "{{.Names}}",
-      ]);
+      const listed =
+        image === undefined
+          ? ""
+          : yield* Process.run("docker", [
+              "container",
+              "ls",
+              "--all",
+              "--filter",
+              `label=${label}`,
+              "--filter",
+              `ancestor=${image}`,
+              "--format",
+              "{{.Names}}",
+            ]);
       const ran = Arr.map(
         Arr.filter(Str.split(Str.trim(listed), "\n"), Str.startsWith(mirrorNamePrefix)),
         Str.slice(mirrorNamePrefix.length),
@@ -402,8 +429,14 @@ const seconds = (since: number) => `${((performance.now() - since) / 1000).toFix
  * packages installed again. An unused image's volume goes when its tag is pruned, unless a container still uses it:
  * Docker refuses that.
  */
+const snapshotPrefix = `${prefix}-pve-`;
+
 const snapshotDerived: DockerImage.Derived = {
-  key: (layers) => `${prefix}-pve-${layersHash(layers, "")}`,
+  key: (layers) => `${snapshotPrefix}${layersHash(layers, "")}`,
+  list: Effect.map(
+    labelled("volume", snapshotPrefix),
+    Arr.map((hash) => `${snapshotPrefix}${hash}`),
+  ),
   remove: (volume) => Effect.asVoid(Process.exec("docker", ["volume", "rm", volume])),
 };
 

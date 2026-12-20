@@ -1,6 +1,7 @@
 import { expect } from "bun:test";
 // `DockerImage.buildOnce` marks each hash it is asked for as used, and a build of a new hash prunes the name's hashes
-// unused for a day through Docker's guards, with what each made unless a kept image shares it.
+// unused for a day through Docker's guards, with what each made unless a kept image shares it, and what images removed
+// another way made.
 import * as os from "node:os";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
@@ -66,10 +67,13 @@ test(
     const removed: Array<string> = [];
     /** What a removal does besides recording its key: another checkout's use, meanwhile. */
     let meanwhile: (key: string) => Effect.Effect<void, PlatformError.PlatformError> = nothing;
+    /** The keys of what the engine holds, as `list` gives them. */
+    let made: ReadonlyArray<string> = [];
     const derived: DockerImage.Derived = {
       key: (layers) => layers,
-      remove: (key) =>
-        Effect.sync(() => removed.push(key)).pipe(
+      list: Effect.sync(() => made),
+      remove: (key, image) =>
+        Effect.sync(() => removed.push(image === undefined ? `orphan ${key}` : key)).pipe(
           Effect.andThen(Effect.suspend(() => meanwhile(key))),
         ),
     };
@@ -157,6 +161,11 @@ test(
     expect(afterFive).toContain(five.hash);
     expect(Arr.length(afterFive)).toBe(2);
     expect(Arr.length(removed)).toBe(4);
+
+    // What an image made, the image removed by hand: the next build of a new hash removes it, and only that.
+    made = ["gone", five.layers];
+    yield* build("six", "");
+    expect(Arr.drop(removed, 4)).toEqual(["orphan gone"]);
   }).pipe(Effect.scoped),
   { timeout: 120_000 },
 );

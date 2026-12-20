@@ -29,14 +29,20 @@ export interface BuildOnceOptions {
 /**
  * Resources made for an image, named by `key` of its layers (`layers`). When the image's tag is pruned,
  * `remove(key, image)` removes them, unless a kept image has the same key (two builds can share every layer); `image`
- * is the tag, still there, to also find what it made under an earlier key. `remove` leaves alone what a container
- * still uses (Docker's own refusal is the guard) and what is gone already.
+ * is the tag, still there, to also find what it made under an earlier key. `list` gives the keys of what is on the
+ * engine, so that what lost its image another way (removed by hand) goes too, with `image` undefined. `remove` leaves
+ * alone what a container still uses (Docker's own refusal is the guard) and what is gone already.
  */
 export interface Derived {
   readonly key: (layers: string) => string;
+  readonly list: Effect.Effect<
+    ReadonlyArray<string>,
+    Process.CommandError | PlatformError.PlatformError,
+    ChildProcessSpawner.ChildProcessSpawner
+  >;
   readonly remove: (
     key: string,
-    image: string,
+    image: string | undefined,
   ) => Effect.Effect<
     void,
     Process.CommandError | PlatformError.PlatformError,
@@ -116,6 +122,53 @@ const layersOf = (tag: string) =>
     (output) => (output.exitCode === 0 ? [Str.trim(output.stdout)] : []),
   );
 
+/** The hashes `name` has a tag of. */
+const tagsOf = (name: string) =>
+  Effect.map(
+    Process.run("docker", [
+      "image",
+      "ls",
+      "--filter",
+      `reference=iae-cache/${name}:*`,
+      "--format",
+      "{{.Tag}}",
+    ]),
+    (listed) => Arr.filter(Str.split(Str.trim(listed), "\n"), Str.isNonEmpty),
+  );
+
+/** Prunes `name`'s unused hashes (`pruneUnused`), then what `derived` made for images no tag has now (`removeOrphans`). */
+const prune = Effect.fnUntraced(function* (
+  name: string,
+  current: string,
+  derived: Derived | undefined,
+) {
+  // Listed before the tags: what a build makes after this has its tag already, so it is never taken for an orphan.
+  const made = derived === undefined ? [] : yield* derived.list;
+  yield* pruneUnused(name, current, derived);
+  if (derived !== undefined) yield* removeOrphans(name, derived, made);
+});
+
+/**
+ * Removes what `derived` made (`made`, listed before the tags) whose key no tag of `name` has: its image was pruned
+ * already, or removed by hand. Through `derived.remove`, so not what a container still uses.
+ */
+const removeOrphans = Effect.fnUntraced(function* (
+  name: string,
+  derived: Derived,
+  made: ReadonlyArray<string>,
+) {
+  const hashes = yield* tagsOf(name);
+  const tagLayers = yield* Effect.forEach(hashes, (hash) => layersOf(`iae-cache/${name}:${hash}`), {
+    concurrency: 1,
+  });
+  // A tag that can't be read (another run pruned it meanwhile) could own any of them: next build instead.
+  if (Arr.some(tagLayers, (found) => found.length === 0)) return;
+  const keys = Arr.map(Arr.flatten(tagLayers), derived.key);
+  for (const key of made) {
+    if (!Arr.contains(keys, key)) yield* derived.remove(key, undefined);
+  }
+});
+
 /**
  * Removes the `iae-cache/<name>` tags whose hash no checkout has used for `unusedFor` (`markUsed`), and before each
  * what `derived` made for it, unless an image still kept has the same layers. A hash never marked counts as used now.
@@ -123,20 +176,12 @@ const layersOf = (tag: string) =>
  * `derived.remove`. Also sweeps the markers of hashes with no tag (`sweepMarkers`). Runs when a build made `current`, a
  * new hash; concurrent runs of it are harmless.
  */
-const prune = Effect.fnUntraced(function* (
+const pruneUnused = Effect.fnUntraced(function* (
   name: string,
   current: string,
   derived: Derived | undefined,
 ) {
-  const listed = yield* Process.run("docker", [
-    "image",
-    "ls",
-    "--filter",
-    `reference=iae-cache/${name}:*`,
-    "--format",
-    "{{.Tag}}",
-  ]);
-  const hashes = Arr.filter(Str.split(Str.trim(listed), "\n"), Str.isNonEmpty);
+  const hashes = yield* tagsOf(name);
   yield* sweepMarkers(name, hashes);
   const kept: Array<string> = [current];
   const unused: Array<string> = [];
