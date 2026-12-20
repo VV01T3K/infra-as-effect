@@ -1,5 +1,6 @@
 // The switch-over's one-time steps (migration/README.md), each run by the owner.
 //   BAO_ADDR=https://… BAO_TOKEN=… bun migration/main.ts forgejo-secrets [kv/services/forgejo]
+//   bun migration/main.ts forgejo-dump <infra-as-script's forgejo.tar> <directory for the new forgejo.tar>
 import * as BunServices from "@effect/platform-bun/BunServices";
 import * as Arr from "effect/Array";
 import * as Config from "effect/Config";
@@ -10,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Str from "effect/String";
 import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
 import { Credentials } from "../src/providers/OpenBao/Credentials.ts";
+import { convertForgejoDump } from "./ForgejoDump.ts";
 import { copyForgejoSecrets, MigrationError } from "./ForgejoSecrets.ts";
 
 /** The owner's OpenBao login, from the environment as infra-as-script's scripts take it. */
@@ -20,24 +22,38 @@ const credentials = Layer.effect(
   ),
 );
 
-const [step = "", secret = "kv/services/forgejo"] = process.argv.slice(2);
+const [step = "", ...args] = process.argv.slice(2);
 
-const program = Effect.gen(function* () {
-  if (step !== "forgejo-secrets") {
-    return yield* MigrationError.make({ message: `no step "${step}": forgejo-secrets` });
-  }
+const forgejoSecrets = Effect.gen(function* () {
+  const [secret = "kv/services/forgejo"] = args;
   const [mount, ...path] = Str.split(secret, "/");
   yield* copyForgejoSecrets({ mount, path: Arr.join(path, "/") });
   return yield* Console.log(`Forgejo's secrets copied in ${secret}`);
 }).pipe(
+  // An entry point too: only this step needs OpenBao (and BAO_ADDR, BAO_TOKEN).
+  // oxlint-disable-next-line effecttsgo/strict-effect-provide
+  Effect.provide(OpenBaoClient.layer.pipe(Layer.provide([credentials, FetchHttpClient.layer]))),
+);
+
+const forgejoDump = Effect.gen(function* () {
+  const [dump, into] = args;
+  if (dump === undefined || into === undefined) {
+    return yield* MigrationError.make({ message: "forgejo-dump <old forgejo.tar> <directory>" });
+  }
+  yield* convertForgejoDump({ dump, into });
+  return yield* Console.log(`The new Forgejo's backup is in ${into}/forgejo.tar`);
+});
+
+const program = Effect.gen(function* () {
+  if (step === "forgejo-secrets") return yield* forgejoSecrets;
+  if (step === "forgejo-dump") return yield* forgejoDump;
+  return yield* MigrationError.make({
+    message: `no step "${step}": forgejo-secrets, forgejo-dump`,
+  });
+}).pipe(
   // The entry point.
   // oxlint-disable-next-line effecttsgo/strict-effect-provide
-  Effect.provide(
-    OpenBaoClient.layer.pipe(
-      Layer.provide([credentials, FetchHttpClient.layer]),
-      Layer.provideMerge(BunServices.layer),
-    ),
-  ),
+  Effect.provide(BunServices.layer),
 );
 
 await Effect.runPromise(program);
