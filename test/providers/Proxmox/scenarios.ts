@@ -370,7 +370,7 @@ export const scenarios = ({
 
   provider(
     "forbidden",
-    "a guest the token may not read fails the plan loudly; nothing is created, replaced or deleted",
+    "a guest the token may not read fails the plan loudly; nothing is created, replaced or deleted, nor taken over after",
     (stack) =>
       Effect.gen(function* () {
         const env = yield* environment;
@@ -403,7 +403,23 @@ export const scenarios = ({
         expect(kept.pid).toBe(before.pid);
         const settled = yield* stack.plan(guest);
         expect(actions(settled)).toEqual({ guest: "noop", "guest-restart": "noop" });
+
+        // Half-deleted again, and then someone else's guest takes the vmid: the create that redoes the removal is
+        // refused like any other, and leaves their guest alone; the stack's removal deletes nothing of it.
+        yield* env.denyGuest(vmid);
+        yield* Effect.flip(stack.deploy(Effect.void));
+        yield* env.allowAll;
+        yield* destroyOutside(env, vmid);
+        yield* createOutside(env, vmid);
+        const theirs = yield* observed(env, vmid);
+        const taken: unknown = yield* Effect.flip(stack.deploy(guest));
+        expect(taken).toBeInstanceOf(OwnedBySomeoneElse);
+        const untouched = yield* observed(env, vmid);
+        expect(untouched).toEqual(theirs);
         yield* stack.destroy();
+        const left = yield* observed(env, vmid);
+        expect(left).toEqual(theirs);
+        yield* destroyOutside(env, vmid);
         const gone = yield* exists(env, vmid);
         expect(gone).toBe(false);
       }).pipe(

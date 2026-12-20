@@ -196,8 +196,11 @@ export const LxcGuestProvider = Provider.effect(
         const observed = yield* pve.config(guest, { current: false });
         // Our guest always carries the tag: one without it took the vmid after the plan. Only a create, after the
         // engine's adoption gate, takes a guest over: the engine admits an adopted delete-first replacement without
-        // handing over what it found, so a create can't tell an adopted guest from one that came after the plan.
-        if (olds !== undefined && observed !== undefined && !tags(observed).includes(tag)) {
+        // handing over what it found, so a create can't tell an adopted guest from one that came after the plan. A
+        // create that redoes an interrupted removal can: the engine hands over the tagged guest it was removing, with
+        // no adoption gate, so a guest at the vmid without the tag is another one.
+        const ours = olds !== undefined || output?.ownerTag === tag;
+        if (ours && observed !== undefined && !tags(observed).includes(tag)) {
           return yield* new OwnedBySomeoneElse({
             message: `guest ${guest.vmid} on ${guest.node} does not carry this resource's tag: another guest took the vmid after the plan. Plan again.`,
             resourceType: "Proxmox.Lxc",

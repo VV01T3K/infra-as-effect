@@ -109,9 +109,12 @@ record the new reason here.
   refusal broke adoption; the fix belongs in the engine (admit at apply, and pass the admitted observation on).
   The same holds, with no race, for a guest declared at an id another one left with `renamedFrom`: Alchemy skips
   the adoption probe for it, so a guest already at its vmid is taken over at the first deploy. Until the engine
-  probes it, a renamed guest's old id is not used again. After a failed destroy, a `deleting` row also recovers as a
-  create keeping its old attributes without rechecking adoption, so a different guest that took the vmid meanwhile
-  would be treated as ours; that fix belongs in the engine too.
+  probes it, a renamed guest's old id is not used again. After a failed or interrupted destroy, a `deleting` row
+  recovers as a create; Alchemy kept its old attributes without rechecking adoption, so a different guest that took
+  the vmid meanwhile was treated as ours. Fixed in the provider (2026-12-20, owner): that create hands over the
+  guest it was removing, which carried the tag, so a guest at the vmid without it is refused
+  (`test/providers/Proxmox/scenarios.ts`, `forbidden`). Not in the engine: rechecking adoption there also refuses
+  UniFi's own objects, which carry no tag and are known only by the state's id.
 
 ## Proxy
 
