@@ -44,3 +44,25 @@ Each is run by the owner, against the live lab, in this order within the switch-
    `converted/forgejo.tar` then goes into the new backup repository as the new Forgejo's first backup (the next step),
    so the new restore is the only restore. Both files hold Forgejo's secrets and data: delete them afterwards.
    Test: `test/migration/Forgejo.test.ts` (a real dump, made with infra-as-script's command, restored the new way).
+
+3. **The old backups into the new repository**, as each job's newest snapshot, so the new restore brings them back
+   like any other: Forgejo's converted `forgejo.tar` (step 2), and OpenBao's raft snapshot as it is (same seal key;
+   the new restore reads `openbao.snap`, the file infra-as-script's backup holds). After the new backup client and the
+   job are deployed on the job's machine, and before the restore. OpenBao's, on kestrel:
+
+   ```sh
+   set -a; . /etc/infra-backup/restic.env; set +a
+   mkdir -m 700 -p /root/import/openbao
+   restic dump latest openbao.tar --tag openbao | tar -xf - -C /root/import/openbao
+   ```
+
+   Each folder (only the job's files in it) is copied to `/root/import/<job>` on the job's machine, then:
+
+   ```sh
+   bun migration/main.ts backup-import openbao /root/import/openbao   # prints the command
+   ```
+
+   prints the command to run there as root: it backs the folder up through the job's restic wrapper, at the path and
+   with the tag of the job's nightly backup, and lists the job's snapshots. A missing or empty folder fails, nothing
+   written. Delete the folders afterwards (they hold secrets). Not imported: OpenTofu's state and Arcane (retired).
+   Test: `test/migration/BackupImport.test.ts`.
