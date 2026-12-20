@@ -12,12 +12,9 @@ import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
-import * as Order from "effect/Order";
 import * as Predicate from "effect/Predicate";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import * as Record from "effect/Record";
-import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
@@ -207,22 +204,12 @@ export const streamImageTransfer = Effect.fnUntraced(function* (options: {
   });
 }, Effect.scoped);
 
-const envKey = (env: Readonly<Record<string, string>>): string =>
-  Arr.join(
-    Arr.map(
-      Arr.sortWith(Record.toEntries(env), ([k]) => k, Order.String),
-      ([k, v]) => `${k.length}:${k}=${v.length}:${v}`,
-    ),
-    "\0",
-  );
-
 export const LoadedImageProvider = Provider.effect(
   LoadedImage,
   Effect.gen(function* () {
     const docker = yield* Docker;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const bin = yield* Config.String("DOCKER_BIN").pipe(Effect.orElseSucceed(() => "docker"));
-    const validatedEnvs = yield* Ref.make<ReadonlySet<string>>(new Set());
 
     /** The id of the image `ref` names in `context`, or `undefined` if it names none. */
     const idOf = (ref: string, context?: string) =>
@@ -232,24 +219,16 @@ export const LoadedImageProvider = Provider.effect(
       );
 
     /** This computer's engine, as the `default` context names it: a unix socket (rootless Docker's too). */
-    const localEngine = Effect.gen(function* () {
-      const env = yield* DockerEnvironment;
-      const key = envKey(env);
-      const validated = yield* Ref.get(validatedEnvs);
-      if (validated.has(key)) return undefined;
-      const { stdout } = yield* docker.run([
-        "context",
-        "inspect",
-        local,
-        "--format",
-        "{{.Endpoints.docker.Host}}",
-      ]);
-      const host = Str.trim(stdout);
-      if (!Str.startsWith("unix://")(host)) {
-        return yield* SourceNotLocal.make({ host });
-      }
-      return yield* Ref.update(validatedEnvs, (set) => new Set([...set, key]));
-    });
+    const localEngine = docker
+      .run(["context", "inspect", local, "--format", "{{.Endpoints.docker.Host}}"])
+      .pipe(
+        Effect.flatMap(({ stdout }) => {
+          const host = Str.trim(stdout);
+          return Str.startsWith("unix://")(host)
+            ? Effect.void
+            : Effect.fail(SourceNotLocal.make({ host }));
+        }),
+      );
 
     /** The id of the source image here; fails if there is none. */
     const sourceIdOf = (image: LoadedImageProps["image"]) =>

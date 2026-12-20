@@ -1,5 +1,8 @@
 // OpenBao keeps the fields a write leaves out, so every role-like write sends every field (a prop left out as
 // OpenBao's default), and every plan compares all of them.
+import { Unowned } from "alchemy/AdoptPolicy";
+import { type Diff, isResolved } from "alchemy/Diff";
+import type { Input } from "alchemy/Input";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -8,6 +11,7 @@ import * as Predicate from "effect/Predicate";
 import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import { moved } from "../../lib/Moved.ts";
 import { type Json, OpenBaoClient } from "./Client.ts";
 import { InvalidOpenBaoProps } from "./Errors.ts";
 
@@ -160,3 +164,103 @@ export const makeFields = Effect.gen(function* () {
     remove: (path: string, noun: string) => bao.remove(path, `deleting ${noun}`),
   };
 });
+
+export interface RoleAttributes {
+  mount: string;
+  name: string;
+}
+
+export interface DesiredRole {
+  readonly mount: string;
+  readonly name: string;
+  readonly body: Json;
+}
+
+/** Builds the `list`/`read`/`diff`/`reconcile`/`delete` lifecycle for a role stored as a flat set of fields. */
+export const makeRoleProvider = <P extends RoleAttributes, E>({
+  roleAt,
+  roleNoun,
+  desiredRole,
+}: {
+  readonly roleAt: (mount: string, name: string) => string;
+  readonly roleNoun: (mount: string, name: string) => string;
+  readonly desiredRole: (props: P) => Effect.Effect<DesiredRole, E>;
+}) =>
+  Effect.gen(function* () {
+    const fields = yield* makeFields;
+
+    return {
+      list: () => Effect.succeed([]),
+
+      read: Effect.fn(function* ({
+        olds,
+        output,
+      }: {
+        readonly olds: RoleAttributes;
+        readonly output: RoleAttributes | undefined;
+      }) {
+        const { mount, name } = output ?? olds;
+        const found = yield* fields.observe(roleAt(mount, name), roleNoun(mount, name));
+        if (found === undefined) return undefined;
+        const attributes: RoleAttributes = { mount, name };
+        return output !== undefined ? attributes : Unowned(attributes);
+      }),
+
+      diff: Effect.fn(function* ({
+        olds,
+        news,
+        output,
+      }: {
+        readonly olds: P;
+        readonly news: Input<P>;
+        readonly output: RoleAttributes | undefined;
+      }) {
+        const before = output ?? olds;
+        if (!isResolved(news)) {
+          return moved({ news, before, keys: ["mount", "name"] })
+            ? ({ action: "replace" } satisfies Diff)
+            : undefined;
+        }
+        const want = yield* desiredRole(news);
+        if (want.mount !== before.mount || want.name !== before.name) {
+          return { action: "replace" } satisfies Diff;
+        }
+        const found = yield* fields.observe(
+          roleAt(want.mount, want.name),
+          roleNoun(want.mount, want.name),
+        );
+        return found === undefined || changedFields({ want: want.body, have: found }).length > 0
+          ? ({ action: "update", stables: ["mount", "name"] } satisfies Diff)
+          : ({ action: "noop", stables: ["mount", "name"] } satisfies Diff);
+      }),
+
+      reconcile: Effect.fn(function* ({
+        news,
+        session,
+      }: {
+        readonly news: P;
+        readonly session: { readonly note: (message: string) => Effect.Effect<void> };
+      }) {
+        const want = yield* desiredRole(news);
+        const path = roleAt(want.mount, want.name);
+        const found = yield* fields.observe(path, roleNoun(want.mount, want.name));
+        const changed =
+          found === undefined ? ["(all)"] : changedFields({ want: want.body, have: found });
+        if (changed.length > 0) {
+          yield* session.note(
+            `writing ${roleNoun(want.mount, want.name)}: ${Arr.join(changed, ", ")}`,
+          );
+          yield* fields.write(path, roleNoun(want.mount, want.name), want.body);
+        }
+        const attributes: RoleAttributes = { mount: want.mount, name: want.name };
+        return attributes;
+      }),
+
+      delete: Effect.fn(function* ({ output }: { readonly output: RoleAttributes }) {
+        yield* fields.remove(
+          roleAt(output.mount, output.name),
+          roleNoun(output.mount, output.name),
+        );
+      }),
+    };
+  });

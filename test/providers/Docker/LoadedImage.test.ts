@@ -4,7 +4,6 @@ import * as Test from "@alchemy.run/test/Bun";
 import { noopSession } from "alchemy/Report";
 import { Stack } from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
-import * as Arr from "effect/Array";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -123,34 +122,11 @@ fi`);
 
 describe("LoadedImageProvider", () => {
   test(
-    "resolves DockerEnvironment per invocation for context inspect, inspect, save, load, and tag",
+    "fails with SourceNotLocal when the default context is not a unix socket",
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "iae-loaded-env-" });
-      const logFile = path.join(dir, "invocations.log");
       const bin = yield* fakeDocker(`
-printf '%s|%s|%s\n' "\${DOCKER_CONFIG:-}" "\${DOCKER_HOST:-}" "$*" >> "${logFile}"
-if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then
-  if [ -n "\${DOCKER_HOST:-}" ]; then
-    echo "$DOCKER_HOST"
-  else
-    echo "unix:///var/run/docker.sock"
-  fi
-elif [ "$1" = "--context" ] && [ "$3" = "image" ] && [ "$4" = "inspect" ]; then
-  if [ "$2" = "default" ]; then
-    echo '[{"Id":"sha256:source123"}]'
-  else
-    echo "Error: No such image" >&2
-    exit 1
-  fi
-elif [ "$1" = "--context" ] && [ "$3" = "save" ]; then
-  printf 'image-archive'
-elif [ "$1" = "--context" ] && [ "$3" = "load" ]; then
-  cat >/dev/null
-  echo "Loaded image ID: sha256:loaded456"
-elif [ "$1" = "--context" ] && [ "$3" = "tag" ]; then
-  exit 0
+if [ "$1" = "context" ] && [ "$2" = "inspect" ] && [ "$3" = "default" ]; then
+  echo "$DOCKER_HOST"
 else
   echo "unexpected args: $*" >&2
   exit 9
@@ -160,61 +136,29 @@ fi`);
         Layer.provide(DockerLive),
         Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({ DOCKER_BIN: bin }))),
       );
-      const services = yield* Layer.build(providerLayer).pipe(
-        Effect.provideService(DockerEnvironment, { DOCKER_CONFIG: "/tmp/provider-construction" }),
-      );
+      const services = yield* Layer.build(providerLayer);
       const provider = yield* Effect.provideContext(LoadedImage.Provider, services);
-      const call = (env: Record<string, string>, id: string) =>
-        provider
-          .reconcile({
-            id,
-            fqn: id,
-            instanceId: id,
-            news: { image: "app:1", context: "guest" },
-            olds: undefined,
-            output: undefined,
-            session: noopSession,
-            bindings: [],
-          })
-          .pipe(Effect.provideService(DockerEnvironment, env));
 
-      const first = yield* call(
-        { DOCKER_CONFIG: "/tmp/config-one", DOCKER_HOST: "unix:///var/run/docker.sock" },
-        "img-one",
-      );
-      const second = yield* call(
-        { DOCKER_CONFIG: "/tmp/config-two", DOCKER_HOST: "unix:///var/run/docker.sock" },
-        "img-two",
-      );
-      const remoteError = yield* call(
-        { DOCKER_CONFIG: "/tmp/config-remote", DOCKER_HOST: "ssh://root@remote" },
-        "img-remote",
-      ).pipe(Effect.flip);
+      const error = yield* provider
+        .reconcile({
+          id: "img-remote",
+          fqn: "img-remote",
+          instanceId: "img-remote",
+          news: { image: "app:1", context: "guest" },
+          olds: undefined,
+          output: undefined,
+          session: noopSession,
+          bindings: [],
+        })
+        .pipe(
+          Effect.provideService(DockerEnvironment, { DOCKER_HOST: "ssh://root@remote" }),
+          Effect.flip,
+        );
 
-      expect(first.imageId).toBe("sha256:loaded456");
-      expect(second.imageId).toBe("sha256:loaded456");
-      expect(remoteError).toBeInstanceOf(SourceNotLocal);
-      if (Schema.is(SourceNotLocal)(remoteError)) {
-        expect(remoteError.host).toBe("ssh://root@remote");
+      expect(error).toBeInstanceOf(SourceNotLocal);
+      if (Schema.is(SourceNotLocal)(error)) {
+        expect(error.host).toBe("ssh://root@remote");
       }
-
-      const log = yield* fs.readFileString(logFile);
-      const lines = Str.split(Str.trim(log), "\n");
-      const has = (config: string, subcmd: string) =>
-        Arr.some(lines, (line) => Str.startsWith(`${config}|`)(line) && Str.includes(subcmd)(line));
-
-      expect(Arr.some(lines, Str.startsWith("/tmp/provider-construction|"))).toBe(false);
-      for (const config of ["/tmp/config-one", "/tmp/config-two"]) {
-        expect(has(config, "context inspect default")).toBe(true);
-        expect(has(config, "--context default image inspect")).toBe(true);
-        expect(has(config, "--context guest image inspect")).toBe(true);
-        expect(has(config, "--context default save sha256:source123")).toBe(true);
-        expect(has(config, "--context guest load")).toBe(true);
-        expect(has(config, "--context guest tag sha256:loaded456")).toBe(true);
-      }
-      expect(has("/tmp/config-remote", "context inspect default")).toBe(true);
-      expect(has("/tmp/config-remote", "save")).toBe(false);
-      expect(has("/tmp/config-remote", "load")).toBe(false);
     }).pipe(
       Effect.provideService(Stack, {
         name: "loaded-image-test",

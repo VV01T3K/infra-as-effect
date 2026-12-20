@@ -1,14 +1,11 @@
-import { Unowned } from "alchemy/AdoptPolicy";
-import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
-import { moved } from "../../lib/Moved.ts";
 import type { Json } from "./Client.ts";
 import { InvalidOpenBaoProps } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
-import { changedFields, checkName, checkSeconds, makeFields } from "./Role.ts";
+import { checkName, checkSeconds, makeRoleProvider } from "./Role.ts";
 
 export interface SshRoleProps {
   /** The SSH engine's path. Changing it replaces the role. */
@@ -148,67 +145,11 @@ const desiredRole = Effect.fnUntraced(function* (props: SshRoleProps) {
   return { mount, name, body };
 });
 
-const roleAt = (mount: string, name: string) => `${mount}/roles/${name}`;
-const roleNoun = (mount: string, name: string) => `SSH role ${mount}/${name}`;
-
 export const SshRoleProvider = Provider.effect(
   SshRole,
-  Effect.gen(function* () {
-    const fields = yield* makeFields;
-
-    return SshRole.Provider.of({
-      list: () => Effect.succeed([]),
-
-      read: Effect.fn(function* ({ olds, output }) {
-        const { mount, name } = output ?? olds;
-        const found = yield* fields.observe(roleAt(mount, name), roleNoun(mount, name));
-        if (found === undefined) return undefined;
-        const attributes: SshRoleAttributes = { mount, name };
-        return output !== undefined ? attributes : Unowned(attributes);
-      }),
-
-      diff: Effect.fn(function* ({ olds, news, output }) {
-        const before = output ?? olds;
-        if (!isResolved(news)) {
-          return moved({ news, before, keys: ["mount", "name"] })
-            ? ({ action: "replace" } as const)
-            : undefined;
-        }
-        const want = yield* desiredRole(news);
-        if (want.mount !== before.mount || want.name !== before.name) {
-          return { action: "replace" } as const;
-        }
-        const found = yield* fields.observe(
-          roleAt(want.mount, want.name),
-          roleNoun(want.mount, want.name),
-        );
-        return found === undefined || changedFields({ want: want.body, have: found }).length > 0
-          ? ({ action: "update", stables: ["mount", "name"] } as const)
-          : ({ action: "noop", stables: ["mount", "name"] } as const);
-      }),
-
-      reconcile: Effect.fn(function* ({ news, session }) {
-        const want = yield* desiredRole(news);
-        const path = roleAt(want.mount, want.name);
-        const found = yield* fields.observe(path, roleNoun(want.mount, want.name));
-        const changed =
-          found === undefined ? ["(all)"] : changedFields({ want: want.body, have: found });
-        if (changed.length > 0) {
-          yield* session.note(
-            `writing ${roleNoun(want.mount, want.name)}: ${Arr.join(changed, ", ")}`,
-          );
-          yield* fields.write(path, roleNoun(want.mount, want.name), want.body);
-        }
-        const attributes: SshRoleAttributes = { mount: want.mount, name: want.name };
-        return attributes;
-      }),
-
-      delete: Effect.fn(function* ({ output }) {
-        yield* fields.remove(
-          roleAt(output.mount, output.name),
-          roleNoun(output.mount, output.name),
-        );
-      }),
-    });
-  }),
+  makeRoleProvider({
+    roleAt: (mount, name) => `${mount}/roles/${name}`,
+    roleNoun: (mount, name) => `SSH role ${mount}/${name}`,
+    desiredRole,
+  }).pipe(Effect.map((provider) => SshRole.Provider.of(provider))),
 );
