@@ -70,8 +70,8 @@ dependencies changed); the full check still runs before every PR and merge.
 - The check stage (`test/fixtures/ProxmoxVe.ts`) needs `/dev/kvm` and Docker. The first run on a computer installs Proxmox
   VE into a Docker volume (minutes); later runs resume its snapshot in seconds. A changed `images/check-pve` installs
   again into a new volume, and a changed `images/check-pkg-mirror` starts a new shared Squid mirror container, network
-  and cache volume (up to 2 GiB each); old ones stay until removed (`docker ps -a --filter label=infra-as-effect-check`,
-  `docker network ls --filter label=infra-as-effect-check`, `docker volume ls --filter label=infra-as-effect-check`).
+  and cache volume (up to 2 GiB each). Building a new hash of any `iae-cache/*` image removes the hashes no run has used
+  for 24 hours, with their volumes and mirrors, unless a container still uses them (`DockerImage.buildOnce`).
 - Stack tests use `Test.make` from `@alchemy.run/test/Bun`: deploy in `beforeAll`, destroy in `afterAll`
   (`test/smoke.test.ts`).
 

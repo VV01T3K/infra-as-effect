@@ -3,6 +3,7 @@
 import * as os from "node:os";
 import { fileURLToPath } from "node:url";
 import * as Docker from "@alchemy.run/docker";
+import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -110,7 +111,7 @@ const mirrorImageDirectory = fileURLToPath(
   new URL("../../images/check-pkg-mirror", import.meta.url),
 );
 const prefix = "infra-as-effect-check";
-/** On every volume the stage makes, to find (and prune) them: old caches are left behind. */
+/** On every volume and container the stage and the mirror make, to find them. */
 const label = prefix;
 /** Shared by every run and worktree: downloaded ISOs, named by their SHA-256. */
 const isoVolume = `${prefix}-iso`;
@@ -204,6 +205,81 @@ export const waitForMirror = Effect.fn("Check.waitForMirror")(function* (
   );
 });
 
+/** The first 16 hex digits of the SHA-256 of an image's layers (`DockerImage.layers`) and then `extra`. */
+const layersHash = (layers: string, extra: string) =>
+  Function.pipe(
+    new Bun.CryptoHasher("sha256").update(layers).update(extra).digest("hex"),
+    Str.slice(0, 16),
+  );
+
+/** The mirror's resources for the content hash `hash`: container and network share the name. */
+const mirrorNames = (hash: string) => ({
+  name: `${prefix}-pkg-mirror-${hash}`,
+  cacheVolume: `${prefix}-pkg-cache-${hash}`,
+});
+
+const mirrorLock = Effect.fnUntraced(function* (hash: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const lockDirectory = path.join(os.tmpdir(), "iae-build-locks");
+  yield* fs.makeDirectory(lockDirectory, { recursive: true });
+  return path.join(lockDirectory, `check-pkg-mirror-${hash}.lock`);
+});
+
+// Leaves the mirror alone while any other container is on its network (a stage still uses it), or when its network
+// can't be read. Docker refuses to remove a volume a container uses; that one stays.
+const removeMirrorScript = `set -eu
+name=$1; vol=$2
+attached=$(docker network inspect --format '{{range .Containers}}{{.Name}} {{end}}' "$name") || exit 0
+for container in $attached; do
+  [ "$container" = "$name" ] || exit 0
+done
+docker rm --force --volumes "$name" >/dev/null 2>&1 || true
+docker network rm "$name" >/dev/null 2>&1 || true
+docker volume rm "$vol" >/dev/null 2>&1 || true`;
+
+const mirrorNamePrefix = `${prefix}-pkg-mirror-`;
+
+/**
+ * The mirrors a `check-pkg-mirror` image ran, removed when that image's tag is pruned: the one of its key, and those
+ * it ran under earlier run options, which are in the key too, found by their image.
+ */
+const mirrorDerived: DockerImage.Derived = {
+  key: (layers) => layersHash(layers, "\0net.ipv6.conf.all.disable_ipv6=1\0oom-score-adj=1000"),
+  remove: (key, image) =>
+    Effect.gen(function* () {
+      const listed = yield* Process.run("docker", [
+        "container",
+        "ls",
+        "--all",
+        "--filter",
+        `label=${label}`,
+        "--filter",
+        `ancestor=${image}`,
+        "--format",
+        "{{.Names}}",
+      ]);
+      const ran = Arr.map(
+        Arr.filter(Str.split(Str.trim(listed), "\n"), Str.startsWith(mirrorNamePrefix)),
+        Str.slice(mirrorNamePrefix.length),
+      );
+      for (const hash of Arr.dedupe([key, ...ran])) {
+        const { name, cacheVolume } = mirrorNames(hash);
+        // Under the lock `ensureMirror` holds while it starts this mirror.
+        const lock = yield* mirrorLock(hash);
+        yield* Process.run("flock", [
+          lock,
+          "sh",
+          "-ec",
+          removeMirrorScript,
+          "_",
+          name,
+          cacheVolume,
+        ]);
+      }
+    }),
+};
+
 /**
  * Ensures the single shared Squid caching package mirror for this image content is running and accepting
  * connections on both 3128 (forward proxy for apt) and 3129 (Alpine apk accelerator). One container per image hash
@@ -212,35 +288,18 @@ export const waitForMirror = Effect.fn("Check.waitForMirror")(function* (
  */
 export const ensureMirror = Effect.fn("Check.ensureMirror")(
   function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
     const image = yield* DockerImage.buildOnce({
       name: "check-pkg-mirror",
       directory: mirrorImageDirectory,
+      derived: mirrorDerived,
     });
-    const layers = yield* docker([
-      "image",
-      "inspect",
-      "--format",
-      "{{json .RootFS.Layers}}",
-      image,
-    ]);
-    const hash = Function.pipe(
-      new Bun.CryptoHasher("sha256")
-        .update(layers)
-        .update("\0net.ipv6.conf.all.disable_ipv6=1\0oom-score-adj=1000")
-        .digest("hex"),
-      Str.slice(0, 16),
-    );
-    const name = `${prefix}-pkg-mirror-${hash}`;
+    const imageLayers = yield* DockerImage.layers(image);
+    const hash = mirrorDerived.key(imageLayers);
+    const { name, cacheVolume } = mirrorNames(hash);
     const network = name;
-    const cacheVolume = `${prefix}-pkg-cache-${hash}`;
-
-    const lockDirectory = path.join(os.tmpdir(), "iae-build-locks");
-    yield* fs.makeDirectory(lockDirectory, { recursive: true });
-    const lockFile = path.join(lockDirectory, `check-pkg-mirror-${hash}.lock`);
+    const lock = yield* mirrorLock(hash);
     yield* Process.run("flock", [
-      lockFile,
+      lock,
       "sh",
       "-ec",
       ensureMirrorScript,
@@ -338,6 +397,17 @@ const containerPrefix = (name: string) =>
 const seconds = (since: number) => `${((performance.now() - since) / 1000).toFixed(1)} s`;
 
 /**
+ * The install and memory snapshot of a check-pve image, in a volume per image content. Not the image ID: each build
+ * gets a new one even when every layer is cached. The layers change with the Dockerfile, the scripts, the ISO pin, and
+ * packages installed again. An unused image's volume goes when its tag is pruned, unless a container still uses it:
+ * Docker refuses that.
+ */
+const snapshotDerived: DockerImage.Derived = {
+  key: (layers) => `${prefix}-pve-${layersHash(layers, "")}`,
+  remove: (volume) => Effect.asVoid(Process.exec("docker", ["volume", "rm", volume])),
+};
+
+/**
  * Makes sure the image's cache volume holds a complete install and memory snapshot: the first run on a computer
  * builds it (minutes), later runs find it at once, and concurrent runs wait for the one building it (`check-pve
  * build` holds a lock in the volume). Returns the image and its cache volume.
@@ -352,20 +422,10 @@ const prepare = Effect.fn("Check.prepare")(
         PVE_ISO_FILE: proxmoxIso.file,
         PVE_ISO_SHA256: proxmoxIso.sha256,
       },
+      derived: snapshotDerived,
     });
-    // One cache per image content. Not the image ID: each build gets a new one even when every layer is cached. The
-    // layers change with the Dockerfile, the scripts, the ISO pin, and packages installed again.
-    const layers = yield* docker([
-      "image",
-      "inspect",
-      "--format",
-      "{{json .RootFS.Layers}}",
-      image,
-    ]);
-    const cacheVolume = `${prefix}-pve-${Function.pipe(
-      new Bun.CryptoHasher("sha256").update(layers).digest("hex"),
-      Str.slice(0, 16),
-    )}`;
+    const imageLayers = yield* DockerImage.layers(image);
+    const cacheVolume = snapshotDerived.key(imageLayers);
 
     // Open the build stack before checking `ready` so a killed run that died after publishing `ready` still gets its
     // leftover builder container and volume references cleaned up on the next run.

@@ -1,11 +1,15 @@
 // Content-addressed Docker image builds shared across parallel workers and checkouts on one engine.
 import * as os from "node:os";
 import * as Arr from "effect/Array";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Record from "effect/Record";
 import * as Str from "effect/String";
 import * as Owner from "./Owner.ts";
@@ -18,7 +22,174 @@ export interface BuildOnceOptions {
   readonly directory: string;
   /** `--build-arg` pairs included in the cache key. */
   readonly buildArgs?: Readonly<Record<string, string>>;
+  /** What else an image's content owns on this engine (a cache volume, a container), pruned with its tag. */
+  readonly derived?: Derived;
 }
+
+/**
+ * Resources made for an image, named by `key` of its layers (`layers`). When the image's tag is pruned,
+ * `remove(key, image)` removes them, unless a kept image has the same key (two builds can share every layer); `image`
+ * is the tag, still there, to also find what it made under an earlier key. `remove` leaves alone what a container
+ * still uses (Docker's own refusal is the guard) and what is gone already.
+ */
+export interface Derived {
+  readonly key: (layers: string) => string;
+  readonly remove: (
+    key: string,
+    image: string,
+  ) => Effect.Effect<
+    void,
+    Process.CommandError | PlatformError.PlatformError,
+    ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+  >;
+}
+
+/** `image`'s layers, as JSON: its content, whatever its ID. */
+export const layers = (image: string) =>
+  Effect.map(
+    Process.run("docker", ["image", "inspect", "--format", "{{json .RootFS.Layers}}", image]),
+    Str.trim,
+  );
+
+/** Where builds take their locks. */
+const lockDirectory = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = path.join(os.tmpdir(), "iae-build-locks");
+  yield* fs.makeDirectory(directory, { recursive: true });
+  return directory;
+});
+
+/**
+ * Where each hash's last use is marked, `<name>-<hash>.used` and its mtime: shared by every checkout of this user,
+ * and kept across reboots, which clear the temporary directory.
+ */
+const markerDirectory = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = path.join(os.homedir(), ".cache", "infra-as-effect", "image-use");
+  yield* fs.makeDirectory(directory, { recursive: true });
+  return directory;
+});
+
+const markerFile = Effect.fnUntraced(function* (name: string, hash: string) {
+  const path = yield* Path.Path;
+  const directory = yield* markerDirectory;
+  return path.join(directory, `${name}-${hash}.used`);
+});
+
+/** When `marker` was last touched; none when it isn't there. */
+const lastUse = Effect.fnUntraced(function* (marker: string) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* Effect.map(fs.stat(marker), (info) => info.mtime).pipe(
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(Option.none<Date>())),
+  );
+});
+
+/** Marks `name`'s `hash` used now, whichever checkout uses it. */
+const markUsed = Effect.fnUntraced(function* (name: string, hash: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const marker = yield* markerFile(name, hash);
+  // Opening with truncation sets the mtime, also of an existing marker.
+  yield* fs.writeFile(marker, new Uint8Array());
+});
+
+/** A hash unused this long is pruned when its name's next new hash is built. */
+const unusedFor = Duration.hours(24);
+
+/** Whether no checkout has used `name`'s `hash` for `unusedFor`. A hash never marked is marked now: it counts as used. */
+const isUnused = Effect.fnUntraced(function* (name: string, hash: string) {
+  const now = yield* Clock.currentTimeMillis;
+  const marker = yield* markerFile(name, hash);
+  const used = yield* lastUse(marker);
+  if (Option.isNone(used)) {
+    yield* markUsed(name, hash);
+    return false;
+  }
+  return now - used.value.getTime() >= Duration.toMillis(unusedFor);
+});
+
+/** `tag`'s layers; none once another run's prune removed it. */
+const layersOf = (tag: string) =>
+  Effect.map(
+    Process.exec("docker", ["image", "inspect", "--format", "{{json .RootFS.Layers}}", tag]),
+    (output) => (output.exitCode === 0 ? [Str.trim(output.stdout)] : []),
+  );
+
+/**
+ * Removes the `iae-cache/<name>` tags whose hash no checkout has used for `unusedFor` (`markUsed`), and before each
+ * what `derived` made for it, unless an image still kept has the same layers. A hash never marked counts as used now.
+ * Only through Docker's guards: a non-forced `image rm`, which refuses an image any container uses, and
+ * `derived.remove`. Also sweeps the markers of hashes with no tag (`sweepMarkers`). Runs when a build made `current`, a
+ * new hash; concurrent runs of it are harmless.
+ */
+const prune = Effect.fnUntraced(function* (
+  name: string,
+  current: string,
+  derived: Derived | undefined,
+) {
+  const listed = yield* Process.run("docker", [
+    "image",
+    "ls",
+    "--filter",
+    `reference=iae-cache/${name}:*`,
+    "--format",
+    "{{.Tag}}",
+  ]);
+  const hashes = Arr.filter(Str.split(Str.trim(listed), "\n"), Str.isNonEmpty);
+  yield* sweepMarkers(name, hashes);
+  const kept: Array<string> = [current];
+  const unused: Array<string> = [];
+  for (const hash of hashes) {
+    const tag = `iae-cache/${name}:${hash}`;
+    if (tag === current) continue;
+    if (yield* isUnused(name, hash)) unused.push(hash);
+    else kept.push(tag);
+  }
+  if (unused.length === 0) return;
+  const keptLayers = yield* Effect.forEach(kept, layersOf, { concurrency: 1 });
+  // A kept image that can't be read would leave what it shares unprotected: prune on the next build instead.
+  if (Arr.some(keptLayers, (found) => found.length === 0)) return;
+  const keys = Arr.map(Arr.flatten(keptLayers), (content) => derived?.key(content));
+  for (const hash of unused) {
+    const tag = `iae-cache/${name}:${hash}`;
+    // Gone (another run pruned it) or unreadable: what it shares can't be told, as for a kept image above.
+    const [content] = yield* layersOf(tag);
+    if (content === undefined) return;
+    const key = derived?.key(content);
+    // Read again: a checkout may have used it since, while earlier hashes were removed. Then it is kept, and so is
+    // what it shares with the hashes still to come.
+    if (!(yield* isUnused(name, hash))) {
+      keys.push(key);
+      continue;
+    }
+    if (derived !== undefined && key !== undefined && !Arr.contains(keys, key)) {
+      yield* derived.remove(key, tag);
+    }
+    yield* Process.exec("docker", ["image", "rm", tag]);
+  }
+});
+
+/**
+ * Removes `name`'s markers of hashes with no tag (pruned, removed by hand, or a build that failed) once they are
+ * unused too: a build marks its hash before it tags it.
+ */
+const sweepMarkers = Effect.fnUntraced(function* (name: string, tagged: ReadonlyArray<string>) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const now = yield* Clock.currentTimeMillis;
+  const directory = yield* markerDirectory;
+  const pattern = new RegExp(`^${RegExp.escape(name)}-([0-9a-f]+)\\.used$`);
+  for (const file of yield* fs.readDirectory(directory)) {
+    const hash = pattern.exec(file)?.[1];
+    if (hash === undefined || Arr.contains(tagged, hash)) continue;
+    const marker = path.join(directory, file);
+    const used = yield* lastUse(marker);
+    if (Option.isSome(used) && now - used.value.getTime() >= Duration.toMillis(unusedFor)) {
+      yield* fs.remove(marker, { force: true });
+    }
+  }
+});
 
 const textEncoder = new TextEncoder();
 
@@ -110,8 +281,21 @@ const snapshotAndHash = Effect.fnUntraced(function* (
   return finishHash(hasher, buildArgs);
 });
 
+// Prints the image ID, then `built` when this call built it: only the builder prunes, not every worker that waited.
 const lockedBuildScript =
-  'docker image inspect --format "{{.Id}}" "$1" 2>/dev/null || { tag=$1; shift; docker build --quiet --tag "$tag" "$@"; }';
+  'docker image inspect --format "{{.Id}}" "$1" 2>/dev/null || { tag=$1; shift; docker build --quiet --tag "$tag" "$@"; echo built; }';
+
+/** The locked build's image ID, pruning the name's unused hashes when this call built it. */
+const afterBuild = Effect.fnUntraced(function* (
+  output: string,
+  name: string,
+  tag: string,
+  derived: Derived | undefined,
+) {
+  const [id, built] = Str.split(Str.trim(output), "\n");
+  if (built === "built") yield* prune(name, tag, derived);
+  return id;
+});
 
 /**
  * Builds an inline `Dockerfile` once per content hash across parallel workers and returns its image ID.
@@ -120,27 +304,26 @@ export const buildInlineOnce = Effect.fn("DockerImage.buildInlineOnce")(function
   readonly name: string;
   readonly dockerfile: string;
 }) {
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hash = Str.slice(
     0,
     16,
   )(new Bun.CryptoHasher("sha256").update(options.dockerfile).digest("hex"));
   const tag = `iae-cache/${options.name}:${hash}`;
+  yield* markUsed(options.name, hash);
 
   const found = yield* Process.exec("docker", ["image", "inspect", "--format", "{{.Id}}", tag]);
   const existing = Str.trim(found.stdout);
   if (found.exitCode === 0 && existing !== "") return existing;
 
-  const lockDirectory = path.join(os.tmpdir(), "iae-build-locks");
-  yield* fs.makeDirectory(lockDirectory, { recursive: true });
-  const lockFile = path.join(lockDirectory, `${options.name}-${hash}.lock`);
+  const locks = yield* lockDirectory;
+  const lockFile = path.join(locks, `${options.name}-${hash}.lock`);
   const built = yield* Process.run(
     "flock",
     [lockFile, "sh", "-ec", lockedBuildScript, "_", tag, "-"],
     { stdin: options.dockerfile },
   );
-  return Str.trim(built);
+  return yield* afterBuild(built, options.name, tag, undefined);
 });
 
 /** Pulls a digest-pinned image only when it is not already present in this computer's Docker. */
@@ -168,7 +351,9 @@ export const ensurePulled = Effect.fn("DockerImage.ensurePulled")(function* (ref
  * Builds `options.directory` once per content hash across parallel workers and returns its image ID.
  * Cached hits skip BuildKit with a single `docker image inspect`; misses copy and hash the context
  * into a private temporary directory in one pass so concurrent edits cannot publish an edited build
- * under a stale hash, then serialize on a lock file so concurrent workers build once and share the ID.
+ * under a stale hash, then serialize on a lock file so concurrent workers build once and share the ID. Every call
+ * marks its hash used; the call that builds a new hash prunes the name's unused ones, and what `options.derived` made
+ * for them (`prune`).
  */
 export const buildOnce = Effect.fn("DockerImage.buildOnce")(function* (options: BuildOnceOptions) {
   const fs = yield* FileSystem.FileSystem;
@@ -176,6 +361,7 @@ export const buildOnce = Effect.fn("DockerImage.buildOnce")(function* (options: 
   const buildArgs = options.buildArgs ?? {};
   const fastHash = yield* contentHash(options.directory, buildArgs);
   const fastTag = `iae-cache/${options.name}:${fastHash}`;
+  yield* markUsed(options.name, fastHash);
 
   const found = yield* Process.exec("docker", ["image", "inspect", "--format", "{{.Id}}", fastTag]);
   const existing = Str.trim(found.stdout);
@@ -188,10 +374,11 @@ export const buildOnce = Effect.fn("DockerImage.buildOnce")(function* (options: 
   });
   const hash = yield* snapshotAndHash(options.directory, snapshot, buildArgs);
   const tag = `iae-cache/${options.name}:${hash}`;
+  // The snapshot's hash differs from the first only when the directory changed meanwhile.
+  if (hash !== fastHash) yield* markUsed(options.name, hash);
 
-  const lockDirectory = path.join(os.tmpdir(), "iae-build-locks");
-  yield* fs.makeDirectory(lockDirectory, { recursive: true });
-  const lockFile = path.join(lockDirectory, `${options.name}-${hash}.lock`);
+  const locks = yield* lockDirectory;
+  const lockFile = path.join(locks, `${options.name}-${hash}.lock`);
   const sortedKeys = Arr.sort(Record.keys(buildArgs), Order.String);
   const argFlags = Arr.flatMap(sortedKeys, (key: string) => [
     "--build-arg",
@@ -207,5 +394,5 @@ export const buildOnce = Effect.fn("DockerImage.buildOnce")(function* (options: 
     ...argFlags,
     snapshot,
   ]);
-  return Str.trim(built);
+  return yield* afterBuild(built, options.name, tag, options.derived);
 }, Effect.scoped);
