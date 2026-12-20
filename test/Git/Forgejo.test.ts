@@ -512,7 +512,7 @@ test.provider(
 
       // Up, at its own address with its own certificate, the administrator's password OpenBao's.
       const version = yield* api(f, asAdmin(password), "version");
-      expect(version).toContain("17.0.3");
+      expect(version).toContain("17.0.4");
       const fromBao = yield* f.bao.client.read(
         "secret/data/services/forgejo",
         "reading Forgejo's secrets",

@@ -8,7 +8,7 @@ import { type PinnedImage, pinnedImage, secretFiles, type Target } from "../Targ
 
 export const cloudflaredImage: PinnedImage = {
   name: "docker.io/cloudflare/cloudflared",
-  tag: "2026.12.1@sha256:f982e967f083fdb1c6da08954f21e839e117c269f914ec84bfb364f944788cc7",
+  tag: "2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4",
 };
 
 export interface CloudflaredProps {

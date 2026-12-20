@@ -17,7 +17,7 @@ import { directory, type PinnedImage, pinnedImage, secretFiles, type Target } fr
 /** Traefik's own image: the apps' proxy needs no plugin. */
 export const appsProxyImage: PinnedImage = {
   name: "docker.io/library/traefik",
-  tag: "v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267",
+  tag: "v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09",
 };
 
 export interface AppsProxyTls {
