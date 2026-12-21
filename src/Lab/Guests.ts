@@ -24,21 +24,30 @@ export interface LabGuest {
   readonly cores?: number;
   /** Runs Docker: an Alpine guest with nesting and the cgroup delegation (`Guests.dockerHost`). */
   readonly docker?: boolean;
+  /** MiB of swap; none: Proxmox VE's default. */
+  readonly swap?: number;
+  /** Its network, when not the lab's (`LabGuestsProps.network`): another VLAN, say. */
+  readonly network?: LabNetwork;
   readonly bindMounts?: ReadonlyArray<Proxmox.BindMount>;
   readonly devices?: ReadonlyArray<Proxmox.Device>;
+}
+
+/** A network guests sit on: a bridge of their machine, maybe tagged with a VLAN. */
+export interface LabNetwork {
+  readonly bridge: string;
+  /** VLAN tag on the bridge; none: untagged. */
+  readonly vlan?: number;
+  /** Prefix length of the network, e.g. 24. */
+  readonly prefix: number;
+  readonly gateway: string;
 }
 
 export interface LabGuestsProps<Name extends string> {
   /** The Proxmox node, as its API names it, and as SSH names the machine. */
   readonly node: string;
   readonly templates: { readonly alpine: string; readonly debian: string };
-  readonly network: {
-    readonly bridge: string;
-    /** Prefix length of the bridge's network, e.g. 24. */
-    readonly prefix: number;
-    readonly gateway: string;
-    readonly nameservers: ReadonlyArray<string>;
-  };
+  /** The guests' network, unless one names its own, and the DNS servers every guest asks. */
+  readonly network: LabNetwork & { readonly nameservers: ReadonlyArray<string> };
   readonly guests: { readonly [N in Name]: LabGuest };
 }
 
@@ -59,11 +68,11 @@ export const LabGuests = <const Name extends string>(id: string, props: LabGuest
   Namespace.push(
     id,
     Effect.gen(function* () {
-      const { network } = props;
       const made = yield* Effect.forEach(
         Record.toEntries(props.guests),
         ([name, spec]) =>
           Effect.gen(function* () {
+            const network = spec.network ?? props.network;
             const guest = yield* Guests.lxc(name, {
               machine: props.node,
               names: [spec.address, name],
@@ -79,8 +88,10 @@ export const LabGuests = <const Name extends string>(id: string, props: LabGuest
                 address: `${spec.address}/${network.prefix}`,
                 gateway: network.gateway,
                 mac: spec.mac,
+                ...(network.vlan === undefined ? {} : { vlan: network.vlan }),
               },
-              nameservers: network.nameservers,
+              nameservers: props.network.nameservers,
+              ...(spec.swap === undefined ? {} : { swap: spec.swap }),
               ...(spec.docker === true ? { features: { nesting: true } } : {}),
               ...(spec.bindMounts === undefined ? {} : { bindMounts: spec.bindMounts }),
               ...(spec.devices === undefined ? {} : { devices: spec.devices }),
