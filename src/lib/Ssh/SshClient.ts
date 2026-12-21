@@ -51,12 +51,15 @@ export class SshClientError extends Schema.TaggedError<
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
-/** A private key and the user certificate that lets it log in. */
+/** A private key, and the user certificate that lets it log in. */
 export interface Identity {
   /** Path of the private key, or of its public key when the SSH agent (a YubiKey's, say) holds the private one. */
   readonly key: string;
-  /** Path of its certificate, as in a `-cert.pub` file. */
-  readonly certificate: string;
+  /**
+   * Path of its certificate, as in a `-cert.pub` file. None: the key logs in by itself, where the host lists it in
+   * `authorized_keys` (the owner's YubiKey key on the Proxmox machines, before any CA is trusted there).
+   */
+  readonly certificate?: string;
 }
 
 export interface Options {
@@ -149,7 +152,7 @@ export class SshClient extends Context.Service<
   }
 >()("infra-as-effect/lib/Ssh/SshClient") {
   /**
-   * The OpenSSH client with certificates only, trusting only `options.knownHosts`. One ControlMaster connection per
+   * The OpenSSH client with its one identity, trusting only `options.knownHosts`. One ControlMaster connection per
    * host serves every command; closing the scope ends the connections and deletes the client's files.
    */
   static readonly make = Effect.fn("SshClient.make")(
@@ -182,7 +185,9 @@ export class SshClient extends Context.Service<
         config,
         configLines({
           IdentityFile: options.identity.key,
-          CertificateFile: options.identity.certificate,
+          ...(options.identity.certificate === undefined
+            ? {}
+            : { CertificateFile: options.identity.certificate }),
           IdentitiesOnly: "yes",
           BatchMode: "yes",
           StrictHostKeyChecking: "yes",

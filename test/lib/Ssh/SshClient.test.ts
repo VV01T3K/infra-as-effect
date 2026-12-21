@@ -2,6 +2,7 @@ import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
@@ -154,6 +155,40 @@ test(
     }).pipe(Effect.scoped);
     const after = yield* openConnections(guest);
     expect(after).toBe(0);
+  }),
+  { timeout: 60_000 },
+);
+
+test(
+  "a key without a certificate logs in where the host lists it, as the owner's key on a Proxmox machine",
+  Effect.gen(function* () {
+    const { stage, guest } = yield* fixture;
+    // A key of its own: OpenSSH also offers `<key>-cert.pub` beside a key, so the fixture's would log in by certificate.
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped();
+    const plain = { key: `${directory}/plain` };
+    yield* Process.run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", plain.key]);
+    const login = Effect.gen(function* () {
+      const ssh = yield* SshClient.make({
+        identity: plain,
+        knownHosts: stage.knownHosts,
+        user: "root",
+      });
+      return yield* ssh.run(guest.address, "echo in");
+    }).pipe(Effect.scoped);
+
+    const refused = yield* Effect.flip(login);
+    expect(refused).toBeInstanceOf(SshConnectionError);
+
+    // The guest lists the key, as the machines list the owner's keys, until the test ends.
+    const allow = `mkdir -p -m 700 /root/.ssh && cat > /root/.ssh/authorized_keys && echo 'AuthorizedKeysFile .ssh/authorized_keys' > /etc/ssh/sshd_config.d/plain-key.conf && rc-service sshd reload`;
+    const undo = `rm -f /root/.ssh/authorized_keys /etc/ssh/sshd_config.d/plain-key.conf && rc-service sshd reload`;
+    const publicKey = yield* fs.readFileString(`${plain.key}.pub`);
+    const output = yield* Dev.inGuest(guest, allow, publicKey).pipe(
+      Effect.andThen(login),
+      Effect.ensuring(Effect.orDie(Dev.inGuest(guest, undo))),
+    );
+    expect(output).toBe("in\n");
   }),
   { timeout: 60_000 },
 );
