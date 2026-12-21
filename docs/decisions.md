@@ -13,6 +13,20 @@ record the new reason here.
 
 ## Access and secrets
 
+- **The first build signs with a temporary SSH CA, then OpenBao's takes over** (2026-12-20, owner; "Bootstrap").
+  OpenBao's SSH engines run on zoltan, which has to be reached over SSH before OpenBao exists. So the build from
+  nothing runs with `CertificateAuthority.makeLocal` on the deploying computer: the guests trust that CA, and it is
+  deleted when the run ends. Once OpenBao runs, the next deploy with `CertificateAuthority.layerOpenBao`
+  signs every guest again; each then trusts only OpenBao's CA for logins and presents a host certificate from it
+  (`test/Guests/Guest.check.test.ts`). A run that stops before that leaves guests trusting a CA nobody has; the next
+  run, with a new temporary CA, puts that right through each guest's Proxmox machine (`pct exec`, over the
+  machine's own trusted SSH, as every guest's first setup). Rejected: signing with the old
+  OpenBao during the side-by-side rebuild, which ties the new lab's first build to the old one.
+  DNS the same way: the first build gives new guests a public resolver (1.1.1.1), which they need only to install
+  packages (deploys reach guests by address, images come over SSH); once the new Technitium answers, a deploy points
+  them at it. With `liveDns` (`Proxmox.LxcDns`), that reaches a running guest at once, without the restart a DNS
+  change otherwise takes; without it a guest behaves as before. Never both at once: Alpine asks every server it has,
+  so a public one next to Technitium would answer lab names with public addresses and skip the blocklists.
 - **Alchemy's Docker provider is patched to log environment names, not values** (2026-12-07, owner). Its run log
   (`.alchemy/log`) records every deploy at Debug, and the provider logged each container inspect (`Config.Env`) and
   put swarm `--env NAME=VALUE` arguments in its errors, so secrets passed as environment variables landed there.

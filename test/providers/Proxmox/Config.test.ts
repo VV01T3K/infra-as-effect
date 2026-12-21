@@ -308,3 +308,18 @@ describe("validate", () => {
     ).toBe("bindMounts");
   });
 });
+
+describe("DNS servers", () => {
+  const observed = observedOf(props({ nameservers: ["10.0.2.3"] }), {});
+  const kinds = (overrides: Partial<LxcProps>) =>
+    Arr.map(ofKeys(changes({ props: props(overrides), observed }), /^nameserver$/), (change) => [
+      change.kind,
+      change.to,
+    ]);
+
+  test("another server waits for a restart, unless the guest takes it live; dropping them always waits", () => {
+    expect(kinds({ nameservers: ["1.1.1.1"] })).toEqual([["restart", "1.1.1.1"]]);
+    expect(kinds({ nameservers: ["1.1.1.1"], liveDns: true })).toEqual([["live", "1.1.1.1"]]);
+    expect(kinds({ liveDns: true })).toEqual([["restart", undefined]]);
+  });
+});

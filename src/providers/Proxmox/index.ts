@@ -3,6 +3,7 @@ export * from "./ApiToken.ts";
 export * from "./Errors.ts";
 export { LocalNodeOptions } from "./Local.ts";
 export * from "./Lxc.ts";
+export * from "./LxcDns.ts";
 export * from "./LxcGuest.ts";
 export * from "./LxcRestart.ts";
 export * from "./LxcSsh.ts";

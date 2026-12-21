@@ -50,6 +50,17 @@ export const lxc = (id: string, props: InputProps<GuestProps>) =>
         ),
         names,
       });
+      // Its DNS servers at once, when asked to: otherwise a change of them waits for the restart above.
+      if (lxcProps.liveDns === true) {
+        yield* Proxmox.LxcDns("dns", {
+          machine,
+          guest: Function.pipe(
+            Output.of(guest),
+            Output.map((attributes) => attributes),
+          ),
+          ...(lxcProps.nameservers === undefined ? {} : { nameservers: lxcProps.nameservers }),
+        });
+      }
       return { guest, host: sshd.host } satisfies Guest;
     }),
   );

@@ -5,6 +5,7 @@ import { Acl, AclProvider } from "./Acl.ts";
 import { ApiToken, ApiTokenProvider } from "./ApiToken.ts";
 import { LiveNode } from "./Live.ts";
 import { LocalNode } from "./Local.ts";
+import { LxcDns, LxcDnsProvider } from "./LxcDns.ts";
 import { LxcGuest, LxcGuestProvider } from "./LxcGuest.ts";
 import { LxcRestart, LxcRestartProvider } from "./LxcRestart.ts";
 import { LxcSsh, LxcSshProvider } from "./LxcSsh.ts";
@@ -44,8 +45,10 @@ export const providers = () =>
 export class SshProviders extends Provider.ProviderCollection<SshProviders>()("ProxmoxSsh") {}
 
 /**
- * Registers `LxcSsh`, which sets guests up through their Proxmox machine's SSH: it takes the stack's `SshClient` and
- * `CertificateAuthority`, which the API resources above don't need.
+ * Registers `LxcSsh` and `LxcDns`, which set guests up through their Proxmox machine's SSH: they take the stack's
+ * `SshClient` (and `LxcSsh` its `CertificateAuthority`), which the API resources above don't need.
  */
 export const sshProviders = () =>
-  Layer.effect(SshProviders, Provider.collection([LxcSsh])).pipe(Layer.provide(LxcSshProvider));
+  Layer.effect(SshProviders, Provider.collection([LxcSsh, LxcDns])).pipe(
+    Layer.provide(Layer.mergeAll(LxcSshProvider, LxcDnsProvider)),
+  );

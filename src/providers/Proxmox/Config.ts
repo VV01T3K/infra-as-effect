@@ -96,6 +96,12 @@ export interface LxcProps {
   /** DNS servers; without them the guest uses its node's. */
   nameservers?: ReadonlyArray<string>;
   /**
+   * Whether a change of `nameservers` reaches the running guest at once, without a restart: `Guests.lxc` then
+   * declares a `Proxmox.LxcDns`, which writes them into the guest. Otherwise the guest restarts for it.
+   * @default false
+   */
+  liveDns?: boolean;
+  /**
    * Changing it replaces the guest.
    * @default true
    */
@@ -506,7 +512,13 @@ export const changes = ({
       : Arr.join(props.nameservers, " ");
   const haveNameserver = value("nameserver");
   if (Arr.join(Str.split(haveNameserver ?? "", /\s+/), " ") !== (nameserver ?? "")) {
-    found.push({ key: "nameserver", kind: "restart", from: haveNameserver, to: nameserver });
+    found.push({
+      key: "nameserver",
+      // Removing them leaves the node's servers to the next start: only a restart writes those.
+      kind: props.liveDns === true && nameserver !== undefined ? "live" : "restart",
+      from: haveNameserver,
+      to: nameserver,
+    });
   }
 
   const features = value("features");

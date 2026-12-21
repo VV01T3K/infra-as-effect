@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as Str from "effect/String";
 import * as Guests from "../../src/Guests/index.ts";
 import * as Process from "../../src/lib/Process.ts";
@@ -31,8 +32,44 @@ import * as Check from "../fixtures/ProxmoxVe.ts";
 
 const whoami = whoamiImage;
 
-const login = Deferred.makeUnsafe<Options>();
+const client = Deferred.makeUnsafe<SshClient["Service"]>();
 const ca = Deferred.makeUnsafe<CertificateAuthority["Service"]>();
+
+/** The SHA256 fingerprint of an OpenSSH public key, as `ssh-keygen -L` names a certificate's signer. */
+const fingerprint = (publicKey: string) =>
+  Process.run("ssh-keygen", ["-l", "-f", "-"], { stdin: publicKey }).pipe(
+    Effect.map((line) => Arr.getUnsafe(Str.split(line, " "), 1)),
+  );
+
+/** An SSH client that runs through whichever `current` holds: the test swaps it with the CA. */
+const switchableSsh = (current: Ref.Ref<SshClient["Service"]>): SshClient["Service"] => ({
+  get config() {
+    return Ref.getUnsafe(current).config;
+  },
+  exec: (host, script, options) =>
+    Ref.get(current).pipe(Effect.flatMap((ssh) => ssh.exec(host, script, options))),
+  run: (host, script, options) =>
+    Ref.get(current).pipe(Effect.flatMap((ssh) => ssh.run(host, script, options))),
+});
+
+/**
+ * A CA that signs with whichever `current` holds: the test swaps the run's for another, as the live bootstrap swaps
+ * its temporary CA for OpenBao's (docs/decisions.md, "Bootstrap").
+ */
+const switchable = (
+  current: Ref.Ref<CertificateAuthority["Service"]>,
+): CertificateAuthority["Service"] => ({
+  get userCaPublicKey() {
+    return Ref.getUnsafe(current).userCaPublicKey;
+  },
+  get hostCaPublicKey() {
+    return Ref.getUnsafe(current).hostCaPublicKey;
+  },
+  signUserKey: (request) =>
+    Ref.get(current).pipe(Effect.flatMap((authority) => authority.signUserKey(request))),
+  signHostKey: (request) =>
+    Ref.get(current).pipe(Effect.flatMap((authority) => authority.signHostKey(request))),
+});
 const pve = Deferred.makeUnsafe<Check.CheckStage>();
 const dockerConfig = Deferred.makeUnsafe<string>();
 
@@ -43,9 +80,7 @@ const { test, beforeAll } = Test.make({
     Host.providers(),
     DockerSsh.providers(),
   ).pipe(
-    Layer.provide(
-      login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient)),
-    ),
+    Layer.provide(client.pipe(Deferred.await, Layer.effect(SshClient))),
     Layer.provide(ca.pipe(Deferred.await, Layer.effect(CertificateAuthority))),
     Layer.provide(
       Layer.mergeAll(
@@ -91,11 +126,28 @@ const fixture = beforeAll(
     const config = path.join(directory, "docker");
     yield* fs.makeDirectory(config);
     yield* Deferred.succeed(dockerConfig, config);
-    yield* Deferred.succeed(ca, authority);
+    const current = Ref.makeUnsafe(authority);
+    yield* Deferred.succeed(ca, switchable(current));
+    const next = yield* CertificateAuthority.makeLocal;
     yield* Deferred.succeed(pve, stage);
-    yield* Deferred.succeed(login, options);
     const ssh = yield* SshClient.make(options);
-    return { stage, ssh };
+    const clients = Ref.makeUnsafe(ssh);
+    yield* Deferred.succeed(client, switchableSsh(clients));
+    /**
+     * From here on `next` is the CA: the node trusts it, and the providers sign with it and log in with a client it
+     * certified, as a deploy after the live switch does. Returns that client.
+     */
+    const switchCa = Effect.gen(function* () {
+      const nextReach = yield* stage.trust(next);
+      const nextIdentity = yield* makeIdentity({ principals: ["root"], validity: "2 hours" }).pipe(
+        Effect.provideService(CertificateAuthority, next),
+      );
+      const rotated = yield* SshClient.make({ identity: nextIdentity, user: "root", ...nextReach });
+      yield* Ref.set(current, next);
+      yield* Ref.set(clients, rotated);
+      return rotated;
+    });
+    return { stage, ssh, next, switchCa };
   }),
   { timeout: 60 * 60_000 },
 );
@@ -111,7 +163,7 @@ const network = (address: string) => ({
 });
 
 /** The guests, and the Docker host set up in the Alpine one. */
-const guests = (stage: Check.CheckStage, debianMemory = 512) =>
+const guests = (stage: Check.CheckStage, debianMemory = 512, nameserver = stage.nodeAddress) =>
   Effect.gen(function* () {
     const docker = yield* Guests.lxc("docker", {
       machine: stage.node,
@@ -125,7 +177,9 @@ const guests = (stage: Check.CheckStage, debianMemory = 512) =>
       disk: 4,
       network: network(alpine.address),
       // A name nothing answers at once: the node runs no DNS server.
-      nameservers: [stage.nodeAddress],
+      nameservers: [nameserver],
+      // A change of its DNS servers reaches it at once; the Debian guest keeps the default and restarts for one.
+      liveDns: true,
       features: { nesting: true },
     });
     const engine = yield* Guests.dockerHost("docker-host", { host: docker.host });
@@ -140,7 +194,7 @@ const guests = (stage: Check.CheckStage, debianMemory = 512) =>
       memory: debianMemory,
       disk: 2,
       network: network(debian.address),
-      nameservers: [stage.nodeAddress],
+      nameservers: [nameserver],
     });
     // Installed through the check stage's caching package mirror (no general way out).
     const tools = yield* Host.Package("smartmontools", { host: plain.host, name: "smartmontools" });
@@ -174,7 +228,7 @@ test.provider(
   "guests made through the API take only the run's certificates once set up through the node, an Alpine one runs Docker, and nothing is left",
   (stack) =>
     Effect.gen(function* () {
-      const { stage, ssh } = yield* fixture;
+      const { stage, ssh, next, switchCa } = yield* fixture;
 
       // Before their SSH server is set up nothing logs in: the guests exist only after this deploy.
       const set = yield* stack.deploy(guests(stage));
@@ -228,12 +282,58 @@ test.provider(
       // The container goes first, while its engine still runs: the target names its host as a string, so nothing orders
       // them in one destroy (the lab's services are a stack of their own, removed before its guests').
       yield* stack.deploy(guests(stage));
-      yield* stack.destroy();
-      const left = yield* ssh.exec(
-        stage.node,
-        `pct status ${alpine.vmid}; pct status ${debian.vmid}`,
-      );
-      expect(left.stderr).toContain("does not exist");
+
+      // Another DNS server: the guest with `liveDns` takes it at once, without a restart, as the first build's public
+      // DNS gives way to the lab's own; the other restarts for it, as before.
+      const started = (vmid: number) =>
+        ssh.run(stage.node, `pct exec ${vmid} -- stat -c %Y /proc/1`).pipe(Effect.map(Str.trim));
+      const resolvers = (vmid: number) =>
+        ssh
+          .run(stage.node, `pct exec ${vmid} -- grep ^nameserver /etc/resolv.conf`)
+          .pipe(Effect.map(Str.trim));
+      const before = yield* Effect.forEach([alpine.vmid, debian.vmid], started, {
+        concurrency: 1,
+      });
+      yield* stack.deploy(guests(stage, 512, "10.0.2.99"));
+      const after = yield* Effect.forEach([alpine.vmid, debian.vmid], started, {
+        concurrency: 1,
+      });
+      const servers = yield* Effect.forEach([alpine.vmid, debian.vmid], resolvers, {
+        concurrency: 1,
+      });
+      expect(servers).toEqual(["nameserver 10.0.2.99", "nameserver 10.0.2.99"]);
+      expect(Arr.getUnsafe(after, 0)).toBe(Arr.getUnsafe(before, 0));
+      expect(Arr.getUnsafe(after, 1)).not.toBe(Arr.getUnsafe(before, 1));
+      const settled = yield* stack.plan(guests(stage, 512, "10.0.2.99"));
+      expect(changes(settled)).toEqual({});
+      yield* stack.deploy(guests(stage));
+
+      // The CA changes, as the live bootstrap's temporary one gives way to OpenBao's: the next deploy signs every guest
+      // again, and each trusts only the new CA for logins and presents a host certificate from it, which the new
+      // client checks.
+      yield* Effect.gen(function* () {
+        const rotated = yield* switchCa;
+        yield* stack.deploy(guests(stage));
+        const hostCa = yield* fingerprint(next.hostCaPublicKey);
+        for (const guest of [alpine, debian]) {
+          const trusted = yield* rotated.run(
+            guest.address,
+            "cat /etc/ssh/infra-as-effect-user-ca.pub",
+          );
+          expect(Str.trim(trusted)).toBe(next.userCaPublicKey);
+          const certificate = yield* rotated.run(
+            guest.address,
+            "ssh-keygen -L -f /etc/ssh/ssh_host_ed25519_key-cert.pub",
+          );
+          expect(certificate).toContain(`Signing CA: ED25519 ${hostCa}`);
+        }
+        yield* stack.destroy();
+        const left = yield* rotated.exec(
+          stage.node,
+          `pct status ${alpine.vmid}; pct status ${debian.vmid}`,
+        );
+        expect(left.stderr).toContain("does not exist");
+      }).pipe(Effect.scoped);
     }),
   { timeout: 30 * 60_000 },
 );
