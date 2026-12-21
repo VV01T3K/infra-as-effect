@@ -22,6 +22,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
+import * as MachineTrust from "../../src/Lab/MachineTrust.ts";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
@@ -793,15 +794,12 @@ systemctl start chrony
         validity: "1 day",
       });
       // Before the node's own settings, which sshd reads after the drop-ins: the first value of a setting wins.
-      const script = `set -e
-cat > /etc/ssh/infra-as-effect-check-user-ca.pub <<'EOF'
-${ca.userCaPublicKey}
-EOF
+      // The user CA first, by the script the owner runs once on a lab machine.
+      const script = `${MachineTrust.trustScript(ca.userCaPublicKey)}
 cat > /etc/ssh/ssh_host_ed25519_key-cert.pub <<'EOF'
 ${certificate}
 EOF
-cat > /etc/ssh/sshd_config.d/00-infra-as-effect-check.conf <<'EOF'
-TrustedUserCAKeys /etc/ssh/infra-as-effect-check-user-ca.pub
+cat > /etc/ssh/sshd_config.d/01-infra-as-effect-check.conf <<'EOF'
 HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
 MaxSessions 64
 EOF

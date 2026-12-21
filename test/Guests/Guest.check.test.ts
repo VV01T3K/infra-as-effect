@@ -6,6 +6,7 @@ import * as Docker from "@alchemy.run/docker";
 import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as PveApi from "@distilled.cloud/proxmox";
+import { adopt } from "alchemy/AdoptPolicy";
 import * as Plan from "alchemy/Plan";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
@@ -20,6 +21,7 @@ import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Str from "effect/String";
 import * as Guests from "../../src/Guests/index.ts";
+import { MachineTrust } from "../../src/Lab/MachineTrust.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
@@ -145,7 +147,7 @@ const fixture = beforeAll(
       const rotated = yield* SshClient.make({ identity: nextIdentity, user: "root", ...nextReach });
       yield* Ref.set(current, next);
       yield* Ref.set(clients, rotated);
-      return rotated;
+      return { rotated, reach: nextReach };
     });
     return { stage, ssh, next, switchCa };
   }),
@@ -312,7 +314,7 @@ test.provider(
       // again, and each trusts only the new CA for logins and presents a host certificate from it, which the new
       // client checks.
       yield* Effect.gen(function* () {
-        const rotated = yield* switchCa;
+        const { rotated, reach } = yield* switchCa;
         yield* stack.deploy(guests(stage));
         const hostCa = yield* fingerprint(next.hostCaPublicKey);
         for (const guest of [alpine, debian]) {
@@ -333,6 +335,36 @@ test.provider(
           `pct status ${alpine.vmid}; pct status ${debian.vmid}`,
         );
         expect(left.stderr).toContain("does not exist");
+
+        // The node moves on to OpenBao's CA, a third one here, through `MachineTrust`: it takes over the files the
+        // owner's script made (the stage's `trust` writes the same) and restarts sshd. Then only the third CA's
+        // certificates log in as root; the one before's are refused.
+        const third = yield* CertificateAuthority.makeLocal;
+        const trust = yield* stack.deploy(
+          MachineTrust("node-trust", {
+            host: stage.node,
+            userCaPublicKey: third.userCaPublicKey,
+          }).pipe(adopt(true)),
+        );
+        expect(trust.userCaPublicKey).toBe(third.userCaPublicKey);
+        const loginWith = (authority: CertificateAuthority["Service"]) =>
+          Effect.gen(function* () {
+            const identity = yield* makeIdentity({ principals: ["root"], validity: "10 minutes" });
+            const fresh = yield* SshClient.make({ identity, user: "root", ...reach });
+            return yield* fresh.run(stage.node, "cat /etc/ssh/infra-as-effect-machine-user-ca.pub");
+          }).pipe(Effect.provideService(CertificateAuthority, authority), Effect.scoped);
+        const trusted = yield* loginWith(third);
+        expect(Str.trim(trusted)).toBe(third.userCaPublicKey);
+        const refused = yield* Effect.flip(loginWith(next));
+        expect(refused.message).toContain("Permission denied (publickey");
+        // Taken over and settled: nothing to change.
+        const unchanged = yield* stack.plan(
+          MachineTrust("node-trust", {
+            host: stage.node,
+            userCaPublicKey: third.userCaPublicKey,
+          }).pipe(adopt(true)),
+        );
+        expect(changes(unchanged)).toEqual({});
       }).pipe(Effect.scoped);
     }),
   { timeout: 30 * 60_000 },

@@ -22,6 +22,13 @@ record the new reason here.
   run, with a new temporary CA, puts that right through each guest's Proxmox machine (`pct exec`, over the
   machine's own trusted SSH, as every guest's first setup). Rejected: signing with the old
   OpenBao during the side-by-side rebuild, which ties the new lab's first build to the old one.
+  The Proxmox machines the same way (2026-12-21, owner): the stacks log in to them only with certificates. Before a
+  build from nothing (the switch-over, or after OpenBao is lost) the owner runs `Lab.trustScript` once on each
+  machine, logged in with a YubiKey, so it trusts that run's temporary CA; a deploy once OpenBao runs moves it to
+  OpenBao's CA (`Lab.MachineTrust`, adopting the same files, never stopping sshd). The YubiKey keys in
+  `authorized_keys` stay as the owner's way in. Rejected: the stacks logging in with a plain key, the fleet key from
+  sops (a key that never expires, and no sops) or the owner's YubiKey (a touch on every run); a bootstrap CA kept in
+  sops (no sops).
   DNS the same way: the first build gives new guests a public resolver (1.1.1.1), which they need only to install
   packages (deploys reach guests by address, images come over SSH); once the new Technitium answers, a deploy points
   them at it. With `liveDns` (`Proxmox.LxcDns`), that reaches a running guest at once, without the restart a DNS
