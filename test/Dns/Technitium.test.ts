@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Dns from "../../src/Dns/index.ts";
+import * as Inventory from "../../src/Inventory.ts";
 import * as Process from "../../src/lib/Process.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
@@ -111,8 +112,29 @@ const target = (guest: Dev.Guest, id: string) =>
     Effect.map((context): Target => ({ host: guest.address, context })),
   );
 
-/** Both servers, the cluster over them, and a zone with a record. */
-const lab = (f: Fixture, www: string) =>
+/**
+ * The lab's names, as `Dns.LabDns` makes them from an inventory: a host at its address, a host at a name, and two
+ * routes served by `proxy`; `shop`, public, only when `withShop`.
+ */
+const names = (withShop: boolean) => {
+  const routes: Readonly<Record<string, Inventory.Route<"web">>> = {
+    git: { backend: "web", exposure: "lan" },
+    ...(withShop ? { shop: { backend: "web", exposure: "public" } } : {}),
+  };
+  return Inventory.make({
+    domains: { lan: "lan.test.invalid", public: "pub.test.invalid" },
+    hosts: {
+      box: { address: "10.9.8.1" },
+      proxy: { address: "10.9.8.2" },
+      alias: { address: "box.lan.test.invalid" },
+    },
+    backends: { web: { host: "box", port: 8080 } },
+    routes,
+  });
+};
+
+/** Both servers, the cluster over them, a zone with a record, and the lab's names. */
+const lab = (f: Fixture, www: string, withShop = true) =>
   Effect.gen(function* () {
     const servers = yield* Effect.forEach(
       f.guests,
@@ -146,6 +168,7 @@ const lab = (f: Fixture, www: string) =>
       type: "A",
       value: www,
     });
+    yield* Dns.LabDns("lab-names", { cluster, inventory: names(withShop), proxy: "proxy" });
     return { primary: cluster.primary };
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 
@@ -180,7 +203,7 @@ const leftovers = (guest: Dev.Guest) =>
   );
 
 test.provider(
-  "two Technitium servers come up on their guests with the run's certificate, join one cluster, and both answer for a zone set on the primary; the password is only a secret file; a certificate changed on the host is put back; destroy leaves nothing",
+  "two Technitium servers come up on their guests with the run's certificate, join one cluster, and both answer for a zone set on the primary and the lab's names from an inventory (a route removed goes); the password is only a secret file; a certificate changed on the host is put back; destroy leaves nothing",
   (stack) =>
     Effect.gen(function* () {
       const f = yield* fixture;
@@ -197,6 +220,22 @@ test.provider(
             eventually({ within: "60 seconds" }),
           );
           expect(answer).toEqual(["10.9.8.7"]);
+          // The lab's names: a host, a host at a name (CNAME), and the routes at the proxy, the public one too.
+          const lan = yield* Effect.forEach(
+            [
+              "box.lan.test.invalid",
+              "alias.lan.test.invalid",
+              "git.lan.test.invalid",
+              "shop.pub.test.invalid",
+            ],
+            (name) =>
+              Nodes.resolve4(guest.address, name).pipe(
+                Effect.filterOrFail(Arr.isReadonlyArrayNonEmpty),
+                eventually({ within: "60 seconds" }),
+              ),
+            { concurrency: 1 },
+          );
+          expect(lan).toEqual([["10.9.8.1"], ["10.9.8.1"], ["10.9.8.2"], ["10.9.8.2"]]);
           // In a secret file only: never in the container's environment.
           const environment = yield* Dev.inGuest(
             guest,
@@ -239,8 +278,14 @@ test.provider(
           { stdin: Redacted.value(f.drifted) },
         );
         yield* serving("drifted");
-        yield* stack.deploy(lab(f, "10.9.8.7"));
+        // Without the route `shop` in the inventory, its name goes with the deploy.
+        yield* stack.deploy(lab(f, "10.9.8.7", false));
         yield* serving("ns1");
+        const gone = yield* Nodes.resolve4(first.address, "shop.pub.test.invalid").pipe(
+          Effect.filterOrFail(Arr.isReadonlyArrayEmpty),
+          eventually({ within: "60 seconds" }),
+        );
+        expect(gone).toEqual([]);
 
         yield* stack.destroy();
         const after = yield* Effect.forEach(guests, leftovers, { concurrency: 1 });

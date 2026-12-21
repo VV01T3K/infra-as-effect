@@ -139,6 +139,8 @@ export interface ResolvedRoute {
 }
 
 const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+/** Whether `name` is one DNS label: lowercase letters, digits, inner hyphens. */
+export const isLabel = (name: string) => label.test(name);
 /** A host name: DNS labels, the last not all digits (so `10.0.0.256` is a bad address, not a name). */
 const isDnsName = (name: string) => {
   const labels = Str.split(name, ".");
@@ -149,6 +151,8 @@ const isDnsName = (name: string) => {
   );
 };
 const ipv4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+/** Whether `address` is an IPv4 address. */
+export const isIpv4 = (address: string) => ipv4.test(address);
 
 interface Problem {
   readonly route: string;

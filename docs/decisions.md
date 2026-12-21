@@ -125,6 +125,15 @@ record the new reason here.
   request, refuse when CrowdSec can't answer); LAN routes use `live` (let through when it can't, clean answers cached
   for `decisionCacheSeconds`). Only `none` never reads that shared cache, so a client let in on a LAN route is never
   let in on a public one from it. Drop when the plugin keeps stream state per middleware.
+## DNS
+
+- **The lab's names come from the inventory** (2026-12-20, owner). `Dns.LabDns` writes each host at its address
+  and each route at the proxy (LAN routes in the LAN zone, public ones in the public domain's forwarder zone, so the
+  lab's devices reach the proxy directly), and removes what the inventory no longer has. No records by hand and no
+  wildcard, so a name works only once its route exists. The old server's records are compared once at the
+  switch-over, to catch any it has that the inventory lacks. Rejected: importing the old server's settings, which
+  would carry records nobody declared.
+
 ## Platform
 
 - **Apps' backups are declared in the lab, taken while the app runs** (2026-12-20, owner). The lab's inventory says,
