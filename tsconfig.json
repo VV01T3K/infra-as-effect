@@ -1,6 +1,6 @@
 {
   // Based on Alchemy's tsconfig.base.json (vendor/alchemy).
-  "include": ["*.ts", "src", "test", "scripts", "migration"],
+  "include": ["*.ts", "src", "stacks", "test", "scripts", "migration"],
   "exclude": ["node_modules", "vendor", ".alchemy"],
   "compilerOptions": {
     "types": ["bun"],

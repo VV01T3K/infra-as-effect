@@ -79,8 +79,9 @@ fields, an empty `allowed_critical_options` allows any; the USB bridge quirk.
 Layers, each using only the one below, laid out as Alchemy's `project-structure/file-layout` page describes:
 
 1. **Stack** (`alchemy.run.ts`): the composition root; wires lab units to machines, and `alchemy deploy` or
-   `alchemy dev` picks live or local providers. Today a smoke stack: the whole lab is composed in `test/Lab/`
-   (`bun run lab:check`) until phase 4 wires the live stack.
+   `alchemy dev` picks live or local providers. The live stacks are in `stacks/`, one file per stack: so far each
+   Proxmox machine's guests (`stacks/torus.ts`, `stacks/kestrel.ts`). The whole lab is composed in `test/Lab/`
+   (`bun run lab:check`); `alchemy.run.ts` is a smoke stack against this computer's Docker.
 2. **Lab units** (`src/<Concern>/`): the platform services, grouped by what changes together: `Proxy` (Traefik,
    CrowdSec, cloudflared, the Cloudflare edge), `Git` (Forgejo, its runners, CI's OpenBao login), `Backups` (restic,
    Samba, the `Data` declarations), `Secrets` (the OpenBao server and its backup's login), `Dns` (a Technitium
