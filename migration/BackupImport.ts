@@ -1,7 +1,7 @@
 // One-time, for the switch-over (migration/README.md); deleted with this folder once it is done.
 import * as Effect from "effect/Effect";
 import { quote } from "../src/lib/Ssh/SshClient.ts";
-import { MigrationError } from "./ForgejoSecrets.ts";
+import { MigrationError } from "./Secrets.ts";
 
 /**
  * The shell, run as root on a backup job's machine, that puts `from` (a directory there) into the new backup

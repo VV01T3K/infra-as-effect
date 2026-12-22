@@ -1,5 +1,5 @@
 // The switch-over's one-time steps (migration/README.md), each run by the owner.
-//   BAO_ADDR=https://… BAO_TOKEN=… bun migration/main.ts forgejo-secrets [kv/services/forgejo]
+//   BAO_ADDR=https://… BAO_TOKEN=… bun migration/main.ts secrets
 //   bun migration/main.ts backup-import <job> <directory on the job's machine>   (prints what to run there)
 //   bun migration/main.ts forgejo-dump <infra-as-script's forgejo.tar> <directory for the new forgejo.tar>
 import * as BunServices from "@effect/platform-bun/BunServices";
@@ -9,12 +9,11 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
-import * as Str from "effect/String";
 import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
 import { Credentials } from "../src/providers/OpenBao/Credentials.ts";
 import { importCommand } from "./BackupImport.ts";
 import { convertForgejoDump } from "./ForgejoDump.ts";
-import { copyForgejoSecrets, MigrationError } from "./ForgejoSecrets.ts";
+import { copySecrets, MigrationError } from "./Secrets.ts";
 
 /** The owner's OpenBao login, from the environment as infra-as-script's scripts take it. */
 const credentials = Layer.effect(
@@ -26,11 +25,13 @@ const credentials = Layer.effect(
 
 const [step = "", ...args] = process.argv.slice(2);
 
-const forgejoSecrets = Effect.gen(function* () {
-  const [secret = "kv/services/forgejo"] = args;
-  const [mount, ...path] = Str.split(secret, "/");
-  yield* copyForgejoSecrets({ mount, path: Arr.join(path, "/") });
-  return yield* Console.log(`Forgejo's secrets copied in ${secret}`);
+const secrets = Effect.gen(function* () {
+  const changed = yield* copySecrets("kv");
+  return yield* Console.log(
+    changed.length === 0
+      ? "every secret was there already"
+      : `copied into kv: ${Arr.join(changed, ", ")}`,
+  );
 }).pipe(
   // An entry point too: only this step needs OpenBao (and BAO_ADDR, BAO_TOKEN).
   // oxlint-disable-next-line effecttsgo/strict-effect-provide
@@ -58,11 +59,11 @@ const backupImport = Effect.gen(function* () {
 });
 
 const program = Effect.gen(function* () {
-  if (step === "forgejo-secrets") return yield* forgejoSecrets;
+  if (step === "secrets") return yield* secrets;
   if (step === "forgejo-dump") return yield* forgejoDump;
   if (step === "backup-import") return yield* backupImport;
   return yield* MigrationError.make({
-    message: `no step "${step}": forgejo-secrets, forgejo-dump, backup-import`,
+    message: `no step "${step}": secrets, forgejo-dump, backup-import`,
   });
 }).pipe(
   // The entry point.

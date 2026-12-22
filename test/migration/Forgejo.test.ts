@@ -8,16 +8,18 @@ import { adopt } from "alchemy/AdoptPolicy";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Base64 from "effect/encoding/Base64";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { convertForgejoDump } from "../../migration/ForgejoDump.ts";
-import { copyForgejoSecrets } from "../../migration/ForgejoSecrets.ts";
+import { copySecrets } from "../../migration/Secrets.ts";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Git from "../../src/Git/index.ts";
 import * as Process from "../../src/lib/Process.ts";
@@ -160,13 +162,51 @@ test.provider(
         data: old,
       });
 
-      yield* copyForgejoSecrets({ mount: "secret", path: "services/forgejo" }).pipe(
-        Effect.provideService(OpenBao.OpenBaoClient, f.client),
-      );
+      // The other services' old secrets, made up.
+      const others = {
+        alerts: { discord_webhook_url: "https://discord.example/api/webhooks/1/a" },
+        samba: { samba_wojtek_password: "a-samba-password" },
+        pdm: { pdm_root_password: "a-pdm-password" },
+        traefik: {
+          cloudflare_api_token: "a-dns-token",
+          cloudflared_token: Base64.encode('{"a":"an-account","t":"a-tunnel","s":"c2VjcmV0"}'),
+        },
+      };
+      for (const [name, data] of Record.toEntries<string, Readonly<Record<string, string>>>(
+        others,
+      )) {
+        yield* f.client.write(`secret/data/services/${name}`, "writing the old secrets", { data });
+      }
+
+      yield* copySecrets("secret").pipe(Effect.provideService(OpenBao.OpenBaoClient, f.client));
       // Once more changes nothing: the new names already hold the same values.
-      yield* copyForgejoSecrets({ mount: "secret", path: "services/forgejo" }).pipe(
+      const again = yield* copySecrets("secret").pipe(
         Effect.provideService(OpenBao.OpenBaoClient, f.client),
       );
+      expect(again).toEqual([]);
+
+      const at = (name: string) =>
+        f.client
+          .read(
+            `secret/data/services/${name}`,
+            "reading a secret",
+            Schema.Struct({ data: Schema.Record(Schema.String, Schema.String) }),
+          )
+          .pipe(Effect.map((stored) => stored?.data));
+      const alerts = yield* at("alerts");
+      expect(alerts?.["discordWebhook"]).toBe(others.alerts.discord_webhook_url);
+      const samba = yield* at("samba");
+      expect(samba?.["wojtekPassword"]).toBe(others.samba.samba_wojtek_password);
+      const cloudflare = yield* at("cloudflare");
+      expect(cloudflare).toEqual({ dnsToken: "a-dns-token", accountId: "an-account" });
+      // The hash is the old password's: hashed with the same salt, it comes out the same.
+      const pdm = yield* at("pdm");
+      const hash = pdm?.["rootPasswordHash"] ?? "";
+      const [, , salt = ""] = Str.split(hash, "$");
+      const same = yield* Process.run("openssl", ["passwd", "-6", "-salt", salt, "-stdin"], {
+        stdin: others.pdm.pdm_root_password,
+      });
+      expect(hash).toBe(Str.trim(same));
 
       yield* stack.deploy(forgejo(f).pipe(adopt(true)));
 

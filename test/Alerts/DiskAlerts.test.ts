@@ -146,7 +146,7 @@ test.provider(
         guest,
         "SMARTD_DEVICEINFO='WDC WD40 [SAT]' SMARTD_FAILTYPE=CurrentPendingSector SMARTD_MESSAGE='1 sector \"pending\"' /usr/local/sbin/infra-smartd-alert",
       );
-      yield* Dev.inGuest(guest, "printf 'a \\\\ b\\n\"c\"\\tline' | /usr/local/sbin/infra-alert");
+      yield* Dev.inGuest(guest, "printf 'a \\\\ b\\n\"c\"\\tline' | /usr/local/bin/infra-alert");
       const warnings = yield* requests(guest, 1);
       expect(Arr.map(warnings, (request) => request.body)).toEqual([
         {

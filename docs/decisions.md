@@ -99,8 +99,8 @@ record the new reason here.
   everything OpenBao holds; and losing the key loses the data and every snapshot of it (its copy is a bootstrap
   secret, in the owner's password manager). Rejected: unsealing by hand after every restart (CI stops until the
   owner is at a laptop).
-- **Services show each other certificates from OpenBao's own CA** (2026-12-23). Technitium's nodes, Forgejo and the
-  apps' proxy on mantis serve HTTPS to other services and to deploys, not to browsers: Traefik has Let's Encrypt's
+- **Services show each other certificates from OpenBao's own CA** (2026-12-23). Technitium's nodes, Forgejo, PDM and
+  the apps' proxy on mantis serve HTTPS to other services and to deploys, not to browsers: Traefik has Let's Encrypt's
   certificates for those. Their CA is a PKI engine in OpenBao (`Access`), its key never out of it, so a restore of
   OpenBao brings it back. It issues only the names the lab lists. Each certificate lasts 52 weeks, as a guest's host
   certificate does, and a deploy renews it once less than a third is left (`OpenBao.Certificate`). Like those, nothing

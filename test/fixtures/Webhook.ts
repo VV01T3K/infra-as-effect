@@ -3,11 +3,13 @@
 import type * as Effect from "effect/Effect";
 
 export const hooks = "/tmp/webhook-requests";
-export const webhook = "http://127.0.0.1:8099/api/webhooks/1/test-token";
+/** Its URL, from the machine itself or, at `address`, from others. */
+export const webhookAt = (address: string) => `http://${address}:8099/api/webhooks/1/test-token`;
+export const webhook = webhookAt("127.0.0.1");
 
 /** Answers 204 to every request and appends `<path> <body>` to `hooks`, one line each. */
 export const fakeWebhook = `use IO::Socket::INET;
-my $server = IO::Socket::INET->new(LocalAddr => "127.0.0.1:8099", Listen => 5, ReuseAddr => 1) or die $!;
+my $server = IO::Socket::INET->new(LocalAddr => "0.0.0.0:8099", Listen => 5, ReuseAddr => 1) or die $!;
 while (my $client = $server->accept) {
   my ($path, $length) = ("", 0);
   while (my $line = <$client>) {

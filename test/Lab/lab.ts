@@ -2,7 +2,6 @@
 // fit its 8 GiB, then its services as stacks of their own in the plan's recovery order. OpenBao comes up alone;
 // everything that reads a secret comes after it is opened and given a deploy token.
 import * as Docker from "@alchemy.run/docker";
-import { adopt } from "alchemy/AdoptPolicy";
 import * as Output from "alchemy/Output";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
@@ -10,7 +9,6 @@ import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import * as Alerts from "../../src/Alerts/index.ts";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Backups from "../../src/Backups/index.ts";
 import * as Guests from "../../src/Guests/index.ts";
@@ -22,13 +20,15 @@ import {
   Core,
   type CoreOutput,
   Dns,
+  LabAlerts,
   LabForgejo,
   LabGuests,
+  LabPdm,
   LabPlatform,
   LabProxy,
   type LabGuest,
 } from "../../src/Lab/index.ts";
-import { Pdm, PdmAccess } from "../../src/Pdm/index.ts";
+import { PdmAccess } from "../../src/Pdm/index.ts";
 import * as Platform from "../../src/Platform/Contract.ts";
 import { Tailscale } from "../../src/Tailscale/index.ts";
 import { type PinnedImage, pinnedImage } from "../../src/Target.ts";
@@ -201,6 +201,7 @@ const serviceNames = {
   dnsEngi: `engi.${dnsDomain}`,
   forgejo: `git.${domains.lan}`,
   appsProxy: "mantis",
+  pdm: `pdm.${domains.lan}`,
 } as const;
 /** A domain no blocklist blocks. */
 const allowedDomain = "errors.example.invalid";
@@ -225,7 +226,7 @@ export interface ServicesProps {
   readonly pebbleCa: string;
   /** interloper's login to the control plane: Headscale's here (`labStandIns`). */
   readonly tailscale: { readonly authKey: Redacted.Redacted; readonly loginServer: string };
-  /** Where the node's disk alerts go: the stand-in webhook on the node (test/fixtures/Webhook.ts). */
+  /** Where alerts go: the stand-in webhook on the node (test/fixtures/Webhook.ts). */
   readonly discordWebhook: Redacted.Redacted;
 }
 
@@ -289,6 +290,7 @@ export const labServices = (props: ServicesProps) =>
       hosts: {
         zoltan: { address: guests.zoltan.address },
         mantis: { address: guests.mantis.address },
+        "pdm-guest": { address: guests.pdm.address },
       },
       backends: {
         openbao: { host: "zoltan", container: "openbao", port: 8200 },
@@ -302,10 +304,16 @@ export const labServices = (props: ServicesProps) =>
           port: 443,
           tls: { serverName: serviceNames.appsProxy, ca: issuer.ca },
         },
+        pdm: {
+          host: "pdm-guest",
+          port: 8443,
+          tls: { serverName: serviceNames.pdm, ca: issuer.ca },
+        },
       },
       routes: {
         bao: { backend: "openbao", exposure: "lan" },
         git: { backend: "forgejo", exposure: "lan" },
+        pdm: { backend: "pdm", exposure: "lan" },
         [shop.name]: { backend: "apps", exposure: "public" },
       },
     });
@@ -373,15 +381,12 @@ export const labServices = (props: ServicesProps) =>
       loginServer: props.tailscale.loginServer,
     });
 
-    // The node's disks: SMART and ZFS events, to Discord. The node is a Proxmox VE install, not something the stack
-    // made: what it already has (its installer puts curl there by hand) is taken over. Removing a package another
-    // needs leaves it installed.
-    const node = { host: props.stage.node };
-    const discord = yield* Alerts.Discord("discord", {
-      target: node,
+    // Discord alerts: the node's disks (SMART and ZFS events), and the failed backups of the guests with data.
+    yield* LabAlerts("alerts", {
       webhook: props.discordWebhook,
-    }).pipe(adopt(true));
-    yield* Alerts.DiskAlerts("disks", { target: node, discord, zfs: true }).pipe(adopt(true));
+      machines: { [props.stage.node]: { zfs: true } },
+      guests: { zoltan: hosts.zoltan.host, engi: hosts.engi.host },
+    });
 
     // Git: Forgejo on zoltan, a runner for checks on ci and one for deploys on deploy, CI's OpenBao login.
     const forgejo = yield* LabForgejo("forgejo", {
@@ -415,8 +420,11 @@ export const labServices = (props: ServicesProps) =>
 
     // PDM, with a token of its own on the node.
     const access = yield* PdmAccess("node-access");
-    yield* Pdm("pdm", {
-      guest: { host: hosts.pdm.host },
+    yield* LabPdm("pdm", {
+      host: hosts.pdm.host,
+      address: guests.pdm.address,
+      serverName: serviceNames.pdm,
+      access: props.access,
       rootPasswordHash: props.pdmRootPasswordHash,
       machines: {
         [props.stage.node]: {

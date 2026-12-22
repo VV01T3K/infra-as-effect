@@ -78,7 +78,8 @@ class StackNotDeployed extends Schema.TaggedError<
  * What the stack `name` returned at this stage, as its last deploy stored it. Plain values, known in the plan: a change
  * in that stack reaches this one at its next deploy.
  */
-const outputOf = <S extends Schema.Decoder<unknown>>(name: string, schema: S) =>
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- a name and its schema, neither piped.
+export const outputOf = <S extends Schema.Decoder<unknown>>(name: string, schema: S) =>
   Effect.gen(function* () {
     const stage = yield* Stage;
     const store = yield* Effect.flatten(State);

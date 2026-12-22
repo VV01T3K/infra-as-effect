@@ -7,7 +7,7 @@ import * as Restic from "../src/Backups/Restic.ts";
 import type { LabGuest } from "../src/Lab/Guests.ts";
 import { quote, SshClient } from "../src/lib/Ssh/SshClient.ts";
 import { importCommand } from "./BackupImport.ts";
-import { MigrationError } from "./ForgejoSecrets.ts";
+import { MigrationError } from "./Secrets.ts";
 
 /** Prints every running guest of a Proxmox machine as `<pct or qm> <vmid> <address>`, one line per address. */
 export const runningGuests = `set -eu

@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import { scriptPath as discordAlert } from "../Alerts/Discord.ts";
 import * as Data from "../Backups/Data.ts";
 import * as Restic from "../Backups/Restic.ts";
 import * as Guests from "../Guests/index.ts";
@@ -24,6 +25,11 @@ export interface CoreProps<Writer extends string> {
   readonly resticPassword: Redacted.Redacted;
   readonly sealKey: Redacted.Redacted;
 }
+
+/** A failed backup: to Discord where it is set up (`LabAlerts`, which comes later), else to syslog. */
+const alert: Restic.Alert = {
+  command: `${discordAlert} "$1" 2>/dev/null || logger -p user.err -t infra-backup -- "$1"`,
+};
 
 /** A machine that backs up, with the key its restic client logs in with. */
 const writer = <Name extends string>(name: Name) =>
@@ -65,6 +71,7 @@ export const Core = <const Writer extends string>(props: CoreProps<Writer>) =>
         repository: from,
         key,
         password: props.resticPassword,
+        alert,
       });
     });
     // OpenBao's client makes the repository; the others open it after.

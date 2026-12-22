@@ -49,7 +49,7 @@ import {
 import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { SshClient } from "../../src/lib/Ssh/SshClient.ts";
+import { quote, SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as Cloudflare from "../../src/providers/Cloudflare/index.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Forgejo from "../../src/providers/Forgejo/index.ts";
@@ -255,7 +255,7 @@ const fixture = beforeAll(
 
     // `tank`'s datasets, directories on the node here: the bind mount's source must exist before nas starts.
     yield* client.run(stage.node, "mkdir -p /tank/backups /tank/files");
-    // The webhook disk alerts go to, on the node, and smartd let run in a VM: the node outlives both builds.
+    // The webhook alerts go to, on the node, and smartd let run in a VM: the node outlives both builds.
     yield* Webhook.start((script) => client.run(stage.node, script));
     yield* client.run(stage.node, Webhook.smartdInStage);
 
@@ -633,10 +633,18 @@ const answers = (
     const app = `${Lab.shop.name}.${Lab.domains.public}`;
     const shop = yield* throughTraefik(f, hosts, traefik, app, "/");
     expect(shop).toContain(`Host: ${app}`);
-    // Samba serves its share; PDM runs.
+    // Samba serves its share.
     yield* smb(f, "ls").pipe(eventually({ within: "2 minutes" }));
-    const pdm = yield* f.client.run(hosts.pdm.host, "systemctl is-active proxmox-datacenter-api");
-    expect(Str.trim(pdm)).toBe("active");
+    // PDM's web UI, through zoltan's Traefik, which trusts only the lab's CA for it.
+    const pdm = yield* throughTraefik(f, hosts, traefik, `pdm.${Lab.domains.lan}`, "/");
+    expect(pdm).toContain("Proxmox Datacenter Manager");
+    // A failed backup reaches the webhook, from each guest that backs up.
+    for (const { host } of [hosts.zoltan, hosts.engi]) {
+      const failed = `a drill's failed backup on ${host} ${SecureRandom.uuidV4Unsafe()}`;
+      yield* f.client.run(host, `/etc/infra-backup/alert ${quote(failed)}`);
+      const posted = yield* f.client.run(f.stage.node, `cat ${Webhook.hooks}`);
+      expect(posted).toContain(failed);
+    }
     // interloper is on the tailnet.
     const tailnet = yield* f.client
       .run(hosts.interloper.host, "tailscale status --json")
@@ -817,7 +825,7 @@ test.provider(
               pdmRootPasswordHash: f.pdmRootPasswordHash,
               pebbleCa: f.pebbleCa,
               tailscale: { authKey, loginServer: `https://${zoltan.address}:${Lab.headscalePort}` },
-              discordWebhook: Redacted.make(Webhook.webhook),
+              discordWebhook: Redacted.make(Webhook.webhookAt(f.stage.nodeAddress)),
             };
             const services = yield* f.services
               .deploy(Lab.labServices(servicesProps).pipe(takeOver))

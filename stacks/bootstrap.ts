@@ -29,12 +29,16 @@ import { openbao, reach } from "./live.ts";
 const checkout = fileURLToPath(new URL("..", import.meta.url));
 
 /** Runs `alchemy deploy` on the stack in `file`, with its output here. */
-const deploy = (file: string, environment: Readonly<Record<string, string | Redacted.Redacted>>) =>
+const deploy = (
+  file: string,
+  environment: Readonly<Record<string, string | Redacted.Redacted>>,
+  flags: ReadonlyArray<string> = [],
+) =>
   Effect.gen(function* () {
     yield* Console.log(`\n== ${file}`);
     const child = yield* ChildProcess.make(
       "bun",
-      ["--bun", "node_modules/.bin/alchemy", "deploy", "--yes", "--stage", "live", file],
+      ["--bun", "node_modules/.bin/alchemy", "deploy", "--yes", "--stage", "live", ...flags, file],
       {
         cwd: checkout,
         env: environment,
@@ -152,7 +156,8 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
     });
     // OpenBao's name and its address: every later deploy reads its secrets there.
     for (const file of ["stacks/dns.ts", "stacks/proxy.ts"]) {
-      yield* deploy(file, { ...secrets, ...lab.environment });
+      // Adopted: Cloudflare's names and tunnel outlive the lab, whatever state it lost.
+      yield* deploy(file, { ...secrets, ...lab.environment }, ["--adopt"]);
     }
   }).pipe(Effect.scoped, Effect.provide([BunServices.layer, FetchHttpClient.layer]));
 

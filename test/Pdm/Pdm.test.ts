@@ -9,6 +9,7 @@ import * as Access from "@distilled.cloud/proxmox/access";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
@@ -17,6 +18,7 @@ import * as Order from "effect/Order";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Str from "effect/String";
+import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { Pdm, PdmAccess, privileges } from "../../src/Pdm/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
@@ -27,6 +29,7 @@ import * as Dev from "../fixtures/DevGuests.ts";
 import { docker } from "../fixtures/Docker.ts";
 import { actions } from "../fixtures/Plan.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
+import * as Tls from "../fixtures/Tls.ts";
 
 const harness = Dev.sshHarness();
 const pveReady = Deferred.makeUnsafe<Check.CheckStage>();
@@ -74,7 +77,17 @@ const fixture = beforeAll(
     );
     const pveAddress = pve.address;
     const http = yield* HttpClient.HttpClient;
-    return { guest, pve, http, pveAddress };
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({
+      prefix: yield* Owner.prefix("iae-pdm-test"),
+    });
+    yield* Tls.makeCa(directory);
+    const tls = yield* Tls.certificate({
+      directory,
+      name: "pdm.example.test",
+      addresses: [guest.address],
+    });
+    return { guest, pve, http, pveAddress, tls, ca: `${directory}/ca.pem` };
   }),
   { timeout: 600_000 },
 );
@@ -124,11 +137,13 @@ const lab = (
   address: string,
   fingerprint: string,
   rootPasswordHash: Redacted.Redacted,
+  tls: Tls.Certificate,
 ) =>
   Effect.gen(function* () {
     const torus = yield* PdmAccess("torus-access");
     yield* Pdm("pdm", {
       guest: { host },
+      tls: { certificate: tls.certificate, key: tls.key },
       rootPasswordHash,
       machines: { torus: { address, fingerprint, token: torus } },
     });
@@ -139,7 +154,7 @@ test.provider(
   "PDM's access on Proxmox VE and PDM on its guest: the remote holds the token, the token sees what PDM needs, all of it goes with the stack",
   (stack) =>
     Effect.gen(function* () {
-      const { guest, pve, http, pveAddress } = yield* fixture;
+      const { guest, pve, http, pveAddress, tls, ca } = yield* fixture;
       const asRoot = <A, E>(
         effect: Effect.Effect<A, E, Proxmox.Credentials | HttpClient.HttpClient>,
       ) =>
@@ -153,7 +168,7 @@ test.provider(
         );
       yield* stack.destroy();
       const hash = yield* sha512Crypt(rootPassword);
-      const lab1 = lab(guest.address, pveAddress, pve.fingerprint, hash);
+      const lab1 = lab(guest.address, pveAddress, pve.fingerprint, hash, tls);
 
       const deployed = yield* stack.deploy(lab1);
       expect(deployed.authid).toBe("pdm@pve!pdm");
@@ -194,6 +209,17 @@ test.provider(
         "systemctl is-active proxmox-datacenter-api proxmox-datacenter-privileged-api",
       );
       expect(services).toBe("active\nactive");
+      // Its web UI shows the certificate it was given.
+      const page = yield* Process.run("curl", [
+        "-s",
+        "--fail",
+        "--max-time",
+        "10",
+        "--cacert",
+        ca,
+        `https://${guest.address}:8443/`,
+      ]);
+      expect(page).toContain("Proxmox Datacenter Manager");
       // root logs in to PDM with its password; PDM reaches the machine with the token, trusting its certificate by the
       // fingerprint.
       const nodes = yield* pdmGet(guest, "/pve/remotes/torus/nodes");
@@ -225,7 +251,7 @@ test.provider(
 
       // A new password: only its hash reaches the guest, and root logs in with it.
       const newHash = yield* sha512Crypt(newRootPassword);
-      yield* stack.deploy(lab(guest.address, pveAddress, pve.fingerprint, newHash));
+      yield* stack.deploy(lab(guest.address, pveAddress, pve.fingerprint, newHash, tls));
       yield* pdmGet(guest, "/version", newRootPassword);
       const shadow = yield* Dev.inGuest(guest, "getent shadow root | cut -d: -f2");
       expect(shadow).toBe(Redacted.value(newHash));

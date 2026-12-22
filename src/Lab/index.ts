@@ -1,4 +1,5 @@
 export * from "./Access.ts";
+export * from "./Alerts.ts";
 export * from "./Bootstrap.ts";
 export * from "./Core.ts";
 export * from "./Dns.ts";
@@ -7,6 +8,7 @@ export * from "./Guests.ts";
 export * from "./Logins.ts";
 export * from "./MachineToken.ts";
 export * from "./MachineTrust.ts";
+export * from "./Pdm.ts";
 export * from "./Platform.ts";
 export * from "./Proxy.ts";
 export * from "./Secret.ts";

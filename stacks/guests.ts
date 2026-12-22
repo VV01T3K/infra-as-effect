@@ -1,9 +1,12 @@
 // A live Proxmox machine's guests, as a stack of their own: each machine has its own API (docs/plan.md).
 //
+// It also makes PDM's login on the machine, and returns it for stacks/pdm.ts.
+//
 // Environment: PROXMOX_TOKEN_ID and PROXMOX_TOKEN_SECRET, the machine's API token (read-only is enough for a plan), and
 // a CA for the logins (stacks/live.ts).
 import * as PveApi from "@distilled.cloud/proxmox";
 import * as Alchemy from "alchemy";
+import { adopt } from "alchemy/AdoptPolicy";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -11,6 +14,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import { type LabGuest, LabGuests } from "../src/Lab/Guests.ts";
 import * as Live from "../src/Lab/Live.ts";
+import { PdmAccess } from "../src/Pdm/index.ts";
 import * as Host from "../src/providers/Host/index.ts";
 import * as Proxmox from "../src/providers/Proxmox/index.ts";
 import { liveLogins, state } from "./live.ts";
@@ -51,10 +55,15 @@ export const guestsStack = <const Name extends string>(
       ),
       state,
     },
-    LabGuests("guests", {
-      node: machine,
-      templates: Live.templates,
-      network: { ...Live.networks.infra, nameservers: Live.nameservers.bootstrap },
-      guests,
+    Effect.gen(function* () {
+      const made = yield* LabGuests("guests", {
+        node: machine,
+        templates: Live.templates,
+        network: { ...Live.networks.infra, nameservers: Live.nameservers.bootstrap },
+        guests,
+      });
+      // The machine outlives this stack's state, and so does a login made before: taken over, with a new token.
+      const pdm = yield* PdmAccess("pdm-access").pipe(adopt(true));
+      return { guests: made, pdm };
     }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "retain")),
   );

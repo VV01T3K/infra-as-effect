@@ -11,19 +11,22 @@ When the switch-over is done and verified, delete this folder, `test/migration/`
 
 Each is run by the owner, against the live lab, in this order within the switch-over.
 
-1. **Forgejo's secrets**, before the new Forgejo's first deploy: copies `forgejo_secret_key`,
-   `forgejo_internal_token`, `forgejo_jwt_secret` and `forgejo_admin_password` in `kv/services/forgejo` to the names
-   the new Forgejo reads (`secretKey`, `internalToken`, `jwtSecret`, `adminPassword`), keeping the old ones. Without
-   it the deploy makes a new `SECRET_KEY` and loses what Forgejo encrypted with it (second factors, mirror
-   credentials, webhook secrets). The deploy then adopts the secret.
+1. **The secrets**, in the old OpenBao, before its last backup (step 3): copies what the new stacks take to the names
+   they read (the list is `copies` in `migration/Secrets.ts`): Forgejo's, the Discord webhook, Samba's password, PDM's
+   root password (as a hash), Cloudflare's DNS token and account. The old ones stay. Without Forgejo's, its deploy
+   makes a new `SECRET_KEY` and loses what Forgejo encrypted with it (second factors, mirror credentials, webhook
+   secrets).
 
    ```sh
-   BAO_ADDR=https://<openbao> BAO_TOKEN=<a token that may read and write kv/services/forgejo> \
-     bun migration/main.ts forgejo-secrets kv/services/forgejo
+   BAO_ADDR=https://<openbao> BAO_TOKEN=<a token that may read and write kv/services> bun migration/main.ts secrets
    ```
 
    Running it again changes nothing; a new name that already holds another value fails, nothing written.
    Test: `test/migration/Forgejo.test.ts`.
+
+   Then the two the old lab has no counterpart for, which the owner makes and adds with `bao kv patch` (`put` would
+   drop the others): `apiToken` in `kv/services/cloudflare` (what for: `stacks/proxy.ts`; the bootstrap run needs it)
+   and, new, `authKey` in `kv/services/tailscale` (`stacks/tailscale.ts`).
 
 2. **Forgejo's backup**, converted to the new Forgejo's: infra-as-script backs Forgejo up as a `forgejo dump`; the new
    Forgejo's backup and restore hold its data volume as `forgejo.tar`. The conversion follows infra-as-script's
@@ -45,16 +48,18 @@ Each is run by the owner, against the live lab, in this order within the switch-
    so the new restore is the only restore. Both files hold Forgejo's secrets and data: delete them afterwards.
    Test: `test/migration/Forgejo.test.ts` (a real dump, made with infra-as-script's command, restored the new way).
 
-3. **OpenBao's last backup**, on kestrel, before the old guests stop (their nas holds the old backups):
+3. **OpenBao's last backup**, on kestrel, after step 1 and before the old guests stop (their nas holds the old backups):
 
    ```sh
+   /usr/local/sbin/infra-backup
    set -a; . /etc/infra-backup/restic.env; set +a
    mkdir -m 700 -p /root/import/openbao
    restic dump latest openbao.tar --tag openbao | tar -xf - -C /root/import/openbao
    ```
 
-4. **The bootstrap run**: the guests, restic, OpenBao with its data, and OpenBao's SSH CAs (docs/decisions.md, "The
-   first build signs with a temporary SSH CA").
+4. **The bootstrap run**: the guests, restic, OpenBao with its data, OpenBao's SSH CAs, DNS and the proxy
+   (docs/decisions.md, "The first build signs with a temporary SSH CA"). It makes PDM's token on each machine anew, so
+   the old PDM needs `mise run service pdm` again if the switch-over is rolled back.
 
    ```sh
    bun migration/bootstrap.ts
@@ -80,6 +85,9 @@ Each is run by the owner, against the live lab, in this order within the switch-
    with the tag of the job's nightly backup, and lists the job's snapshots. A missing or empty folder fails, nothing
    written. Delete the folders afterwards (they hold secrets). Not imported: OpenTofu's state and Arcane (retired).
    Test: `test/migration/BackupImport.test.ts`.
+
+6. **The other stacks**, in any order: `forgejo` (before step 5), `platform`, `alerts`, `samba`, `tailscale` and `pdm`,
+   each `alchemy deploy --stage live stacks/<name>.ts`.
 
 ## Tests that go with it
 

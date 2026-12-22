@@ -366,3 +366,10 @@ export const forgejo = {
   repository: { owner: "voitech", name: "infra-as-effect", description: "The lab's code" },
   jobImage,
 } as const;
+
+/** interloper on the tailnet: its tag, and the networks it leads to (the personal one, the machines', the guests'). */
+export const tailnet = {
+  tags: ["tag:interloper"],
+  routes: ["10.0.0.0/24", "10.1.0.0/24", "10.20.0.0/24"],
+  exitNode: true,
+} as const;

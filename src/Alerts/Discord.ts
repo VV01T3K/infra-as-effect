@@ -21,7 +21,8 @@ export interface Discord {
 }
 
 const directoryPath = "/etc/infra-alert";
-export const scriptPath = "/usr/local/sbin/infra-alert";
+// Not sbin: Alpine has no /usr/local/sbin.
+export const scriptPath = "/usr/local/bin/infra-alert";
 
 /**
  * Posts its arguments, or else its standard input, prefixed with the machine's name. Plain sh, awk and curl, on
@@ -45,7 +46,7 @@ printf 'url = "%s"\\n' "$(cat ${directoryPath}/discord-webhook)" \\
 `;
 
 /**
- * Discord alerts from `target`: `/usr/local/sbin/infra-alert <message>` posts to the channel (also by hand, for a
+ * Discord alerts from `target`: `/usr/local/bin/infra-alert <message>` posts to the channel (also by hand, for a
  * test). The first deploy, and every deploy that writes the webhook anew, posts a test message, and fails if it
  * doesn't go through.
  */
