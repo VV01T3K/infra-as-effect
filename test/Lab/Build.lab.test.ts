@@ -551,6 +551,11 @@ const backUp = (f: Fixture, declared: unknown) =>
     expect(taken.length).toBeGreaterThan(0);
   });
 
+/** Shell that sets `source` to the directory of the data volume mounted at `path` in `container`. */
+const volumeSource = (options: { readonly container: string; readonly path: string }) =>
+  `source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "${options.path}"}}{{.Source}}{{end}}{{end}}' ${options.container})
+[ -n "$source" ] || { echo "no ${options.path} volume in ${options.container}" >&2; exit 1; }`;
+
 /**
  * Puts a job's latest snapshot into the data volume mounted at `path` in `container`: restored and verified next to
  * it (`Restic.restore`), then, with the container stopped, the volume emptied and `unpack` run (`"$source"` is the
@@ -574,8 +579,7 @@ const restoreVolume = (
     yield* f.client.run(
       job.host,
       `set -e
-source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "${options.path}"}}{{.Source}}{{end}}{{end}}' ${options.container})
-[ -n "$source" ] || { echo "no ${options.path} volume in ${options.container}" >&2; exit 1; }
+${volumeSource(options)}
 docker stop ${options.container} >/dev/null
 find "$source" -mindepth 1 -delete
 ${options.unpack(restored)}
@@ -583,6 +587,20 @@ docker start ${options.container} >/dev/null
 rm -rf ${restored}`,
     );
   });
+
+/** Empties the data volume mounted at `path` in `container` on `host`, and starts the container again. */
+const emptyVolume = (
+  f: Fixture,
+  options: { readonly host: string; readonly container: string; readonly path: string },
+) =>
+  f.client.run(
+    options.host,
+    `set -e
+${volumeSource(options)}
+docker stop ${options.container} >/dev/null
+find "$source" -mindepth 1 -delete
+docker start ${options.container} >/dev/null`,
+  );
 
 /** Every service answers. */
 const answers = (f: Fixture, hosts: Lab.Hosts, traefik: string) =>
@@ -822,15 +840,20 @@ test.provider(
                 path: forgejoData,
                 unpack: (restored) => `tar -C "$source" -xpf ${restored}/forgejo.tar`,
               }).pipe(within("restoring Forgejo's data", "3 minutes"));
-              for (const job of [services.jobs.dnsZoltan, services.jobs.dnsEngi]) {
-                yield* restoreVolume(f, {
-                  job,
-                  container: "technitium",
-                  path: "/etc/dns",
-                  unpack: (restored) => `cp -a ${restored}/. "$source"/`,
-                }).pipe(within("restoring a DNS server's data", "3 minutes"));
-              }
-              // Again, now that Forgejo and the DNS servers hold their data from before: what the stack keeps in them
+              // Of the DNS servers only the cluster's primary. engi joins it from nothing at the next deploy: two copies
+              // restored side by side can differ and never notice (docs/decisions.md).
+              yield* restoreVolume(f, {
+                job: services.jobs.dnsZoltan,
+                container: "technitium",
+                path: "/etc/dns",
+                unpack: (restored) => `cp -a ${restored}/. "$source"/`,
+              }).pipe(within("restoring the DNS primary's data", "3 minutes"));
+              yield* emptyVolume(f, {
+                host: hosts.engi.host,
+                container: "technitium",
+                path: "/etc/dns",
+              }).pipe(within("emptying engi's DNS data", "1 minute"));
+              // Again, now that Forgejo and the DNS primary hold their data from before: what the stack keeps in them
               // (the runners' registrations, the cluster, the zone) is checked against it and made again where missing.
               yield* f.services
                 .deploy(Lab.labServices(servicesProps).pipe(takeOver))

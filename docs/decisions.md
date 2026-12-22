@@ -276,6 +276,11 @@ record the new reason here.
   Forgejo's and Technitium's volumes are restored once their containers have started on empty ones, and the
   services deployed again, since a volume's name is known only once the stack makes it; restoring into a volume
   before its container first starts would need the components to take a snapshot to restore from.
+  Of the DNS servers only the cluster's primary is restored; the other's volume is emptied and it joins again, taking
+  everything from the primary. The two backups are of different moments, and a secondary copies a zone only when the
+  primary's serial is higher: restored side by side they can hold different contents under one serial for good, and
+  after a renewed certificate the secondary then refuses the primary, so it can't even leave (reproduced 2026-12-23).
+  Both servers keep their backup: the secondary's is for the day the primary's is lost.
 - **The check stage hosts guests as the lab does, with no way out** (2026-12-07; phase 3 step 9). Packages come
   only from the allowlisted Squid mirror above. The node's SSH takes a key made at build time, used only to step the
   clock and make it trust the run's `CertificateAuthority`; guests are reached through the node (`ProxyJump`) and
