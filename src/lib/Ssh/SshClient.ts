@@ -103,10 +103,10 @@ const configLines = (options: Record<string, string>, indent = ""): string =>
   );
 
 /**
- * The SSH key exchanges a quantum computer can't undo later (docs/decisions.md, "Post-quantum"): each joins ML-KEM or
- * NTRU Prime with X25519. The only ones used, by clients and by the guests' servers, so none falls back.
+ * The SSH key exchange a quantum computer can't undo later (docs/decisions.md, "Post-quantum"): NIST's ML-KEM joined
+ * with X25519. The only one used, by clients and by the guests' servers, so none falls back.
  */
-export const postQuantumKex = "mlkem768x25519-sha256,sntrup761x25519-sha512";
+export const postQuantumKex = "mlkem768x25519-sha256";
 
 /** A host name ssh_config can match: no pattern characters, spaces or quotes. */
 const plainHost = /^[A-Za-z0-9._:-]+$/;

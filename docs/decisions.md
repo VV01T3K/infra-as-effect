@@ -20,8 +20,9 @@ record the new reason here.
   password manager and zoltan together loses the backups too, so a printed copy is advised.
 - **Post-quantum key exchange, required where both ends are ours** (2026-12-22, owner). Traffic recorded today could be
   decrypted once a quantum computer exists, so what matters now is how keys are agreed.
-  - Required, no fallback: SSH from the stacks, to the guests and from restic (`postQuantumKex`), and the Cloudflare
-    tunnel (`--post-quantum`, over QUIC). Since cloudflared 2026.12.2 that flag also turns on Cloudflare's beta of
+  - Required, no fallback: SSH from the stacks, to the guests and from restic (`postQuantumKex`: ML-KEM with X25519,
+    the standard every OpenSSH here has), zoltan's Traefik to the apps' proxy on mantis, and the Cloudflare tunnel
+    (`--post-quantum`, over QUIC). Since cloudflared 2026.12.2 that flag also turns on Cloudflare's beta of
     ML-DSA certificates, so every start needs `api.cftunnel.com`. If the beta keeps the tunnel down, drop the flag
     and keep QUIC: it still offers X25519MLKEM768 first, but accepts a classical P-256.
   - Used by default, measured 2026-12-22 (X25519MLKEM768): Traefik, Proxmox VE's API and Bun's `fetch`. Traefik still
@@ -30,9 +31,15 @@ record the new reason here.
   - Data at rest needs nothing: restic, OpenBao and the state use AES-256.
   - Not yet: Technitium's web API, which only the lab's network reaches (its image has OpenSSL 3.0; 3.5 is the first
     with ML-KEM). The router's API is measured with its first read-only plan.
-  - Signatures (SSH certificates, web certificates, the YubiKeys) stay classical: forging one needs the quantum
-    computer at the time of the login, so nothing recorded today is at risk. Revisit when OpenSSH and Let's Encrypt
-    issue post-quantum ones.
+  - Signatures (logins and certificates) stay classical for now: forging one needs the quantum computer at the time of
+    the login, so nothing recorded today is at risk. They are next, though: Cloudflare moved its own target for them
+    from 2029 to 2027 (https://blog.cloudflare.com/project-quantum-leap/). What each waits for, on 2026-12-22:
+    - SSH: `ssh-mldsa44-ed25519` needs OpenSSH 10.6 on both ends (Alpine 3.24 has 10.3; Debian 13 has 10.0, and 10.6
+      in its backports), and an OpenBao whose SSH engine signs with it (2.7 has ML-DSA in PKI and Transit only). Until
+      then login certificates last hours.
+    - Public names: Cloudflare gives sites behind it post-quantum certificates (Merkle Tree Certificates) from 2027 by
+      itself. Traefik's own come from Let's Encrypt, when it issues them.
+    - The YubiKeys: their keys are classical, and new firmware can't be put on one.
 - **The first build signs with a temporary SSH CA, then OpenBao's takes over** (2026-12-20, owner; "Bootstrap").
   OpenBao's SSH engines run on zoltan, which has to be reached over SSH before OpenBao exists. So the build from
   nothing runs with `CertificateAuthority.makeLocal` on the deploying computer: the guests trust that CA, and it is

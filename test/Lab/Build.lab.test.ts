@@ -385,7 +385,8 @@ const seconds = (from: number, to: number) => Math.round((to - from) / 1000);
 
 /**
  * What the node and its guests looked like when a step failed: the node's load, iowait and running tasks, its ARP
- * table, and each guest's MAC, address, SSH listener and containers. Logged, never failing, a minute at most.
+ * table, each guest's MAC, address, SSH listener and containers, and the DNS servers' own logs (a node has refused to
+ * leave the cluster because it lacked the primary's TLSA record, 2026-12-22). Logged, never failing, a minute at most.
  */
 const diagnose = (f: Fixture) =>
   f.client
@@ -398,6 +399,7 @@ echo "== neighbours"; ip neigh show dev vmbr0
 for id in $(pct list | tail -n +2 | grep -w running | cut -d" " -f1); do
   echo "== guest $id"
   timeout 8 pct exec $id -- sh -c "ip -o link show eth0; ip -o -4 addr show eth0; (netstat -ltn || ss -ltn) 2>/dev/null | grep :22; ! command -v docker >/dev/null || timeout 5 docker ps -a --format \\"{{.Names}} {{.Status}}\\""
+  timeout 8 pct exec $id -- sh -c "docker exec technitium sh -c \\"tail -n 80 /var/log/technitium/dns/*.log\\" 2>/dev/null"
 done'`,
     )
     .pipe(

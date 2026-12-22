@@ -182,6 +182,17 @@ test.provider(
       const frontFor = yield* forwardedFor(viaFront);
       expect(frontFor).toContain(claimed);
 
+      // Only post-quantum: a client that offers just the classical exchange is refused, the hybrid one is taken.
+      const handshake = (group: string) =>
+        Process.run("sh", [
+          "-c",
+          `openssl s_client -connect ${mantis.address}:443 -servername ${serverName} -groups ${group} </dev/null`,
+        ]);
+      const hybrid = yield* handshake("X25519MLKEM768");
+      expect(hybrid).toContain("Negotiated TLS1.3 group: X25519MLKEM768");
+      const classical = yield* Effect.flip(handshake("X25519"));
+      expect(classical.message).toContain("handshake failure");
+
       // A name no app has, and one whose labels name another network: Traefik's own 404.
       const nothing = yield* status(mantis, caFile, "nothing");
       expect(nothing).toBe("404");

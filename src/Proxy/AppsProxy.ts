@@ -90,9 +90,15 @@ const settings = (network: string, front: string) => ({
   },
 });
 
-/** The certificate it shows for every name. */
+/**
+ * The certificate it shows for every name, and post-quantum connections only: its one client is the front proxy, which
+ * offers them (docs/decisions.md, "Post-quantum").
+ */
 const tlsSettings = {
   tls: {
+    options: {
+      default: { minVersion: "VersionTLS13", curvePreferences: ["X25519MLKEM768"] },
+    },
     stores: {
       default: {
         defaultCertificate: {
