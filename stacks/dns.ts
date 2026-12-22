@@ -10,12 +10,18 @@ import * as Guests from "../src/Guests/index.ts";
 import { backupsOn } from "../src/Lab/Core.ts";
 import { Dns, dnsCredentials } from "../src/Lab/Dns.ts";
 import * as Live from "../src/Lab/Live.ts";
-import { openBao } from "../src/Lab/Logins.ts";
 import * as DockerSsh from "../src/providers/Docker/index.ts";
 import * as Host from "../src/providers/Host/index.ts";
-import * as OpenBao from "../src/providers/OpenBao/index.ts";
 import * as Technitium from "../src/providers/Technitium/index.ts";
-import { base, dockerConfig, guests, liveLogins, state } from "./live.ts";
+import {
+  base,
+  dockerConfig,
+  guests,
+  liveLogins,
+  openBaoClient,
+  openBaoProviders,
+  state,
+} from "./live.ts";
 
 export default Alchemy.Stack(
   "dns",
@@ -24,15 +30,11 @@ export default Alchemy.Stack(
       Host.providers(),
       DockerSsh.providers(),
       Backups.providers(),
-      OpenBao.providers(),
+      openBaoProviders,
       Technitium.providers().pipe(
-        Layer.provide(dnsCredentials.pipe(Layer.provide(OpenBao.OpenBaoClient.layer))),
+        Layer.provide([dnsCredentials.pipe(Layer.provide(openBaoClient)), FetchHttpClient.layer]),
       ),
-    ).pipe(
-      Layer.provide([liveLogins, dockerConfig, openBao]),
-      Layer.provide(FetchHttpClient.layer),
-      Layer.orDie,
-    ),
+    ).pipe(Layer.provide([liveLogins, dockerConfig]), Layer.orDie),
     state,
   },
   Effect.gen(function* () {

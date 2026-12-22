@@ -38,6 +38,17 @@ const brokenPem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\
 
 const bad = (backend: string) => `backend "${backend}" has no PEM certificates alone in tls.ca`;
 
+/** The routes of a lab whose one backend is a container on the proxy's machine. */
+const inContainer = (container: string) =>
+  Inventory.routes(
+    Inventory.make({
+      ...lab,
+      hosts: { zoltan: { address: "10.0.0.5" } },
+      backends: { vault: { host: "zoltan", container, port: 8200 } },
+      routes: { bao: { backend: "vault", exposure: "lan" } },
+    }),
+  );
+
 describe("Inventory", () => {
   test("a backend or route naming something the inventory lacks does not compile", () => {
     Inventory.make({
@@ -145,6 +156,16 @@ describe("Inventory", () => {
           }),
         );
         expect(Arr.map(routes, (route) => route.tls?.ca)).toEqual([`${testCa}${testCa}`]);
+      }),
+    ));
+
+  test("a backend in a container on the proxy's machine is reached by its name", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const routes = yield* inContainer("openbao");
+        expect(Arr.map(routes, (route) => route.url)).toEqual(["http://openbao:8200"]);
+        const error = yield* inContainer("not/a/name").pipe(Effect.flip);
+        expect(error.message).toContain('backend "vault" has no valid container name');
       }),
     ));
 

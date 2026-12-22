@@ -31,7 +31,7 @@ use_container_labels: true
 export interface CrowdSecProps {
   readonly target: Target;
   /** The key Traefik's bouncer logs in with. Changing it later needs the old bouncer removed by hand (`cscli`). */
-  readonly bouncerKey: Redacted.Redacted;
+  readonly bouncerKey: Input<Redacted.Redacted>;
   /**
    * For stages with no way out: the local API only, no agent (it installs hub items at every start) and no Central
    * API. Decisions come only from `cscli decisions add`.
@@ -57,7 +57,7 @@ export interface Bouncer {
   readonly network: Input<string>;
   /** `host:port` of the local API on that network. */
   readonly lapi: string;
-  readonly key: Redacted.Redacted;
+  readonly key: Input<Redacted.Redacted>;
   readonly decisionCacheSeconds: number;
 }
 

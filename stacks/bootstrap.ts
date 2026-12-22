@@ -1,5 +1,6 @@
 // Builds the lab's base from nothing, or goes on where such a run stopped (`Lab.bootstrap`): the guests, restic and
-// OpenBao with its data from the newest backup, and OpenBao's SSH CAs. Then everyday deploys take over.
+// OpenBao with its data from the newest backup, OpenBao's SSH CAs, then DNS and the proxy, which OpenBao is reached
+// through. Then everyday deploys take over.
 //   bun stacks/bootstrap.ts
 // It asks for the secrets it needs (the owner's password manager has them) and, once, for a YubiKey. The switch-over
 // from infra-as-script starts it with its own steps in between: migration/bootstrap.ts.
@@ -108,7 +109,7 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
         { concurrency: 1, discard: true },
       );
 
-    yield* Lab.bootstrap<
+    const lab = yield* Lab.bootstrap<
       E | StepError,
       ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
     >({
@@ -149,6 +150,10 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
         ),
       access: (logins) => deploy("stacks/access.ts", { ...secrets, ...logins.environment }),
     });
+    // OpenBao's name and its address: every later deploy reads its secrets there.
+    for (const file of ["stacks/dns.ts", "stacks/proxy.ts"]) {
+      yield* deploy(file, { ...secrets, ...lab.environment });
+    }
   }).pipe(Effect.scoped, Effect.provide([BunServices.layer, FetchHttpClient.layer]));
 
 if (import.meta.main) {

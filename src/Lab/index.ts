@@ -6,3 +6,6 @@ export * from "./Guests.ts";
 export * from "./Logins.ts";
 export * from "./MachineToken.ts";
 export * from "./MachineTrust.ts";
+export * from "./Platform.ts";
+export * from "./Proxy.ts";
+export * from "./Secret.ts";

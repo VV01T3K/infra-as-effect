@@ -24,6 +24,8 @@ import {
   type CoreOutput,
   Dns,
   LabGuests,
+  LabPlatform,
+  LabProxy,
   type LabGuest,
   serviceCertificate,
 } from "../../src/Lab/index.ts";
@@ -31,7 +33,6 @@ import { Pdm, PdmAccess } from "../../src/Pdm/index.ts";
 import * as Platform from "../../src/Platform/Contract.ts";
 import * as Forgejo from "../../src/providers/Forgejo/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
-import * as Proxy from "../../src/Proxy/index.ts";
 import { Tailscale } from "../../src/Tailscale/index.ts";
 import { type PinnedImage, pinnedImage } from "../../src/Target.ts";
 import * as Acme from "../fixtures/Acme.ts";
@@ -224,7 +225,6 @@ export interface ServicesProps {
   readonly access: AccessOutput;
   readonly sambaPassword: Redacted.Redacted;
   readonly pdmRootPasswordHash: Redacted.Redacted;
-  readonly bouncerKey: Redacted.Redacted;
   readonly pebbleCa: string;
   /** interloper's login to the control plane: Headscale's here (`labStandIns`). */
   readonly tailscale: { readonly authKey: Redacted.Redacted; readonly loginServer: string };
@@ -301,7 +301,7 @@ export const labServices = (props: ServicesProps) =>
         mantis: { address: guests.mantis.address },
       },
       backends: {
-        openbao: { host: "zoltan", port: 8200 },
+        openbao: { host: "zoltan", container: "openbao", port: 8200 },
         apps: {
           host: "mantis",
           port: 443,
@@ -330,27 +330,23 @@ export const labServices = (props: ServicesProps) =>
     });
 
     // The public apps' proxy on mantis, and an app on it with the Platform's route labels.
-    const appsProxyTls = yield* certificate("appsProxy", "mantis");
-    const appsProxy = yield* Proxy.AppsProxy("apps-proxy", {
+    const platform = yield* LabPlatform("platform", {
       target: mantis,
-      tls: appsProxyTls,
+      address: guests.mantis.address,
+      serverName: serviceNames.appsProxy,
       front: guests.zoltan.address,
-    });
-    /** The Platform's outputs at this stage, as an app's labels take them. */
-    const platform = (network: string): Platform.Outputs => ({
-      docker: `host=ssh://root@${guests.mantis.address}`,
-      network,
-      domain: domains.public,
-      scheme: "https",
-      router: appsProxy.router,
-      secrets: { address: `http://${guests.zoltan.address}:8200`, path: "kv/data/apps" },
+      domains,
+      access: props.access,
+      openBaoAddress: `http://${guests.zoltan.address}:8200`,
     });
     yield* Docker.Container("shop", {
       context: mantis.context,
       image: yield* pinnedImage("shop-image", whoami, mantis),
-      networks: [{ name: appsProxy.network }],
-      labels: appsProxy.network.pipe(
-        Output.map((network) => Platform.routeLabels(platform(network), shop.name, shop.port)),
+      networks: [{ name: platform.network }],
+      labels: platform.network.pipe(
+        Output.map((network) =>
+          Platform.routeLabels({ ...platform, network }, shop.name, shop.port),
+        ),
       ),
       restart: "unless-stopped",
       dnsSearch: ["."],
@@ -358,25 +354,16 @@ export const labServices = (props: ServicesProps) =>
     });
 
     // The proxy: Cloudflare's edge and its tunnel, CrowdSec, Traefik, and Pebble for its certificates.
-    const edge = yield* Proxy.Edge("edge", {
-      inventory,
-      zone: domains.public,
-      tunnel: "lab",
-      origin: ingress.proxy,
-    });
     const pebble = yield* Acme.Pebble(zoltan);
-    const crowdsec = yield* Proxy.CrowdSec("crowdsec", {
-      target: zoltan,
-      bouncerKey: props.bouncerKey,
-      offline: true,
-    });
-    const traefik = yield* Proxy.Traefik("traefik", {
+    const proxy = yield* LabProxy("proxy", {
       target: zoltan,
       inventory,
+      access: props.access,
       acme: Acme.acme({ ca: props.pebbleCa, email: `admin@${domains.public}` }),
-      crowdsec: crowdsec.bouncer,
-      networks: [pebble.network],
-      tunnel: { token: edge.tunnel.token, ...ingress, edge: tunnelEdge },
+      networks: [pebble.network, core.openbao.network],
+      edge: { zone: domains.public, tunnel: "lab" },
+      ingress: { ...ingress, edge: tunnelEdge },
+      offline: true,
     });
 
     // Remote access: interloper, a tagged node offering the lab's network and an exit.
@@ -482,7 +469,7 @@ export const labServices = (props: ServicesProps) =>
 
     return {
       forgejo: forgejo.url,
-      traefik: traefik.container.name,
+      traefik: proxy.traefik,
       primary: dns.primary,
       repository: repo.id,
       jobs: {

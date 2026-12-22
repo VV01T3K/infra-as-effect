@@ -5,7 +5,6 @@ import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Record from "effect/Record";
-import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Data from "../Backups/Data.ts";
 import type * as Restic from "../Backups/Restic.ts";
@@ -14,6 +13,7 @@ import type * as Inventory from "../Inventory.ts";
 import * as OpenBao from "../providers/OpenBao/index.ts";
 import * as Technitium from "../providers/Technitium/index.ts";
 import { type AccessOutput, mounts, serviceCertificate } from "./Access.ts";
+import { readSecret } from "./Secret.ts";
 
 /** Where in the kv engine the DNS administrator's password is. */
 const secretPath = "services/technitium";
@@ -109,21 +109,20 @@ export const Dns = <HostName extends string, BackendName extends string, RouteNa
     }),
   );
 
-const Stored = Schema.Struct({ data: Schema.Struct({ adminPassword: Schema.String }) });
 const Certificate = Schema.Struct({ certificate: Schema.String });
 
 /** The DNS administrator, with the password and the CA of the servers' certificates as OpenBao has them now. */
 export const dnsLogin = (bao: OpenBao.OpenBaoClient["Service"]) =>
   Effect.gen(function* () {
-    const stored = yield* bao
-      .read(`${mounts.kv}/data/${secretPath}`, "reading the DNS administrator's password", Stored)
-      .pipe(Effect.flatMap(Effect.fromNullishOr));
+    const secret = yield* readSecret(secretPath, ["adminPassword"]).pipe(
+      Effect.provideService(OpenBao.OpenBaoClient, bao),
+    );
     const ca = yield* bao
       .read(`${mounts.pki}/cert/ca`, "reading the services' CA", Certificate)
       .pipe(Effect.flatMap(Effect.fromNullishOr));
     const login: Technitium.Login = {
       username: "admin",
-      password: Redacted.make(stored.data.adminPassword),
+      password: secret("adminPassword"),
       ca: ca.certificate,
     };
     return login;

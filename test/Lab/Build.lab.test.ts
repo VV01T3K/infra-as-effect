@@ -110,7 +110,6 @@ const within =
     );
 const resticPassword = secret();
 const sambaPassword = secret();
-const bouncerKey = secret();
 const sealKey = Redacted.make(
   Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64"),
 );
@@ -800,7 +799,6 @@ test.provider(
               access,
               sambaPassword,
               pdmRootPasswordHash: f.pdmRootPasswordHash,
-              bouncerKey,
               pebbleCa: f.pebbleCa,
               tailscale: { authKey, loginServer: `https://${zoltan.address}:${Lab.headscalePort}` },
               discordWebhook: Redacted.make(Webhook.webhook),

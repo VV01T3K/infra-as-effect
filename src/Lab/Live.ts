@@ -274,7 +274,8 @@ export const inventory = (ca: string) =>
       interloper: { address: guests.torus.interloper.address },
     },
     backends: {
-      openbao: { host: "zoltan", port: 8200 },
+      // Plain HTTP on its Docker network alone: Traefik joins it.
+      openbao: { host: "zoltan", container: "openbao", port: 8200 },
       forgejo: { host: "zoltan", port: 3000, tls: { serverName: serviceNames.forgejo, ca } },
       pdm: { host: "pdm-guest", port: 8443, tls: { serverName: serviceNames.pdm, ca } },
       router: {
@@ -335,4 +336,19 @@ export const dns = {
     // Research Cruise's error reports: its Sentry organization alone, so other Sentry traffic stays blocked.
     "o4511473684840448.ingest.de.sentry.io",
   ],
+} as const;
+
+/** Cloudflare's side of the lab: the zone the public domain is in, and the tunnel to zoltan. */
+export const edge = {
+  zone: domains.public,
+  tunnel: "lab",
+  // `lab` gets a record of its own, so the zone's wildcard, another server's, never answers for the names below it.
+  records: [{ name: domains.lan, type: "TXT", content: "names for the lab's own networks" }],
+} as const;
+
+/** The tunnel's private network on zoltan, clear of Docker's own pools. */
+export const ingress = {
+  subnet: "172.31.255.0/29",
+  connector: "172.31.255.2",
+  proxy: "172.31.255.3",
 } as const;

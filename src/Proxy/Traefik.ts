@@ -39,7 +39,8 @@ export type AcmeDns =
 export interface Acme {
   /** The ACME directory, e.g. Let's Encrypt's. No default: a test must never reach a real one by accident. */
   readonly server: string;
-  readonly email: string;
+  /** @default none: the account has no address */
+  readonly email?: string;
   readonly dns: AcmeDns;
   /** PEM of a CA to trust for the ACME server, besides the system's (Pebble's test CA). */
   readonly ca?: string;
@@ -180,7 +181,7 @@ const renderStatic = (acme: Acme, connector: string | undefined) => {
       [resolver]: {
         acme: {
           caServer: acme.server,
-          email: acme.email,
+          ...(acme.email === undefined ? {} : { email: acme.email }),
           storage: "/acme/acme.json",
           dnsChallenge: dns,
         },

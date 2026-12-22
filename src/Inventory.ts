@@ -31,6 +31,11 @@ export interface BackendTls {
 export interface Backend<HostName extends string> {
   /** The host it runs on. */
   readonly host: HostName;
+  /**
+   * Its container's name, for a service on the proxy's own machine that publishes no port: the proxy joins its Docker
+   * network and reaches it by this name. None: at the host's address.
+   */
+  readonly container?: string;
   /** The port it serves on. */
   readonly port: number;
   /** Served over HTTPS, with a certificate from `tls.ca`; none: plain HTTP. */
@@ -132,7 +137,7 @@ export interface ResolvedRoute {
   readonly domain: string;
   /** The backend's name. */
   readonly backend: string;
-  /** The backend's address: `http://<host's address>:<port>`, or `https://` with `tls`. */
+  /** The backend's address: `http://<host's address or container>:<port>`, or `https://` with `tls`. */
   readonly url: string;
   /** How the backend proves itself, when it serves HTTPS. */
   readonly tls?: BackendTls;
@@ -196,7 +201,10 @@ const resolve = (
   if (!ipv4.test(host.address) && !isDnsName(host.address)) {
     problems.push(`host "${backend.host}" has no valid address ("${host.address}")`);
   }
-  const { tls } = backend;
+  const { tls, container } = backend;
+  if (container !== undefined && !label.test(container)) {
+    problems.push(`backend "${route.backend}" has no valid container name ("${container}")`);
+  }
   if (tls !== undefined && !isDnsName(tls.serverName)) {
     problems.push(`backend "${route.backend}" has no valid tls.serverName ("${tls.serverName}")`);
   }
@@ -214,7 +222,7 @@ const resolve = (
         hostName,
         domain,
         backend: route.backend,
-        url: `${tls === undefined ? "http" : "https"}://${host.address}:${backend.port}`,
+        url: `${tls === undefined ? "http" : "https"}://${container ?? host.address}:${backend.port}`,
         ...(tls === undefined || Option.isNone(ca) ? {} : { tls: { ...tls, ca: ca.value } }),
       });
 };

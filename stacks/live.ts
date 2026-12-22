@@ -9,14 +9,18 @@ import { Stage } from "alchemy/Stage";
 import { State } from "alchemy/State";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import { AccessOutput } from "../src/Lab/Access.ts";
 import { CoreOutput } from "../src/Lab/Core.ts";
 import * as Live from "../src/Lab/Live.ts";
-import { logins, type Reach } from "../src/Lab/Logins.ts";
+import { logins, openBao, type Reach } from "../src/Lab/Logins.ts";
+import { readSecret } from "../src/Lab/Secret.ts";
 import { state } from "../src/Platform/Contract.ts";
+import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
+import { providers } from "../src/providers/OpenBao/Providers.ts";
 
 export { state };
 
@@ -33,6 +37,19 @@ export const guestNames = Arr.flatMap(Record.toEntries(guests), ([name, guest]) 
 export const reach: Reach = { machines: Live.machines, guests: guestNames };
 
 export const liveLogins = logins(reach);
+
+/** OpenBao, for what a stack makes in it and what it reads from it. */
+export const openBaoProviders = providers().pipe(Layer.provide([openBao, FetchHttpClient.layer]));
+export const openBaoClient = OpenBaoClient.layer.pipe(
+  Layer.provide([openBao, FetchHttpClient.layer]),
+);
+
+/** `readSecret` in a stack: read in the plan, so a missing one fails it. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- as `readSecret`.
+export const secret = <const Key extends string>(path: string, keys: ReadonlyArray<Key>) =>
+  // A stack's own effect: nothing above it has the client.
+  // oxlint-disable-next-line effecttsgo/strict-effect-provide
+  readSecret(path, keys).pipe(Effect.provide(openBaoClient));
 
 /** The Docker CLI's settings, apart from the owner's: the contexts the stacks make are in them. */
 export const dockerConfig = Layer.succeed(DockerEnvironment, {
