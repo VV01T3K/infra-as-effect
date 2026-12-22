@@ -9,12 +9,17 @@ import type { Providers } from "./Providers.ts";
 export interface InstanceProps {
   /** The Forgejo, and the administrator the deploy logs in as. */
   forgejo: Connection;
+  /**
+   * Its `ROOT_URL`, which its job tokens name, when `forgejo` reaches it at another address.
+   * @default forgejo.url
+   */
+  rootUrl?: string;
   /** Changes when Forgejo is replaced, e.g. its container's id: the next deploy waits for the new one. */
   revision?: string;
 }
 
 export interface InstanceAttributes {
-  /** Forgejo's address, its `ROOT_URL`. */
+  /** Where the deploy reaches Forgejo. */
   url: string;
   /** What Forgejo answers as its version. */
   version: string;
@@ -46,13 +51,13 @@ export interface Instance extends Resource<
 
 export const Instance = Resource<Instance>("Forgejo.Instance");
 
-const observe = Effect.fnUntraced(function* (forgejo: Session) {
+const observe = Effect.fnUntraced(function* (forgejo: Session, rootUrl: string | undefined) {
   const found = yield* forgejo.call("reading Forgejo's version", Misc.getVersion({}));
   const root = `${forgejo.url}/`;
   const attributes: InstanceAttributes = {
     url: root,
     version: found.version ?? "",
-    issuer: `${root}api/actions`,
+    issuer: `${rootUrl ?? root}api/actions`,
     jwksUrl: `${root}api/actions/.well-known/keys`,
   };
   return attributes;
@@ -67,7 +72,9 @@ export const InstanceProvider = Provider.effect(
       // Only one this resource deployed: there is nothing to take over.
       read: Effect.fn(function* ({ olds, output }) {
         if (output === undefined) return undefined;
-        return yield* session(olds.forgejo).pipe(Effect.flatMap(observe));
+        return yield* session(olds.forgejo).pipe(
+          Effect.flatMap((forgejo) => observe(forgejo, olds.rootUrl)),
+        );
       }),
 
       diff: Effect.fn(function* ({ news, olds, output }) {
@@ -75,15 +82,21 @@ export const InstanceProvider = Provider.effect(
         if (output === undefined || news.revision !== olds.revision) {
           return { action: "update" } as const;
         }
-        const now = yield* session(news.forgejo).pipe(Effect.flatMap(observe));
-        return now.url === output.url && now.version === output.version
+        const now = yield* session(news.forgejo).pipe(
+          Effect.flatMap((forgejo) => observe(forgejo, news.rootUrl)),
+        );
+        return now.url === output.url &&
+          now.issuer === output.issuer &&
+          now.version === output.version
           ? ({ action: "noop" } as const)
           : ({ action: "update" } as const);
       }),
 
       reconcile: Effect.fn(function* ({ news }) {
         yield* waitUntilReady(news.forgejo);
-        return yield* session(news.forgejo).pipe(Effect.flatMap(observe));
+        return yield* session(news.forgejo).pipe(
+          Effect.flatMap((forgejo) => observe(forgejo, news.rootUrl)),
+        );
       }),
 
       delete: () => Effect.void,

@@ -13,7 +13,6 @@ import * as Schema from "effect/Schema";
 import * as Alerts from "../../src/Alerts/index.ts";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Backups from "../../src/Backups/index.ts";
-import * as Git from "../../src/Git/index.ts";
 import * as Guests from "../../src/Guests/index.ts";
 import * as Inventory from "../../src/Inventory.ts";
 import {
@@ -23,16 +22,14 @@ import {
   Core,
   type CoreOutput,
   Dns,
+  LabForgejo,
   LabGuests,
   LabPlatform,
   LabProxy,
   type LabGuest,
-  serviceCertificate,
 } from "../../src/Lab/index.ts";
 import { Pdm, PdmAccess } from "../../src/Pdm/index.ts";
 import * as Platform from "../../src/Platform/Contract.ts";
-import * as Forgejo from "../../src/providers/Forgejo/index.ts";
-import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import { Tailscale } from "../../src/Tailscale/index.ts";
 import { type PinnedImage, pinnedImage } from "../../src/Target.ts";
 import * as Acme from "../fixtures/Acme.ts";
@@ -202,7 +199,7 @@ export const dnsDomain = "dns.lab.example.test";
 const serviceNames = {
   dnsZoltan: `zoltan.${dnsDomain}`,
   dnsEngi: `engi.${dnsDomain}`,
-  forgejo: "forgejo",
+  forgejo: `git.${domains.lan}`,
   appsProxy: "mantis",
 } as const;
 /** A domain no blocklist blocks. */
@@ -277,14 +274,7 @@ export const labStandIns = (props: {
 export const labServices = (props: ServicesProps) =>
   Effect.gen(function* () {
     const { core } = props;
-    const { kv, certificates: issuer } = props.access;
-    /** The certificate of a service on `guest`, from OpenBao's CA. */
-    const certificate = (service: keyof typeof serviceNames, guest: GuestName) =>
-      serviceCertificate(`${service}-certificate`, {
-        issuer,
-        names: [serviceNames[service]],
-        addresses: [guests[guest].address],
-      });
+    const issuer = props.access.certificates;
     const zoltan = yield* Guests.target("zoltan-engine", hosts.zoltan.host);
     const engi = yield* Guests.target("engi-engine", hosts.engi.host);
     const ci = yield* Guests.target("ci-engine", hosts.ci.host);
@@ -302,6 +292,11 @@ export const labServices = (props: ServicesProps) =>
       },
       backends: {
         openbao: { host: "zoltan", container: "openbao", port: 8200 },
+        forgejo: {
+          host: "zoltan",
+          port: 3000,
+          tls: { serverName: serviceNames.forgejo, ca: issuer.ca },
+        },
         apps: {
           host: "mantis",
           port: 443,
@@ -310,6 +305,7 @@ export const labServices = (props: ServicesProps) =>
       },
       routes: {
         bao: { backend: "openbao", exposure: "lan" },
+        git: { backend: "forgejo", exposure: "lan" },
         [shop.name]: { backend: "apps", exposure: "public" },
       },
     });
@@ -388,55 +384,19 @@ export const labServices = (props: ServicesProps) =>
     yield* Alerts.DiskAlerts("disks", { target: node, discord, zfs: true }).pipe(adopt(true));
 
     // Git: Forgejo on zoltan, a runner for checks on ci and one for deploys on deploy, CI's OpenBao login.
-    const forgejoTls = yield* certificate("forgejo", "zoltan");
-    const forgejo = yield* Git.Forgejo("forgejo", {
-      target: zoltan,
-      url: `https://${guests.zoltan.address}:3000/`,
-      tls: { ...forgejoTls, ca: issuer.ca },
-      secrets: { mount: kv, path: "services/forgejo" },
+    const forgejo = yield* LabForgejo("forgejo", {
+      backups: zoltanBackups,
+      address: guests.zoltan.address,
+      name: serviceNames.forgejo,
+      access: props.access,
       admin: { username: repository.owner, email: `${repository.owner}@${domains.public}` },
-      backup: zoltanBackups,
-    });
-    const repo = yield* Forgejo.Repository("lab-repository", {
-      forgejo: forgejo.connection,
-      owner: repository.owner,
-      name: repository.name,
-      description: "The lab's code",
-    });
-    const forgejoRef = { connection: forgejo.connection, url: forgejo.url, ca: forgejo.ca };
-    yield* Git.ForgejoRunner("check-runner", {
-      target: ci,
-      forgejo: forgejoRef,
-      scope: { kind: "instance" },
-      name: "check",
-      labels: { check: jobImage },
-    });
-    yield* Git.ForgejoRunner("deploy-runner", {
-      target: deploy,
-      forgejo: forgejoRef,
-      scope: { kind: "repository", owner: repo.owner, repository: repo.name },
-      name: "deploy",
-      labels: { deploy: jobImage },
-    });
-    const deployPolicy = yield* OpenBao.Policy("ci-deploy-policy", {
-      name: "ci-deploy",
-      policy: `path "kv/data/ci/deploy/*" {\n  capabilities = ["read"]\n}\n`,
-    });
-    yield* Git.CiLogin("ci-login", {
-      forgejo,
-      audience,
-      roles: {
-        "ci-deploy": {
-          repository: {
-            fullName: Output.interpolate`${repo.owner}/${repo.name}`,
-            id: repo.id,
-          },
-          ref: "refs/heads/main",
-          events: ["push", "workflow_dispatch"],
-          sourceAddresses: [`${guests.deploy.address}/32`],
-          policies: [deployPolicy.name],
-        },
+      repository: { ...repository, description: "The lab's code" },
+      runners: {
+        checks: { target: ci, labels: ["check"], capacity: 1 },
+        deploys: { target: deploy, address: guests.deploy.address },
       },
+      jobImage,
+      audience,
     });
 
     // Storage: Samba on nas, its share in `tank`'s files dataset, which nas bind-mounts.
@@ -468,12 +428,12 @@ export const labServices = (props: ServicesProps) =>
     });
 
     return {
-      forgejo: forgejo.url,
+      forgejoIssuer: forgejo.issuer,
       traefik: proxy.traefik,
       primary: dns.primary,
-      repository: repo.id,
+      repository: forgejo.repository,
       jobs: {
-        forgejo: forgejo.data.backup,
+        forgejo: forgejo.job,
         dnsZoltan: dns.jobs["zoltan"],
         dnsEngi: dns.jobs["engi"],
       },

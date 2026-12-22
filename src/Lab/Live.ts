@@ -2,6 +2,7 @@
 // (docs/plan.md): every guest an LXC, ci and deploy too, and RustFS's share gone from nas. Each machine is its own
 // Proxmox VE, with its own API: its guests are a stack of their own.
 import * as Inventory from "../Inventory.ts";
+import type { PinnedImage } from "../Target.ts";
 import type { LabGuest, LabNetwork } from "./Guests.ts";
 
 /**
@@ -351,4 +352,17 @@ export const ingress = {
   subnet: "172.31.255.0/29",
   connector: "172.31.255.2",
   proxy: "172.31.255.3",
+} as const;
+
+/** Node, which most actions need, on Debian without build libraries. */
+const jobImage: PinnedImage = {
+  name: "docker.io/library/node",
+  tag: "24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7",
+};
+
+/** Forgejo's administrator for the deploys, the lab's repository, and what CI's jobs run in. */
+export const forgejo = {
+  admin: { username: "infra", email: `infra@${domains.lan}` },
+  repository: { owner: "voitech", name: "infra-as-effect", description: "The lab's code" },
+  jobImage,
 } as const;

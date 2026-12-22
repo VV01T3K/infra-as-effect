@@ -572,9 +572,16 @@ find "$source" -mindepth 1 -delete
 docker start ${options.container} >/dev/null`,
   );
 
+const Discovery = Schema.Struct({ issuer: Schema.String });
+
 /** Every service answers. */
-const answers = (f: Fixture, hosts: Lab.Hosts, traefik: string) =>
+const answers = (
+  f: Fixture,
+  hosts: Lab.Hosts,
+  services: { readonly traefik: string; readonly forgejoIssuer: string },
+) =>
   Effect.gen(function* () {
+    const { traefik, forgejoIssuer: issuer } = services;
     // Every guest answers over SSH.
     for (const [name, host] of Record.toEntries(hosts)) {
       const answer = yield* f.client.run(host.host, "hostname");
@@ -613,6 +620,15 @@ const answers = (f: Fixture, hosts: Lab.Hosts, traefik: string) =>
       "/v1/sys/health",
     );
     expect(routed).toContain('"sealed":false');
+    // Forgejo behind it, whose job tokens name the address OpenBao expects them from.
+    const discovery = yield* throughTraefik(
+      f,
+      hosts,
+      traefik,
+      `git.${Lab.domains.lan}`,
+      "/api/actions/.well-known/openid-configuration",
+    ).pipe(Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Discovery))));
+    expect(discovery.issuer).toBe(issuer);
     // A public app on mantis, through zoltan's Traefik and mantis's proxy (over HTTPS, its CA pinned).
     const app = `${Lab.shop.name}.${Lab.domains.public}`;
     const shop = yield* throughTraefik(f, hosts, traefik, app, "/");
@@ -853,7 +869,7 @@ test.provider(
         }).pipe(within("removing the lab", "6 minutes"));
 
         const first = yield* build(undefined);
-        yield* answers(f, hosts, first.services.traefik).pipe(
+        yield* answers(f, hosts, first.services).pipe(
           within("the built lab answering", "8 minutes"),
         );
 
@@ -880,7 +896,7 @@ test.provider(
           .pipe(within("checking what outlives the lab", "1 minute"));
 
         const second = yield* build({ root: first.root });
-        yield* answers(f, hosts, second.services.traefik).pipe(
+        yield* answers(f, hosts, second.services).pipe(
           within("the restored lab answering", "8 minutes"),
         );
         yield* seededBack(f, hosts, first.root).pipe(

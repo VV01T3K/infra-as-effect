@@ -36,7 +36,7 @@ const configPath = "/etc/forgejo";
 const secretsPath = "/run/secrets";
 
 export interface ForgejoTls {
-  /** Forgejo's certificate (PEM, with its intermediates), for the name in `url`. */
+  /** Forgejo's certificate (PEM, with its intermediates), for the name in `url` and `direct`. */
   readonly certificate: Value<string>;
   /** Its private key (PEM). */
   readonly key: Value<Redacted.Redacted>;
@@ -47,10 +47,16 @@ export interface ForgejoTls {
 export interface ForgejoProps {
   readonly target: Target;
   /**
-   * Its address for everyone (runners, OpenBao, Git, people): `https://<name>[:<port>]/`, its `ROOT_URL`. It is
-   * also in every job token Forgejo signs (`iss`). Its port is published on the target.
+   * Its address for people, Git and jobs: `https://<name>[:<port>]/`, its `ROOT_URL`. It is also in every job token
+   * Forgejo signs (`iss`).
    */
   readonly url: string;
+  /**
+   * Where Forgejo itself serves, when a proxy is in front of `url`: `https://<name or address>[:<port>]/`. The deploys,
+   * runners and OpenBao reach it there. Its port is published on the target.
+   * @default url
+   */
+  readonly direct?: string;
   readonly tls: ForgejoTls;
   /**
    * The kv-v2 engine and path in OpenBao its secrets are kept at, e.g. `{ mount: kv.path, path: "services/forgejo" }`:
@@ -228,7 +234,7 @@ exec forgejo --config "$config" web
 `;
 
 /**
- * Forgejo with SQLite on `target`, serving its own TLS on `url`'s port so runners and OpenBao reach it without
+ * Forgejo with SQLite on `target`, serving its own TLS on `direct`'s port so runners and OpenBao reach it without
  * Traefik. Returns the container, the `connection` the Forgejo resources take, and what OpenBao needs for CI logins.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
@@ -237,7 +243,8 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
     id,
     Effect.gen(function* () {
       const { target, tls, admin } = props;
-      const { host, port, url } = yield* parseUrl(props.url);
+      const { host, url } = yield* parseUrl(props.url);
+      const direct = yield* parseUrl(props.direct ?? props.url);
       const path = props.directory ?? "/opt/forgejo";
 
       const secrets = yield* OpenBao.GeneratedSecret("secrets", {
@@ -306,7 +313,7 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
           FORGEJO_ADMIN_EMAIL: admin.email,
         },
         networks: [{ name: network.name }],
-        ports: [{ external: port, internal: internalPort }],
+        ports: [{ external: direct.port, internal: internalPort }],
         volumes: [
           { hostPath: path, containerPath: configPath, readOnly: true },
           { hostPath: data.volume.name, containerPath: dataPath },
@@ -342,7 +349,7 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
       });
 
       const login = (password: Redacted.Redacted): Connection => ({
-        url,
+        url: direct.url,
         username: admin.username,
         password,
         ca: tls.ca,
@@ -352,6 +359,7 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
         forgejo: Output.all(container.name, value("adminPassword")).pipe(
           Output.map(([, password]) => login(password)),
         ),
+        rootUrl: url,
         revision: container.id,
       });
       // After `up`: the Forgejo resources fail when Forgejo doesn't answer (after the client's few retries), so they
@@ -364,6 +372,8 @@ export const Forgejo = (id: string, props: ForgejoProps) =>
         data,
         connection,
         url,
+        /** Where runners reach it. */
+        direct: direct.url,
         /** What Forgejo writes into every job token as `iss`, once Forgejo answers. */
         issuer: up.issuer,
         /** Where Forgejo publishes the keys it signs job tokens with, once Forgejo answers. */
