@@ -23,20 +23,22 @@ record the new reason here.
   - Required, no fallback: SSH from the stacks, to the guests and from restic (`postQuantumKex`: ML-KEM with X25519,
     the standard every OpenSSH here has), zoltan's Traefik to the apps' proxy on mantis, and the Cloudflare tunnel
     (`--post-quantum`, over QUIC). Since cloudflared 2026.12.2 that flag also turns on Cloudflare's beta of
-    ML-DSA certificates, so every start needs `api.cftunnel.com`. If the beta keeps the tunnel down, drop the flag
-    and keep QUIC: it still offers X25519MLKEM768 first, but accepts a classical P-256.
-  - Used by default, measured 2026-12-22 (X25519MLKEM768): Traefik, Proxmox VE's API and Bun's `fetch`. Traefik still
-    takes a classical exchange, for older browsers and devices.
+    ML-DSA certificates, so every start needs `api.cftunnel.com`. Kept knowing that (2026-12-22, owner). If the beta
+    keeps the tunnel down, drop the flag and keep QUIC: it still offers X25519MLKEM768 first, but accepts a classical
+    P-256.
+  - Used by default, measured 2026-12-22 (X25519MLKEM768): Traefik, Proxmox VE's API, the router's API and Bun's
+    `fetch`. Traefik still takes a classical exchange, for older browsers and devices.
   - Tailscale: between devices from 1.106 on both ends, and an older one falls back. Its control plane is classical.
   - Data at rest needs nothing: restic, OpenBao and the state use AES-256.
   - Not yet: Technitium's web API, which only the lab's network reaches (its image has OpenSSL 3.0; 3.5 is the first
-    with ML-KEM). The router's API is measured with its first read-only plan.
+    with ML-KEM).
   - Signatures (logins and certificates) stay classical for now: forging one needs the quantum computer at the time of
     the login, so nothing recorded today is at risk. They are next, though: Cloudflare moved its own target for them
     from 2029 to 2027 (https://blog.cloudflare.com/project-quantum-leap/). What each waits for, on 2026-12-22:
-    - SSH: `ssh-mldsa44-ed25519` needs OpenSSH 10.6 on both ends (Alpine 3.24 has 10.3; Debian 13 has 10.0, and 10.6
-      in its backports), and an OpenBao whose SSH engine signs with it (2.7 has ML-DSA in PKI and Transit only). Until
-      then login certificates last hours.
+    - SSH: OpenSSH 10.6 on both ends, for `ssh-mldsa44-ed25519`. Guests get it with Alpine 3.25 or Debian 13's
+      backports. The Proxmox machines get it from the backports after the switch-over (owner), so the way into them
+      doesn't change right before it. OpenBao 2.7.4 can't make such a CA key, but signs with an imported one (tried
+      2026-12-22: an Alpine 3.25 sshd took the login). Until then login certificates last hours.
     - Public names: Cloudflare gives sites behind it post-quantum certificates (Merkle Tree Certificates) from 2027 by
       itself. Traefik's own come from Let's Encrypt, when it issues them.
     - The YubiKeys: their keys are classical, and new firmware can't be put on one.
