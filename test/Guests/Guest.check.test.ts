@@ -336,9 +336,9 @@ test.provider(
         );
         expect(left.stderr).toContain("does not exist");
 
-        // The node moves on to OpenBao's CA, a third one here, through `MachineTrust`: it takes over the files the
-        // owner's script made (the stage's `trust` writes the same) and restarts sshd. Then only the third CA's
-        // certificates log in as root; the one before's are refused.
+        // The node moves on to OpenBao's CA, a third one here, through `MachineTrust`: it takes over the file the
+        // owner's script made (the stage's `trust` runs it). Then the third CA's certificates log in as root and the
+        // one before's are refused.
         const third = yield* CertificateAuthority.makeLocal;
         const trust = yield* stack.deploy(
           MachineTrust("node-trust", {
@@ -351,10 +351,10 @@ test.provider(
           Effect.gen(function* () {
             const identity = yield* makeIdentity({ principals: ["root"], validity: "10 minutes" });
             const fresh = yield* SshClient.make({ identity, user: "root", ...reach });
-            return yield* fresh.run(stage.node, "cat /etc/ssh/infra-as-effect-machine-user-ca.pub");
+            return yield* fresh.run(stage.node, "hostname");
           }).pipe(Effect.provideService(CertificateAuthority, authority), Effect.scoped);
-        const trusted = yield* loginWith(third);
-        expect(Str.trim(trusted)).toBe(third.userCaPublicKey);
+        const hostname = yield* loginWith(third);
+        expect(Str.trim(hostname)).toBe(stage.node);
         const refused = yield* Effect.flip(loginWith(next));
         expect(refused.message).toContain("Permission denied (publickey");
         // Taken over and settled: nothing to change.

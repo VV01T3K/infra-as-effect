@@ -66,3 +66,8 @@ Each is run by the owner, against the live lab, in this order within the switch-
    with the tag of the job's nightly backup, and lists the job's snapshots. A missing or empty folder fails, nothing
    written. Delete the folders afterwards (they hold secrets). Not imported: OpenTofu's state and Arcane (retired).
    Test: `test/migration/BackupImport.test.ts`.
+
+## Tests that go with it
+
+- `test/migration/MachineTrust.test.ts`: `Lab.trustScript` on a machine with infra-as-script's sshd settings: the new
+  run's certificates log in, and the old lab's CI keeps its login.

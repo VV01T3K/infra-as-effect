@@ -26,8 +26,11 @@ record the new reason here.
   The Proxmox machines the same way (2026-12-21, owner): the stacks log in to them only with certificates. Before a
   build from nothing (the switch-over, or after OpenBao is lost) the owner runs `Lab.trustScript` once on each
   machine, logged in with a YubiKey, so it trusts that run's temporary CA; a deploy once OpenBao runs moves it to
-  OpenBao's CA (`Lab.MachineTrust`, adopting the same files, never stopping sshd). The YubiKey keys in
-  `authorized_keys` stay as the owner's way in. Rejected: the stacks logging in with a plain key, the fleet key from
+  OpenBao's CA (`Lab.MachineTrust`, adopting the same file). The CA is a `cert-authority` line in root's
+  `authorized_keys2`, not sshd's `TrustedUserCAKeys` (2026-12-22): sshd takes one value of that and one list of
+  principals, and infra-as-script sets both for its own CI, so a second drop-in refused the old CI's certificates and
+  ours too (`test/migration/MachineTrust.test.ts`). The YubiKey keys in `authorized_keys` stay as the owner's way in.
+  Rejected: the stacks logging in with a plain key, the fleet key from
   sops (a key that never expires, and no sops) or the owner's YubiKey (a touch on every run); a bootstrap CA kept in
   sops (no sops).
   DNS the same way: the first build gives new guests a public resolver (1.1.1.1), which they need only to install

@@ -793,8 +793,8 @@ systemctl start chrony
         principals: [info.node, nodeAddress],
         validity: "1 day",
       });
-      // Before the node's own settings, which sshd reads after the drop-ins: the first value of a setting wins.
-      // The user CA first, by the script the owner runs once on a lab machine.
+      // The user CA by the script the owner runs once on a lab machine; the host certificate in a drop-in, which sshd
+      // reads before the node's own settings: the first value of a setting wins.
       const script = `${MachineTrust.trustScript(ca.userCaPublicKey)}
 cat > /etc/ssh/ssh_host_ed25519_key-cert.pub <<'EOF'
 ${certificate}
