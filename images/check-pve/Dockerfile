@@ -31,6 +31,13 @@ RUN mkdir /rootfs \
     > /rootfs/etc/apt/apt.conf.d/99-check-proxy \
  && tar -cpf - --numeric-owner -C /rootfs . | zstd -q -T0 -o /debian.tar.zst
 
+FROM debian:trixie-20261123-slim AS listen
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends gcc libc6-dev \
+  && rm -rf /var/lib/apt/lists/*
+COPY listen.c /
+RUN gcc -shared -fPIC -Wall -Werror -o /listen.so /listen.c
+
 FROM debian:trixie-20261123-slim
 
 # QEMU, the tools that prepare the automated-installation ISO, and what the script talks to them with.
@@ -50,6 +57,7 @@ RUN apt-get update \
 COPY --from=alpine-template /alpine.tar.xz /usr/local/share/check-pve/templates/alpine-3.24-check_20261105_amd64.tar.xz
 COPY --from=debian-template /debian.tar.zst /usr/local/share/check-pve/templates/debian-13-check_13.6-1_amd64.tar.zst
 COPY answer.toml first-boot.sh /usr/local/share/check-pve/
+COPY --from=listen /listen.so /usr/local/lib/check-pve/listen.so
 
 # The ISO to install (test/fixtures/ProxmoxVe.ts passes infra-as-script's pin). Written into a layer: the stage keys
 # its cache on the image's layers, so a new pin installs again.

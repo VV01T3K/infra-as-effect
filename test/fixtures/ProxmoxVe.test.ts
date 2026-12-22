@@ -6,6 +6,7 @@ import * as NodesStorage from "@distilled.cloud/proxmox/nodes_storage";
 import * as Array from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
@@ -47,6 +48,26 @@ test(
     expect(Array.map(nodes, (node) => node.node)).toEqual([pve.node]);
     expect(pve.template).toStartWith("local:vztmpl/alpine-");
     expect(Array.map(templates, (template) => template.volid)).toContain(pve.template);
+  }),
+  { timeout: 60_000 },
+);
+
+test(
+  "the API answers every one of a burst of connections, as a deploy of several guests makes",
+  Effect.gen(function* () {
+    const pve = yield* stage;
+    const http = yield* HttpClient.HttpClient;
+    const statuses = yield* Effect.forEach(
+      Array.range(1, 100),
+      () =>
+        http.get(`${pve.url}/api2/json/version`, { headers: { connection: "close" } }).pipe(
+          Effect.map((response) => response.status),
+          Effect.provideService(FetchHttpClient.RequestInit, Check.requestInit(pve)),
+        ),
+      { concurrency: "unbounded" },
+    );
+    // No token was sent: answered, and refused.
+    expect(Array.dedupe(statuses)).toEqual([401]);
   }),
   { timeout: 60_000 },
 );

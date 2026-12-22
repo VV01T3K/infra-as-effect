@@ -46,7 +46,7 @@ qemu() {
     }
     guestfwd=",guestfwd=tcp:10.0.2.250:3128-cmd:socat -b 65536 STDIO TCP:$CHECK_PKG_PROXY:3128,guestfwd=tcp:10.0.2.250:3129-cmd:socat -b 65536 STDIO TCP:$CHECK_PKG_PROXY:3129"
   fi
-  qemu-system-x86_64 \
+  LD_PRELOAD=/usr/local/lib/check-pve/listen.so qemu-system-x86_64 \
     "${machine_args[@]}" -cpu host -smp 4 -m 8192 \
     -display none -serial "file:$serial" \
     -qmp "unix:$qmp_socket,server=on,wait=off" \
