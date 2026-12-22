@@ -1,7 +1,7 @@
 /* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
 // The restore drill: the whole lab from nothing on Proxmox VE in QEMU (test/fixtures/ProxmoxVe.ts), in the plan's
-// recovery order: the guests, then restic and OpenBao alone, then, once OpenBao is opened and gives the stack a deploy
-// token, every other service. Data is seeded into OpenBao, Forgejo, the DNS cluster and Samba's share, and backed up;
+// recovery order: the bootstrap run the owner starts live (`Lab.bootstrap`: the guests, restic and OpenBao alone,
+// OpenBao's SSH CAs), then every other service. Data is seeded into OpenBao, Forgejo, the DNS cluster and Samba's share, and backed up;
 // then the lab is lost (every stack removed, the guests destroyed; `tank` stays, with the restic repository and the
 // share) and built again from nothing, OpenBao's snapshot put back as soon as it is up and the other services' data
 // once they are. Providers on this computer reach the guests through the stage's forwards
@@ -25,6 +25,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
+import * as Num from "effect/Number";
 import * as Path from "effect/Path";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
@@ -35,16 +36,22 @@ import * as Backups from "../../src/Backups/Providers.ts";
 import * as Restic from "../../src/Backups/Restic.ts";
 import { webPort } from "../../src/Dns/Technitium.ts";
 import { dataPath as forgejoData } from "../../src/Git/Forgejo.ts";
+import {
+  bootstrap,
+  connect,
+  type Logins,
+  machineTrustPath,
+  type Reach,
+} from "../../src/Lab/index.ts";
 import * as Owner from "../../src/lib/Owner.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
+import { SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as Cloudflare from "../../src/providers/Cloudflare/index.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Forgejo from "../../src/providers/Forgejo/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
-import { deployPolicy } from "../../src/providers/OpenBao/Providers.ts";
 import * as PdmProvider from "../../src/providers/Pdm/index.ts";
 import * as Proxmox from "../../src/providers/Proxmox/index.ts";
 import * as TailscaleProvider from "../../src/providers/Tailscale/index.ts";
@@ -55,6 +62,7 @@ import * as Acme from "../fixtures/Acme.ts";
 import { eventually, smbclientImage } from "../fixtures/Docker.ts";
 import * as GuestReach from "../fixtures/GuestReach.ts";
 import * as Headscale from "../fixtures/Headscale.ts";
+import { type Current, currentCa, currentSsh } from "../fixtures/Logins.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
 import * as Tls from "../fixtures/Tls.ts";
@@ -106,17 +114,18 @@ const sealKey = Redacted.make(
   Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64"),
 );
 
-const login = Deferred.makeUnsafe<Options>();
-const ca = Deferred.makeUnsafe<CertificateAuthority["Service"]>();
+/** The logins of the providers and the checks: the bootstrap run's own CA first, OpenBao's once it has them. */
+const current = Deferred.makeUnsafe<Current>();
 const pve = Deferred.makeUnsafe<Check.CheckStage>();
 const dockerConfig = Deferred.makeUnsafe<string>();
 const reach = Deferred.makeUnsafe<GuestReach.Forwards>();
 const runCa = Deferred.makeUnsafe<string>();
 const cloudflare = Deferred.makeUnsafe<Cloudflare.Connection>();
-/** The OpenBao providers' token: one with the deploy policy, made once OpenBao is opened. */
-const baoToken = Ref.makeUnsafe<Redacted.Redacted | undefined>(undefined);
+/** OpenBao as the providers call it: the bootstrap run's connection, with a deploy token. */
+const openbao = Ref.makeUnsafe<OpenBao.Connection | undefined>(undefined);
 
-const ssh = login.pipe(Deferred.await, Effect.flatMap(SshClient.make), Layer.effect(SshClient));
+const ssh = current.pipe(Deferred.await, Effect.map(currentSsh), Layer.effect(SshClient));
+const ca = current.pipe(Deferred.await, Effect.map(currentCa), Layer.effect(CertificateAuthority));
 const environment = dockerConfig.pipe(
   Deferred.await,
   Effect.map((directory) => ({ DOCKER_CONFIG: directory })),
@@ -155,12 +164,7 @@ const { test, beforeAll } = Test.make({
     Proxmox.sshProviders(),
     Host.providers(),
     DockerSsh.providers(),
-  ).pipe(
-    Layer.provide(ssh),
-    Layer.provide(ca.pipe(Deferred.await, Layer.effect(CertificateAuthority))),
-    Layer.provide(environment),
-    Layer.orDie,
-  ),
+  ).pipe(Layer.provide(ssh), Layer.provide(ca), Layer.provide(environment), Layer.orDie),
 });
 
 /** Stand-ins for what the lab reaches outside itself (Lab.labStandIns). */
@@ -183,6 +187,25 @@ const cloudflareProviders = Cloudflare.providers().pipe(
   Layer.provide(cloudflare.pipe(Deferred.await, Layer.succeed(Cloudflare.Credentials))),
 );
 
+/** What calls OpenBao. */
+const openBaoProviders = OpenBao.providers().pipe(
+  Layer.provide(
+    openbao.pipe(
+      Ref.get,
+      Effect.flatMap(Effect.fromNullishOr),
+      Effect.orDie,
+      Layer.succeed(OpenBao.Credentials),
+    ),
+  ),
+);
+
+/** OpenBao's SSH CAs and the node's trust in them. */
+const accessProviders = Layer.mergeAll(Host.providers(), openBaoProviders).pipe(
+  Layer.provide(ssh),
+  Layer.provideMerge(FetchHttpClient.layer),
+  Layer.orDie,
+);
+
 /** Every other service, and what the stack keeps in OpenBao, Forgejo and Technitium. */
 const servicesProviders = Layer.mergeAll(
   Host.providers(),
@@ -191,18 +214,7 @@ const servicesProviders = Layer.mergeAll(
   KeyPairProvider(),
   PdmProvider.providers(),
   Proxmox.providers().pipe(Layer.provide(pveApi)),
-  OpenBao.providers().pipe(
-    Layer.provide(
-      // Set once OpenBao is opened; nothing calls it before.
-      baoToken.pipe(
-        Ref.get,
-        Effect.flatMap(Effect.fromNullishOr),
-        Effect.map((token) => ({ address: `http://${zoltan.address}:8200`, token })),
-        Effect.orDie,
-        Layer.succeed(OpenBao.Credentials),
-      ),
-    ),
-  ),
+  openBaoProviders,
   Forgejo.providers(),
   TailscaleProvider.providers(),
   Technitium.providers().pipe(
@@ -232,18 +244,22 @@ const fixture = beforeAll(
     const path = yield* Path.Path;
     const stage = yield* Check.stage("lab");
     const authority = yield* CertificateAuthority.makeLocal;
-    const through = yield* stage.trust(authority);
-    const identity = yield* makeIdentity({ principals: ["root"], validity: "3 hours" }).pipe(
-      Effect.provideService(CertificateAuthority, authority),
-    );
-    const options: Options = { identity, user: "root", ...through };
+    yield* stage.trust(authority);
+    const reachable: Reach = {
+      machines: { [stage.node]: { address: stage.address, hostKey: stage.hostKey } },
+      guests: Lab.guestNames,
+      jump: stage.node,
+    };
+    // Only for the fixture's own work on the node: each build's bootstrap run brings its own.
+    const own = yield* connect(reachable, authority);
+    const logins = yield* Ref.make<Pick<Logins, "ca" | "ssh">>({ ca: authority, ssh: own });
+    const client = currentSsh(logins);
     // Named for this process, so a run after a killed one removes it (`Owner.sweep`): it holds keys and a password.
     const directory = yield* fs.makeTempDirectoryScoped({
       prefix: yield* Owner.prefix("iae-lab-test"),
     });
     const config = path.join(directory, "docker");
     yield* fs.makeDirectory(config);
-    const client = yield* SshClient.make(options);
 
     // `tank`'s datasets, directories on the node here: the bind mount's source must exist before nas starts.
     yield* client.run(stage.node, "mkdir -p /tank/backups /tank/files");
@@ -294,13 +310,13 @@ const fixture = beforeAll(
     }).pipe(Effect.map((hash) => Redacted.make(Str.trim(hash))));
 
     yield* Deferred.succeed(dockerConfig, config);
-    yield* Deferred.succeed(ca, authority);
     yield* Deferred.succeed(pve, stage);
-    yield* Deferred.succeed(login, options);
+    yield* Deferred.succeed(current, logins);
     yield* Deferred.succeed(reach, table);
     yield* Deferred.succeed(runCa, caPem);
     // In memory: everything they make is in the stage, which a run after a killed one makes again.
     const core = yield* FixtureStack.make("lab-core", coreProviders, { durable: false });
+    const access = yield* FixtureStack.make("lab-access", accessProviders, { durable: false });
     const standIns = yield* FixtureStack.make("lab-stand-ins", standInProviders, {
       durable: false,
     });
@@ -317,12 +333,15 @@ const fixture = beforeAll(
     );
     return {
       stage,
+      reachable,
+      logins,
       client,
       table,
       directory,
       smbclient,
       smbAuth,
       core,
+      access,
       standIns,
       services,
       http,
@@ -343,6 +362,9 @@ const fixture = beforeAll(
 
 type Fixture = Effect.Success<typeof fixture>;
 
+/** What restic's and OpenBao's stack returned. */
+type Deployed = Lab.CoreOutput & { readonly jobs: { readonly openbao: unknown } };
+
 /** OpenBao's API from this computer, through its forward. */
 const baoWith = (f: Fixture, token: Redacted.Redacted) =>
   OpenBao.OpenBaoClient.make.pipe(
@@ -352,28 +374,6 @@ const baoWith = (f: Fixture, token: Redacted.Redacted) =>
     ),
     Effect.provideService(HttpClient.HttpClient, f.http),
   );
-
-const Token = Schema.Struct({ auth: Schema.Struct({ client_token: Schema.String }) });
-
-/** With the root token: the deploy policy and a token with it, for the providers. */
-const deployToken = (f: Fixture, root: Redacted.Redacted) =>
-  Effect.gen(function* () {
-    const bao = yield* baoWith(f, root);
-    yield* bao.write(
-      "sys/policies/acl/deploy",
-      "writing the deploy policy",
-      { policy: deployPolicy },
-      "PUT",
-    );
-    const made = yield* bao.request({
-      method: "POST",
-      path: "auth/token/create-orphan",
-      operation: "making the deploy token",
-      body: { policies: ["deploy"], ttl: "3h" },
-    });
-    const token = yield* Schema.decodeUnknownEffect(Token)(made);
-    return Redacted.make(token.auth.client_token);
-  });
 
 /** The stage container's peak memory so far, in MiB: the VM and everything in it. */
 const peakMemory = (f: Fixture) =>
@@ -705,67 +705,90 @@ test.provider(
     Effect.gen(function* () {
       const f = yield* fixture;
       yield* Effect.gen(function* () {
-        const onGuests = Effect.provideService(SshClient, f.client);
+        const { hosts } = Lab;
 
         /**
-         * One build from nothing, in the recovery order. `restoring`, after the lab was lost: the build deploys with
-         * adoption, as tank's repository and share folders are there and, once its snapshot is back, everything
-         * OpenBao held; OpenBao's snapshot goes back as soon as it is up, before anything reads a secret, and the other
-         * services' data once they run. `root` is the first build's root token, which the snapshot brings back.
+         * One build from nothing: the bootstrap run, as `stacks/bootstrap.ts` starts it live, then every other
+         * service. `restoring`, after the lab was lost: the build deploys with adoption, as tank's repository and
+         * share folders are there and, once its snapshot is back, everything OpenBao held; OpenBao's snapshot goes back
+         * as soon as it is up, before anything reads a secret, and the other services' data once they run. `root` is
+         * the first build's root token, which the snapshot brings back.
          */
         const build = (restoring: { readonly root: Redacted.Redacted } | undefined) =>
           Effect.gen(function* () {
             const takeOver = adopt(restoring !== undefined);
             const started = yield* Clock.currentTimeMillis;
+            const coreOutput = yield* Deferred.make<Deployed>();
+            const kvOutput = yield* Deferred.make<string>();
+            const guestsDone = yield* Ref.make(started);
+            const asked = yield* Ref.make(0);
 
-            // The guests, each reachable over SSH.
-            const hosts = yield* stack
-              .deploy(Lab.labGuests(f.stage))
-              .pipe(Effect.flatMap(Lab.hostsOf), within("deploying the guests", "6 minutes"));
-            const guestsDone = yield* Clock.currentTimeMillis;
-
-            // restic and OpenBao alone; OpenBao opened, and a deploy token for the providers.
-            const core = yield* f.core
-              .deploy(
-                Lab.labCore({ stage: f.stage, hosts, resticPassword, sealKey }).pipe(takeOver),
-              )
-              .pipe(within("deploying restic and OpenBao", "4 minutes"));
-            const openbao = { host: hosts.zoltan.host, name: "openbao" };
-            const opened = yield* Secrets.initialize(openbao).pipe(
-              onGuests,
-              within("opening OpenBao", "2 minutes"),
-            );
-            if (restoring === undefined) {
-              const token = yield* deployToken(f, opened.rootToken).pipe(
-                within("making the deploy token", "1 minute"),
-              );
-              yield* Ref.set(baoToken, token);
-            } else {
-              const job = yield* Lab.jobOf(core.jobs.openbao);
-              const restored = `/var/tmp/restore-${job.name}`;
-              yield* Effect.gen(function* () {
-                yield* Restic.restore(job, { snapshot: "latest", into: restored }).pipe(onGuests);
-                yield* Secrets.restoreSnapshot(openbao, {
-                  snapshot: `${restored}/openbao.snap`,
-                  token: opened.rootToken,
-                }).pipe(onGuests);
-                yield* f.client.run(job.host, `rm -rf ${restored}`);
-              }).pipe(within("restoring OpenBao's snapshot", "3 minutes"));
-              // The snapshot's tokens hold again: the first build's root token, and the deploy token the providers have.
-              const bao = yield* baoWith(f, restoring.root);
-              yield* bao
-                .request({
-                  method: "GET",
-                  path: "auth/token/lookup-self",
-                  operation: "looking up the first build's root token",
-                })
-                .pipe(eventually({ within: "2 minutes" }));
-            }
+            const server = { host: hosts.zoltan.host, name: "openbao" };
+            const run = yield* bootstrap<unknown, never>({
+              reach: f.reachable,
+              openbao: server,
+              trust: (_script, authority) =>
+                Ref.update(asked, Num.increment).pipe(
+                  Effect.andThen(f.stage.trust(authority)),
+                  Effect.asVoid,
+                ),
+              guests: (logins) =>
+                Ref.set(f.logins, logins).pipe(
+                  Effect.andThen(stack.deploy(Lab.labGuests(f.stage))),
+                  within("deploying the guests", "6 minutes"),
+                  Effect.andThen(Clock.currentTimeMillis),
+                  Effect.flatMap((now) =>
+                    Ref.update(guestsDone, (first) => (first === started ? now : first)),
+                  ),
+                ),
+              core: () =>
+                f.core
+                  .deploy(Lab.labCore({ stage: f.stage, resticPassword, sealKey }).pipe(takeOver))
+                  .pipe(
+                    Effect.flatMap((made) =>
+                      Lab.backupsOf(made.backups).pipe(
+                        Effect.flatMap((backups) =>
+                          Deferred.succeed(coreOutput, { ...made, backups }),
+                        ),
+                      ),
+                    ),
+                    Effect.asVoid,
+                    within("deploying restic and OpenBao", "4 minutes"),
+                  ),
+              open: (logins) =>
+                Effect.gen(function* () {
+                  if (restoring === undefined) return (yield* Secrets.initialize(server)).rootToken;
+                  const made = yield* Deferred.await(coreOutput);
+                  const job = yield* Lab.jobOf(made.jobs.openbao);
+                  yield* Secrets.openFromBackup({ server, job, rootToken: restoring.root });
+                  return restoring.root;
+                }).pipe(
+                  Effect.provideService(SshClient, logins.ssh),
+                  within("opening OpenBao", "5 minutes"),
+                ),
+              access: (_logins, connection) =>
+                Effect.gen(function* () {
+                  yield* Ref.set(openbao, connection);
+                  const made = yield* Deferred.await(coreOutput);
+                  const { kv } = yield* f.access.deploy(
+                    Lab.labAccess({ stage: f.stage, core: made }),
+                  );
+                  yield* Deferred.succeed(kvOutput, kv);
+                }).pipe(within("deploying OpenBao's SSH CAs", "3 minutes")),
+            });
+            // Asked for its trust once, and left with OpenBao's CA alone.
+            const times = yield* Ref.get(asked);
+            expect(times).toBe(1);
+            const trusted = yield* f.client.run(f.stage.node, `cat ${machineTrustPath}`);
+            expect(trusted).toContain(run.ca.userCaPublicKey);
+            const core = yield* Deferred.await(coreOutput);
+            const kv = yield* Deferred.await(kvOutput);
+            const guestsUp = yield* Ref.get(guestsDone);
             const coreDone = yield* Clock.currentTimeMillis;
 
             // Stand-ins: Headscale, with a key for interloper and the run's CA in interloper's trust.
             yield* f.standIns
-              .deploy(Lab.labStandIns({ hosts, tls: f.headscale }))
+              .deploy(Lab.labStandIns({ tls: f.headscale }))
               .pipe(within("deploying the stand-ins", "3 minutes"));
             const authKey = yield* Headscale.authKey({
               run: (script) => f.client.run(hosts.zoltan.host, script),
@@ -778,8 +801,8 @@ test.provider(
             // Every other service.
             const servicesProps: Lab.ServicesProps = {
               stage: f.stage,
-              hosts,
               core,
+              kv,
               tls: f.tls,
               technitiumPassword,
               sambaPassword,
@@ -815,17 +838,18 @@ test.provider(
             }
             const built = yield* Clock.currentTimeMillis;
             yield* Effect.logInfo(
-              `${restoring === undefined ? "lab built from nothing" : "lab built again from nothing and restored"} in ${seconds(started, built)} s (guests ${seconds(started, guestsDone)} s, restic and OpenBao ${seconds(guestsDone, coreDone)} s, services ${seconds(coreDone, built)} s)`,
+              `${restoring === undefined ? "lab built from nothing" : "lab built again from nothing and restored"} in ${seconds(started, built)} s (guests ${seconds(started, guestsUp)} s, the rest of the bootstrap run ${seconds(guestsUp, coreDone)} s, services ${seconds(coreDone, built)} s)`,
             );
-            return { hosts, core, services, root: opened.rootToken, took: seconds(started, built) };
+            return { core, services, root: run.rootToken, took: seconds(started, built) };
           });
 
         /** The lab is lost: every stack removed and the guests destroyed. `tank` stays, as the node's pool would. */
         const lose = Effect.gen(function* () {
-          // Services first, while the guests they run on are still there; then the stand-ins, restic and OpenBao;
-          // then the guests.
+          // Services first, while the guests they run on are still there; then the stand-ins, OpenBao's CAs, restic
+          // and OpenBao; then the guests.
           yield* f.services.deploy(Effect.succeed({}));
           yield* f.standIns.deploy(Effect.succeed({}));
+          yield* f.access.deploy(Effect.succeed({}));
           yield* f.core.deploy(Effect.succeed({}));
           yield* stack.destroy();
           const left = yield* f.client.exec(f.stage.node, "pct list | tail -n +2 | wc -l");
@@ -833,13 +857,13 @@ test.provider(
         }).pipe(within("removing the lab", "6 minutes"));
 
         const first = yield* build(undefined);
-        yield* answers(f, first.hosts, first.services.traefik).pipe(
+        yield* answers(f, hosts, first.services.traefik).pipe(
           within("the built lab answering", "8 minutes"),
         );
 
         // Data in every stateful service, then each backup job run once, engi's after the record reached it.
         yield* seed(f, first.root, first.services.primary).pipe(within("seeding", "3 minutes"));
-        yield* recordAt(f, first.hosts, engi.address).pipe(
+        yield* recordAt(f, hosts, engi.address).pipe(
           within("the record reaching engi", "3 minutes"),
         );
         const jobs = [
@@ -860,10 +884,10 @@ test.provider(
           .pipe(within("checking what outlives the lab", "1 minute"));
 
         const second = yield* build({ root: first.root });
-        yield* answers(f, second.hosts, second.services.traefik).pipe(
+        yield* answers(f, hosts, second.services.traefik).pipe(
           within("the restored lab answering", "8 minutes"),
         );
-        yield* seededBack(f, second.hosts, first.root).pipe(
+        yield* seededBack(f, hosts, first.root).pipe(
           within("the seeded data coming back", "3 minutes"),
         );
         const peak = yield* peakMemory(f).pipe(

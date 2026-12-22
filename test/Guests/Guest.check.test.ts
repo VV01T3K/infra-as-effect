@@ -35,6 +35,7 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as Proxmox from "../../src/providers/Proxmox/index.ts";
 import { pinnedImage } from "../../src/Target.ts";
 import { eventually, whoamiImage } from "../fixtures/Docker.ts";
+import { type Current, currentCa, currentSsh } from "../fixtures/Logins.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
 
 const whoami = whoamiImage;
@@ -48,35 +49,6 @@ const fingerprint = (publicKey: string) =>
     Effect.map((line) => Arr.getUnsafe(Str.split(line, " "), 1)),
   );
 
-/** An SSH client that runs through whichever `current` holds: the test swaps it with the CA. */
-const switchableSsh = (current: Ref.Ref<SshClient["Service"]>): SshClient["Service"] => ({
-  get config() {
-    return Ref.getUnsafe(current).config;
-  },
-  exec: (host, script, options) =>
-    Ref.get(current).pipe(Effect.flatMap((ssh) => ssh.exec(host, script, options))),
-  run: (host, script, options) =>
-    Ref.get(current).pipe(Effect.flatMap((ssh) => ssh.run(host, script, options))),
-});
-
-/**
- * A CA that signs with whichever `current` holds: the test swaps the run's for another, as the live bootstrap swaps
- * its temporary CA for OpenBao's (docs/decisions.md, "Bootstrap").
- */
-const switchable = (
-  current: Ref.Ref<CertificateAuthority["Service"]>,
-): CertificateAuthority["Service"] => ({
-  get userCaPublicKey() {
-    return Ref.getUnsafe(current).userCaPublicKey;
-  },
-  get hostCaPublicKey() {
-    return Ref.getUnsafe(current).hostCaPublicKey;
-  },
-  signUserKey: (request) =>
-    Ref.get(current).pipe(Effect.flatMap((authority) => authority.signUserKey(request))),
-  signHostKey: (request) =>
-    Ref.get(current).pipe(Effect.flatMap((authority) => authority.signHostKey(request))),
-});
 const pve = Deferred.makeUnsafe<Check.CheckStage>();
 const dockerConfig = Deferred.makeUnsafe<string>();
 
@@ -133,13 +105,12 @@ const fixture = beforeAll(
     const config = path.join(directory, "docker");
     yield* fs.makeDirectory(config);
     yield* Deferred.succeed(dockerConfig, config);
-    const current = Ref.makeUnsafe(authority);
-    yield* Deferred.succeed(ca, switchable(current));
     const next = yield* CertificateAuthority.makeLocal;
     yield* Deferred.succeed(pve, stage);
     const ssh = yield* SshClient.make(options);
-    const clients = Ref.makeUnsafe(ssh);
-    yield* Deferred.succeed(client, switchableSsh(clients));
+    const current: Current = Ref.makeUnsafe({ ca: authority, ssh });
+    yield* Deferred.succeed(ca, currentCa(current));
+    yield* Deferred.succeed(client, currentSsh(current));
     /**
      * From here on `next` is the CA: the node trusts it, and the providers sign with it and log in with a client it
      * certified, as a deploy after the live switch does. Returns that client.
@@ -150,8 +121,7 @@ const fixture = beforeAll(
         Effect.provideService(CertificateAuthority, next),
       );
       const rotated = yield* SshClient.make({ identity: nextIdentity, user: "root", ...nextReach });
-      yield* Ref.set(current, next);
-      yield* Ref.set(clients, rotated);
+      yield* Ref.set(current, { ca: next, ssh: rotated });
       return { rotated, reach: nextReach };
     });
     return { stage, ssh, next, switchCa };

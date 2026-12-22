@@ -7,7 +7,6 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
 import * as Str from "effect/String";
 import { OpenBaoClient } from "../../providers/OpenBao/Client.ts";
 import * as Owner from "../Owner.ts";
@@ -20,6 +19,12 @@ export class CertificateAuthorityError extends Schema.TaggedError<
   message: Schema.String,
   cause: Schema.optional(Schema.Defect()),
 }) {}
+
+const notOpened = (cause: Error) =>
+  CertificateAuthorityError.make({
+    message: `could not open the local CA: ${cause.message}`,
+    cause,
+  });
 
 export interface SignRequest {
   /** The OpenSSH public key to certify, as in a `.pub` file. */
@@ -49,24 +54,25 @@ export class CertificateAuthority extends Context.Service<
   }
 >()("infra-as-effect/lib/Ssh/CertificateAuthority") {
   /**
-   * A CA on this computer: `ssh-keygen` with two CA keys made in a temporary directory, deleted with the scope.
-   * Each one trusts only its own keys.
+   * The CA whose two keys (`user-ca`, `host-ca`) are in `directory` on this computer, signing with `ssh-keygen`. Keys
+   * that aren't there are made: every process given the same directory signs with the same CA.
    */
-  static readonly makeLocal: Effect.Effect<
+  static readonly openLocal: (
+    directory: string,
+  ) => Effect.Effect<
     CertificateAuthority["Service"],
     CertificateAuthorityError,
-    Scope.Scope | FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner
-  > = Effect.gen(function* () {
+    FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner
+  > = Effect.fn("CertificateAuthority.openLocal")(function* (directory: string) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const services = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>();
-    const directory = yield* fs.makeTempDirectoryScoped({
-      prefix: yield* Owner.prefix("infra-as-effect-ca"),
-    });
 
     const makeCa = Effect.fnUntraced(function* (name: string) {
       const key = path.join(directory, name);
-      yield* Process.run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key]);
+      if (!(yield* fs.exists(key))) {
+        yield* Process.run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key]);
+      }
       const publicKey = yield* fs.readFileString(`${key}.pub`);
       return { key, publicKey: Str.trim(publicKey) };
     });
@@ -113,12 +119,18 @@ export class CertificateAuthority extends Context.Service<
       signUserKey: sign(userCa, "user"),
       signHostKey: sign(hostCa, "host"),
     });
+  }, Effect.mapError(notOpened));
+
+  /** A new CA in a temporary directory (`openLocal`), deleted with the scope. */
+  static readonly makeLocal = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({
+      prefix: yield* Owner.prefix("infra-as-effect-ca"),
+    });
+    return yield* CertificateAuthority.openLocal(directory);
   }).pipe(
     Effect.mapError((cause) =>
-      CertificateAuthorityError.make({
-        message: `could not make the local CA: ${cause.message}`,
-        cause,
-      }),
+      Schema.is(CertificateAuthorityError)(cause) ? cause : notOpened(cause),
     ),
   );
 

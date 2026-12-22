@@ -98,6 +98,9 @@ export const templates = {
 
 export type Machine = keyof typeof machines;
 
+/** OpenBao's address for clients, through zoltan's Traefik. */
+export const openBaoAddress = "https://bao.lab.wsiwiec.com";
+
 /** The router's networks guests sit on, on each machine's `vmbr0`. VLAN 1 is the bridge's untagged one. */
 export const networks = {
   management: { bridge: "vmbr0", prefix: 24, gateway: "10.1.0.1" },

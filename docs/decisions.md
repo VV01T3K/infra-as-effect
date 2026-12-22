@@ -43,18 +43,23 @@ record the new reason here.
       itself. Traefik's own come from Let's Encrypt, when it issues them.
     - The YubiKeys: their keys are classical, and new firmware can't be put on one.
 - **The first build signs with a temporary SSH CA, then OpenBao's takes over** (2026-12-20, owner; "Bootstrap").
-  OpenBao's SSH engines run on zoltan, which has to be reached over SSH before OpenBao exists. So the build from
-  nothing runs with `CertificateAuthority.makeLocal` on the deploying computer: the guests trust that CA, and it is
-  deleted when the run ends. Once OpenBao runs, the next deploy with `CertificateAuthority.layerOpenBao`
-  signs every guest again; each then trusts only OpenBao's CA for logins and presents a host certificate from it
-  (`test/Guests/Guest.check.test.ts`). A run that stops before that leaves guests trusting a CA nobody has; the next
-  run, with a new temporary CA, puts that right through each guest's Proxmox machine (`pct exec`, over the
-  machine's own trusted SSH, as every guest's first setup). Rejected: signing with the old
-  OpenBao during the side-by-side rebuild, which ties the new lab's first build to the old one.
-  The Proxmox machines the same way (2026-12-21, owner): the stacks log in to them only with certificates. Before a
-  build from nothing (the switch-over, or after OpenBao is lost) the owner runs `Lab.trustScript` once on each
-  machine, logged in with a YubiKey, so it trusts that run's temporary CA; a deploy once OpenBao runs moves it to
-  OpenBao's CA (`Lab.MachineTrust`, adopting the same file). The CA is a `cert-authority` line in root's
+  OpenBao's SSH engines run on zoltan, which has to be reached over SSH before OpenBao exists. So one run
+  (`Lab.bootstrap`, started with `bun stacks/bootstrap.ts`) makes a CA of its own, deleted when it ends, and builds with
+  it the guests, restic, and OpenBao with its data from its newest backup. Then it makes OpenBao's SSH CAs and signs
+  every guest again: each guest and machine then trusts only OpenBao's CA. After it, everyday deploys log in through
+  OpenBao, with no YubiKey. The restore drill builds the lab with the same function (`bun run lab:check`), so the run
+  is tested before it is needed.
+  It asks for four secrets, all from the owner's password manager: the state's passphrase, restic's password,
+  OpenBao's seal key and its root token. Everything else it makes for itself and removes: a token for each Proxmox
+  machine's API (over SSH, three hours at most), and a deploy token of OpenBao, which it reaches through an SSH
+  tunnel, as Traefik isn't up yet.
+  A run that stopped is started again: what is done stays, and guests that trust the lost CA are put right through
+  their Proxmox machine (`pct exec`, over the machine's own trusted SSH, as every guest's first setup). Rejected:
+  signing with the old OpenBao during the side-by-side rebuild, which ties the new lab's first build to the old one.
+  The Proxmox machines the same way (2026-12-21, owner): the stacks log in to them only with certificates. In a
+  build from nothing (the switch-over, or after OpenBao is lost) the run prints one command, which the owner runs with
+  a YubiKey: `Lab.trustScript` on each machine, so it trusts that run's temporary CA. The run waits for it, and moves
+  the machines to OpenBao's CA at its end (`Lab.MachineTrust`, adopting the same file). The CA is a `cert-authority` line in root's
   `authorized_keys2`, not sshd's `TrustedUserCAKeys` (2026-12-22): sshd takes one value of that and one list of
   principals, and infra-as-script sets both for its own CI, so a second drop-in refused the old CI's certificates and
   ours too (`test/migration/MachineTrust.test.ts`). The YubiKey keys in `authorized_keys` stay as the owner's way in.

@@ -80,7 +80,8 @@ Layers, each using only the one below, laid out as Alchemy's `project-structure/
 
 1. **Stack** (`alchemy.run.ts`): the composition root; wires lab units to machines, and `alchemy deploy` or
    `alchemy dev` picks live or local providers. The live stacks are in `stacks/`, one file per stack: so far each
-   Proxmox machine's guests (`stacks/torus.ts`, `stacks/kestrel.ts`). The whole lab is composed in `test/Lab/`
+   Proxmox machine's guests (`torus.ts`, `kestrel.ts`), restic and OpenBao (`core.ts`), and OpenBao's SSH CAs
+   (`access.ts`). `stacks/bootstrap.ts` runs them in order for a build from nothing (docs/decisions.md). The whole lab is composed in `test/Lab/`
    (`bun run lab:check`); `alchemy.run.ts` is a smoke stack against this computer's Docker.
 2. **Lab units** (`src/<Concern>/`): the platform services, grouped by what changes together: `Proxy` (Traefik,
    CrowdSec, cloudflared, the Cloudflare edge), `Git` (Forgejo, its runners, CI's OpenBao login), `Backups` (restic,

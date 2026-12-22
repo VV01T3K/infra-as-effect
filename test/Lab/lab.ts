@@ -5,6 +5,7 @@ import * as Docker from "@alchemy.run/docker";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as Output from "alchemy/Output";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
 import type * as Redacted from "effect/Redacted";
@@ -12,19 +13,18 @@ import * as Schema from "effect/Schema";
 import * as Alerts from "../../src/Alerts/index.ts";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Backups from "../../src/Backups/index.ts";
-import * as Restic from "../../src/Backups/Restic.ts";
+import type * as Restic from "../../src/Backups/Restic.ts";
 import * as Dns from "../../src/Dns/index.ts";
 import * as Git from "../../src/Git/index.ts";
 import * as Guests from "../../src/Guests/index.ts";
 import * as Inventory from "../../src/Inventory.ts";
-import { LabGuests, type LabGuest } from "../../src/Lab/index.ts";
+import { Access, Core, LabGuests, type LabGuest } from "../../src/Lab/index.ts";
 import { Pdm, PdmAccess } from "../../src/Pdm/index.ts";
 import * as Platform from "../../src/Platform/Contract.ts";
 import * as Forgejo from "../../src/providers/Forgejo/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import * as Technitium from "../../src/providers/Technitium/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
-import * as Secrets from "../../src/Secrets/index.ts";
 import { Tailscale } from "../../src/Tailscale/index.ts";
 import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
 import * as Acme from "../fixtures/Acme.ts";
@@ -131,73 +131,53 @@ export const labGuests = (stage: Check.CheckStage) =>
     guests,
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 
-const Host = Schema.Struct({ address: Schema.String, host: Schema.String });
-const HostsSchema = Schema.Struct(Record.map(guests, () => Host));
-
-/** What the guests stack returns once deployed: each guest's SSH destination. */
-export type Hosts = typeof HostsSchema.Type;
-
-/** The guests stack's output, with every guest's there. */
-export const hostsOf = (deployed: unknown) => Schema.decodeUnknownEffect(HostsSchema)(deployed);
+/** Each guest's address and SSH destination, as the guests stack returns them. */
+export const hosts = Record.map(guests, ({ address }) => ({ address, host: address }));
+export type Hosts = typeof hosts;
 
 /**
- * The second stack, what comes up before anything reads a secret (docs/plan.md, "Recovery order"): the restic
- * repository on the node's `tank`, a client on each machine with data (zoltan, engi), and OpenBao alone on zoltan,
- * backed up by zoltan's client. restic's password comes from outside OpenBao (the owner's password manager), so this stack needs
- * nothing of it.
+ * The second stack, what comes up before anything reads a secret (`Core`): restic's repository on the node's `tank`,
+ * its clients on zoltan and engi, and OpenBao.
  */
 export const labCore = (props: {
   readonly stage: Pick<Check.CheckStage, "node" | "nodeAddress" | "hostKey">;
-  readonly hosts: Hosts;
   readonly resticPassword: Redacted.Redacted;
   readonly sealKey: Redacted.Redacted;
 }) =>
-  Effect.gen(function* () {
-    const { stage, hosts } = props;
-    const zoltanKey = yield* Restic.WriterKey("zoltan-backup-key");
-    const engiKey = yield* Restic.WriterKey("engi-backup-key");
-    const repository = yield* Restic.Repository("repository", {
-      host: stage.node,
-      hostKey: stage.hostKey,
-      address: stage.nodeAddress,
-      writers: { zoltan: zoltanKey.publicKey, engi: engiKey.publicKey },
-      backup: Data.exempt("the backups themselves; off-site copies come later (docs/plan.md)"),
-      // On `tank`, which outlives the guests and this stack: kept when the stack goes. A rebuild deploys with
-      // adoption, takes it over and restores from it.
-    }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "retain"));
-    const zoltan = yield* Guests.target("zoltan-engine", hosts.zoltan.host);
-    const engi = yield* Guests.target("engi-engine", hosts.engi.host);
-    // The first client makes the repository; the other opens it after.
-    const zoltanBackups = yield* Restic.Client("zoltan-backups", {
-      target: zoltan,
-      repository,
-      key: zoltanKey,
-      password: props.resticPassword,
-    });
-    const engiBackups = yield* Restic.Client("engi-backups", {
-      target: engi,
-      repository: zoltanBackups.repository,
-      key: engiKey,
-      password: props.resticPassword,
-    });
-
-    const openbao = yield* Secrets.OpenBaoServer("openbao", {
-      target: zoltan,
-      sealKey: props.sealKey,
+  Core({
+    storage: {
+      host: props.stage.node,
+      address: props.stage.nodeAddress,
+      hostKey: props.stage.hostKey,
+    },
+    writers: { zoltan: guests.zoltan.address, engi: guests.engi.address },
+    openbao: {
+      on: "zoltan",
       apiAddress: `http://${guests.zoltan.address}:8200`,
       publish: 8200,
-      backup: zoltanBackups,
-    });
-    return {
-      repository: zoltanBackups.repository,
-      backups: {
-        zoltan: { directory: zoltanBackups.directory, ready: zoltanBackups.ready },
-        engi: { directory: engiBackups.directory, ready: engiBackups.ready },
-      },
-      openbao: { url: openbao.url, directory: openbao.directory, host: openbao.host },
-      jobs: { openbao: openbao.data.backup },
-    };
+    },
+    resticPassword: props.resticPassword,
+    sealKey: props.sealKey,
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
+
+/** The third stack: OpenBao's SSH CAs, the node's trust in them, and what services keep in OpenBao (`Access`). */
+export const labAccess = (props: {
+  readonly stage: Pick<Check.CheckStage, "node">;
+  readonly core: CoreOutput;
+}) =>
+  Access("access", {
+    openbao: props.core.openbao,
+    machines: [props.stage.node],
+    guests: guestNames,
+    // This computer reaches the stage's guests only through its node.
+    forwarding: true,
+  }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
+
+/** Every name and address a guest's host certificate holds. */
+export const guestNames = Arr.flatMap(Record.toEntries(guests), ([name, { address }]) => [
+  address,
+  name,
+]);
 
 /** The job image both runners run jobs in. */
 export const jobImage: PinnedImage = {
@@ -214,12 +194,16 @@ export const repository = { owner: "infra", name: "lab" } as const;
 /** The audience jobs ask their ID token for. */
 export const audience = `https://bao.${domains.lan}`;
 
+/** What a writer's restic client returned, once deployed. */
+const Writer = Schema.Struct({ directory: Schema.String, ready: Schema.String });
+/** `labCore`'s clients, once deployed. */
+export const backupsOf = (deployed: unknown) =>
+  Schema.decodeUnknownEffect(Schema.Struct({ zoltan: Writer, engi: Writer }))(deployed);
+
 /** What `labCore` returned, once deployed. */
-export interface Core {
+export interface CoreOutput {
   readonly repository: Restic.Repository;
-  readonly backups: {
-    readonly [W in "zoltan" | "engi"]: { readonly directory: string; readonly ready: string };
-  };
+  readonly backups: Effect.Success<ReturnType<typeof backupsOf>>;
   readonly openbao: { readonly directory: string; readonly host: string };
 }
 
@@ -231,8 +215,9 @@ export const jobOf = (declared: unknown) =>
 
 export interface ServicesProps {
   readonly stage: Pick<Check.CheckStage, "node" | "nodeAddress" | "fingerprint">;
-  readonly hosts: Hosts;
-  readonly core: Core;
+  readonly core: CoreOutput;
+  /** The kv engine in OpenBao, as `labAccess` returns it. */
+  readonly kv: string;
   readonly tls: {
     readonly forgejo: Git.ForgejoTls;
     /** Each DNS server's web certificate, PKCS#12 without a password, in base64. */
@@ -275,11 +260,10 @@ export const headscalePort = 8443;
  * Tailscale's control plane. (Cloudflare's API is a fake on this computer; the Discord webhook a script on the node.)
  */
 export const labStandIns = (props: {
-  readonly hosts: Hosts;
   readonly tls: { readonly certificate: string; readonly key: Redacted.Redacted };
 }) =>
   Effect.gen(function* () {
-    const zoltan = yield* Guests.target("zoltan-engine", props.hosts.zoltan.host);
+    const zoltan = yield* Guests.target("zoltan-engine", hosts.zoltan.host);
     const headscale = yield* Headscale.OnTarget({
       target: zoltan,
       serverUrl: `https://${guests.zoltan.address}:${headscalePort}`,
@@ -292,13 +276,13 @@ export const labStandIns = (props: {
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
 
 /**
- * The third stack, once OpenBao is open and the stack has a deploy token for it: what is kept in OpenBao, the DNS
+ * The last stack, after the bootstrap run: the DNS
  * cluster, the proxy with Pebble for ACME, Forgejo with its runners and CI's login, Samba and PDM. Each backup goes to
  * its machine's client from `labCore`.
  */
 export const labServices = (props: ServicesProps) =>
   Effect.gen(function* () {
-    const { hosts, core } = props;
+    const { core } = props;
     const zoltan = yield* Guests.target("zoltan-engine", hosts.zoltan.host);
     const engi = yield* Guests.target("engi-engine", hosts.engi.host);
     const ci = yield* Guests.target("ci-engine", hosts.ci.host);
@@ -310,14 +294,6 @@ export const labServices = (props: ServicesProps) =>
       directory: core.backups[name].directory,
       ready: core.backups[name].ready,
       repository: core.repository,
-    });
-
-    // What is kept in OpenBao: the kv engine services' secrets are in, and the backup's login.
-    const approle = yield* OpenBao.AuthMethod("approle", { path: "approle", type: "approle" });
-    const kv = yield* OpenBao.SecretsMount("kv", { path: "kv", type: "kv-v2" });
-    yield* Secrets.BackupLogin("openbao-backup-login", {
-      server: core.openbao,
-      mount: approle.path,
     });
 
     // DNS: a server on zoltan and on engi, the cluster over them.
@@ -440,7 +416,7 @@ export const labServices = (props: ServicesProps) =>
       target: zoltan,
       url: `https://${guests.zoltan.address}:3000/`,
       tls: props.tls.forgejo,
-      secrets: { mount: kv.path, path: "services/forgejo" },
+      secrets: { mount: props.kv, path: "services/forgejo" },
       admin: { username: repository.owner, email: `${repository.owner}@${domains.public}` },
       backup: backups("zoltan", zoltan),
     });

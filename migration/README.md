@@ -45,10 +45,7 @@ Each is run by the owner, against the live lab, in this order within the switch-
    so the new restore is the only restore. Both files hold Forgejo's secrets and data: delete them afterwards.
    Test: `test/migration/Forgejo.test.ts` (a real dump, made with infra-as-script's command, restored the new way).
 
-3. **The old backups into the new repository**, as each job's newest snapshot, so the new restore brings them back
-   like any other: Forgejo's converted `forgejo.tar` (step 2), and OpenBao's raft snapshot as it is (same seal key;
-   the new restore reads `openbao.snap`, the file infra-as-script's backup holds). After the new backup client and the
-   job are deployed on the job's machine, and before the restore. OpenBao's, on kestrel:
+3. **OpenBao's last backup**, on kestrel, before the old guests stop (their nas holds the old backups):
 
    ```sh
    set -a; . /etc/infra-backup/restic.env; set +a
@@ -56,10 +53,27 @@ Each is run by the owner, against the live lab, in this order within the switch-
    restic dump latest openbao.tar --tag openbao | tar -xf - -C /root/import/openbao
    ```
 
-   Each folder (only the job's files in it) is copied to `/root/import/<job>` on the job's machine, then:
+4. **The bootstrap run**: the guests, restic, OpenBao with its data, and OpenBao's SSH CAs (docs/decisions.md, "The
+   first build signs with a temporary SSH CA").
 
    ```sh
-   bun migration/main.ts backup-import openbao /root/import/openbao   # prints the command
+   bun migration/bootstrap.ts
+   ```
+
+   It is `stacks/bootstrap.ts` with two steps more. Before the guests, it stops if an old guest still runs at a new
+   one's address, and prints the commands that stop those. Before OpenBao's restore, it puts step 3's snapshot into the
+   new repository as the first backup of the job `openbao-data`: the raft snapshot as it is (same seal key; the new
+   restore reads `openbao.snap`, the file infra-as-script's backup holds). It prints one command for the owner's YubiKey,
+   which unlocks the old fleet key once for both machines. A run that stopped is started again. Delete
+   `/root/import` on kestrel afterwards (it holds secrets).
+   Tests: `test/migration/BackupImport.test.ts` (its steps), `test/Lab/Build.lab.test.ts` (the run).
+
+5. **Forgejo's backup into the new repository**, as its job's newest snapshot, so the new restore brings it back like
+   any other. After the job is deployed on zoltan, and before the restore. The folder with step 2's `forgejo.tar` (only
+   that file in it) is copied to `/root/import/forgejo-data` on zoltan, then:
+
+   ```sh
+   bun migration/main.ts backup-import forgejo-data /root/import/forgejo-data   # prints the command
    ```
 
    prints the command to run there as root: it backs the folder up through the job's restic wrapper, at the path and

@@ -3,9 +3,11 @@ import type { Input } from "alchemy/Input";
 import * as Namespace from "alchemy/Namespace";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Str from "effect/String";
 import * as Data from "../Backups/Data.ts";
-import type * as Restic from "../Backups/Restic.ts";
+import * as Restic from "../Backups/Restic.ts";
 import { quote, SshClient } from "../lib/Ssh/SshClient.ts";
 import * as Host from "../providers/Host/index.ts";
 import * as OpenBaoApi from "../providers/OpenBao/index.ts";
@@ -335,4 +337,71 @@ docker exec --user 0 ${container} rm -f /tmp/restore.snap || cleanup=$?
 exit $status`,
     { stdin: `${Redacted.value(options.token)}\n` },
   );
+});
+
+const Status = Schema.fromJsonString(Schema.Struct({ initialized: Schema.Boolean }));
+
+/**
+ * Opens a server that has just come up and puts its data back from its newest backup, `job`'s, whose root token is
+ * `rootToken`. A server that already takes that token is restored: nothing to do, so a run that stopped later goes on
+ * from here.
+ */
+export const openFromBackup = Effect.fn("OpenBaoServer.openFromBackup")(function* (options: {
+  readonly server: { readonly host: string; readonly name: string };
+  readonly job: Parameters<typeof Restic.restore>[0];
+  readonly rootToken: Redacted.Redacted;
+}) {
+  const { server, job, rootToken } = options;
+  const ssh = yield* SshClient;
+  /** Fails unless the server is open and the backup's root token holds. */
+  const holds = inContainer(
+    server,
+    "read -r BAO_TOKEN\nexport BAO_TOKEN\nbao token lookup >/dev/null",
+    `${Redacted.value(rootToken)}\n`,
+  );
+  // `bao status` exits 2 for a server that is sealed, as an uninitialised one is.
+  const status = yield* inContainer(server, "bao status -format=json || [ $? -eq 2 ]", "").pipe(
+    Effect.flatMap(Schema.decodeEffect(Status)),
+  );
+  if (status.initialized) {
+    yield* holds.pipe(
+      Effect.catchTag("RemoteCommandError", (error) =>
+        OpenBaoServerError.make({
+          host: server.host,
+          message: `it is initialised, but refuses the backup's root token: ${Str.trim(error.stderr)}. If an earlier run stopped while restoring, remove its container ${server.name} and its data volume, then run again`,
+        }),
+      ),
+    );
+    return;
+  }
+  // The backup first: without a good one nothing is initialised, and the run can be repeated.
+  const into = `/var/tmp/restore-${job.name}`;
+  yield* ssh.run(job.host, `rm -rf ${quote(into)}`);
+  yield* Effect.gen(function* () {
+    yield* Restic.restore(job, { snapshot: "latest", into });
+    const { rootToken: temporary } = yield* initialize(server);
+    yield* restoreSnapshot(server, { snapshot: `${into}/openbao.snap`, token: temporary });
+  }).pipe(Effect.ensuring(ssh.run(job.host, `rm -rf ${quote(into)}`).pipe(Effect.ignore)));
+  yield* holds.pipe(Effect.retry({ schedule: Schedule.spaced("2 seconds"), times: 60 }));
+});
+
+const Token = Schema.Struct({ auth: Schema.Struct({ client_token: Schema.String }) });
+
+/** The token the stacks deploy with: the deploy policy, written first, for `ttl`. Needs a root token. */
+export const deployToken = Effect.fn("OpenBaoServer.deployToken")(function* (ttl: string) {
+  const bao = yield* OpenBaoApi.OpenBaoClient;
+  yield* bao.write(
+    "sys/policies/acl/deploy",
+    "writing the deploy policy",
+    { policy: OpenBaoApi.deployPolicy },
+    "PUT",
+  );
+  const made = yield* bao.request({
+    method: "POST",
+    path: "auth/token/create-orphan",
+    operation: "making the deploy token",
+    body: { policies: ["deploy"], ttl },
+  });
+  const token = yield* Schema.decodeUnknownEffect(Token)(made);
+  return Redacted.make(token.auth.client_token);
 });

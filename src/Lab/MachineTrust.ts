@@ -1,7 +1,9 @@
 import * as Namespace from "alchemy/Namespace";
+import * as Output from "alchemy/Output";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Effect from "effect/Effect";
 import * as Host from "../providers/Host/index.ts";
+import type { Value } from "../Target.ts";
 
 /**
  * Where root on a Proxmox machine names the CA it takes certificates from. Debian's sshd reads this file next to
@@ -18,7 +20,7 @@ export interface MachineTrustProps {
   /** The machine, as SSH names it. */
   readonly host: string;
   /** The CA whose user certificates for `root` log in as root: OpenBao's, once it runs. */
-  readonly userCaPublicKey: string;
+  readonly userCaPublicKey: Value<string>;
 }
 
 /**
@@ -35,7 +37,7 @@ export const MachineTrust = (id: string, props: MachineTrustProps) =>
       yield* Host.File("user-ca", {
         host,
         path: machineTrustPath,
-        content: trustLine(userCaPublicKey),
+        content: Output.map(Output.asOutput(userCaPublicKey), trustLine),
         mode: "0600",
       });
       return { host, userCaPublicKey };

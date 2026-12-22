@@ -96,6 +96,8 @@ KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 KexAlgorithms ${postQuantumKex}
 MaxSessions 64
+# Alpine's own settings refuse it; the bootstrap run reaches OpenBao through it (src/Lab/Bootstrap.ts).
+AllowTcpForwarding local
 `;
 
 /** What the guest holds of this resource's state: the settings and CA as one, the certificate, and sshd's state. */
