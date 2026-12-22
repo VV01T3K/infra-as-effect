@@ -157,3 +157,27 @@ test(
   }),
   { timeout: 60_000 },
 );
+
+test(
+  "a server without a post-quantum key exchange is refused",
+  Effect.gen(function* () {
+    const { stage, guest, identity } = yield* fixture;
+    // A second sshd in the guest, with its settings but only the classical exchange.
+    yield* Dev.inGuest(
+      guest,
+      "/usr/sbin/sshd -p 2222 -o KexAlgorithms=curve25519-sha256 -o PidFile=none",
+    );
+    const error = yield* Effect.gen(function* () {
+      const ssh = yield* SshClient.make({
+        identity,
+        knownHosts: stage.knownHosts,
+        user: "root",
+        aliases: { [guest.name]: { hostName: guest.address, port: 2222 } },
+      });
+      return yield* ssh.run(guest.name, "true");
+    }).pipe(Effect.scoped, Effect.flip);
+    expect(error).toBeInstanceOf(SshConnectionError);
+    expect(error.message).toContain("no matching key exchange method");
+  }),
+  { timeout: 60_000 },
+);

@@ -143,7 +143,7 @@ export const hostsOf = (deployed: unknown) => Schema.decodeUnknownEffect(HostsSc
 /**
  * The second stack, what comes up before anything reads a secret (docs/plan.md, "Recovery order"): the restic
  * repository on the node's `tank`, a client on each machine with data (zoltan, engi), and OpenBao alone on zoltan,
- * backed up by zoltan's client. restic's password comes from outside OpenBao (sops in the lab), so this stack needs
+ * backed up by zoltan's client. restic's password comes from outside OpenBao (the owner's password manager), so this stack needs
  * nothing of it.
  */
 export const labCore = (props: {

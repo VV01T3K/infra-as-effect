@@ -35,7 +35,9 @@ export interface CloudflaredProps {
 
 /**
  * The Cloudflare tunnel's connector on `target`: `ingress` at `address`, and a network of its own for its way out.
- * Read-only, with no capabilities.
+ * Read-only, with no capabilities. Only post-quantum connections to Cloudflare, which only QUIC carries: it needs UDP
+ * port 7844 out and, at every start, `api.cftunnel.com` over HTTPS for Cloudflare's post-quantum root certificate. It
+ * stays down rather than falling back (docs/decisions.md, "Post-quantum").
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
 export const Cloudflared = (id: string, props: CloudflaredProps) =>
@@ -57,10 +59,13 @@ export const Cloudflared = (id: string, props: CloudflaredProps) =>
         command: [
           "tunnel",
           "--no-autoupdate",
+          "--protocol",
+          "quic",
           ...Arr.flatMap(props.edge ?? [], (address) => ["--edge", address]),
           "--metrics",
           "0.0.0.0:2000",
           "run",
+          "--post-quantum",
         ],
         environment: { TUNNEL_TOKEN_FILE: "/run/secrets/token" },
         volumes: secrets.volumes,

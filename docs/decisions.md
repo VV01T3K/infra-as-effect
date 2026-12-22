@@ -14,6 +14,25 @@ record the new reason here.
 
 ## Access and secrets
 
+- **No sops: the bootstrap secrets are in the owner's password manager** (2026-12-22, owner). What a build from nothing
+  needs before OpenBao answers: OpenBao's seal key, root token and recovery key, restic's password, the state's
+  passphrase and the router's login. The owner gives them to that run; everything else is in OpenBao. Losing the
+  password manager and zoltan together loses the backups too, so a printed copy is advised.
+- **Post-quantum key exchange, required where both ends are ours** (2026-12-22, owner). Traffic recorded today could be
+  decrypted once a quantum computer exists, so what matters now is how keys are agreed.
+  - Required, no fallback: SSH from the stacks, to the guests and from restic (`postQuantumKex`), and the Cloudflare
+    tunnel (`--post-quantum`, over QUIC). Since cloudflared 2026.12.2 that flag also turns on Cloudflare's beta of
+    ML-DSA certificates, so every start needs `api.cftunnel.com`. If the beta keeps the tunnel down, drop the flag
+    and keep QUIC: it still offers X25519MLKEM768 first, but accepts a classical P-256.
+  - Used by default, measured 2026-12-22 (X25519MLKEM768): Traefik, Proxmox VE's API and Bun's `fetch`. Traefik still
+    takes a classical exchange, for older browsers and devices.
+  - Tailscale: between devices from 1.106 on both ends, and an older one falls back. Its control plane is classical.
+  - Data at rest needs nothing: restic, OpenBao and the state use AES-256.
+  - Not yet: Technitium's web API, which only the lab's network reaches (its image has OpenSSL 3.0; 3.5 is the first
+    with ML-KEM). The router's API is measured with its first read-only plan.
+  - Signatures (SSH certificates, web certificates, the YubiKeys) stay classical: forging one needs the quantum
+    computer at the time of the login, so nothing recorded today is at risk. Revisit when OpenSSH and Let's Encrypt
+    issue post-quantum ones.
 - **The first build signs with a temporary SSH CA, then OpenBao's takes over** (2026-12-20, owner; "Bootstrap").
   OpenBao's SSH engines run on zoltan, which has to be reached over SSH before OpenBao exists. So the build from
   nothing runs with `CertificateAuthority.makeLocal` on the deploying computer: the guests trust that CA, and it is
@@ -64,7 +83,8 @@ record the new reason here.
   2026-11-18). The key is a file in OpenBao's secret folder on zoltan, next to its data, so a restart or a rebuild from
   a backup opens without anyone. The trade-off: root on zoltan reads both the key and the data, so it reads
   everything OpenBao holds; and losing the key loses the data and every snapshot of it (its copy is a bootstrap
-  secret, in sops). Rejected: unsealing by hand after every restart (CI stops until the owner is at a laptop).
+  secret, in the owner's password manager). Rejected: unsealing by hand after every restart (CI stops until the
+  owner is at a laptop).
 - **OpenBao's backup logs in only from inside its container** (2026-12-12). The nightly dump takes a raft snapshot
   with an AppRole role that has no secret ID but takes logins, and its tokens, only from 127.0.0.1, which only a
   process in OpenBao's own container has: `docker exec` there is root on zoltan, which holds the seal key and the

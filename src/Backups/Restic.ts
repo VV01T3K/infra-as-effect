@@ -16,7 +16,7 @@ import type * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
-import { quote, SshClient } from "../lib/Ssh/SshClient.ts";
+import { postQuantumKex, quote, SshClient } from "../lib/Ssh/SshClient.ts";
 import { nameLabel } from "../Platform/Contract.ts";
 import * as Host from "../providers/Host/index.ts";
 import { type PinnedImage, pinnedImage, type Target, type Value } from "../Target.ts";
@@ -391,6 +391,7 @@ Host ${repositoryAlias}
 \tGlobalKnownHostsFile /dev/null
 \tStrictHostKeyChecking yes
 \tHostKeyAlgorithms ssh-ed25519
+\tKexAlgorithms ${postQuantumKex}
 \tCheckHostIP no
 \tBatchMode yes
 \tServerAliveInterval 60

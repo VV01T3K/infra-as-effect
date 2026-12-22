@@ -47,7 +47,7 @@ These exist only because of the current tools:
 
 Kept, because they are real needs: Traefik with CrowdSec, OpenBao, Forgejo and its runners, Technitium on two
 guests, Samba, restic backups, smartd and disk alerts, PDM, Renovate, Trivy, Discord alerts, the YubiKeys.
-sops stays only for the bootstrap secrets (OpenBao's seal key and root token, the router's login).
+sops goes too (2026-12-22, owner): the bootstrap secrets are in the owner's password manager (docs/decisions.md).
 
 ## Target architecture
 
@@ -90,7 +90,8 @@ Layers, each using only the one below, laid out as Alchemy's `project-structure/
    resource with a live and a local implementation where the stage needs one (`ProviderLayer.dual`).
 4. **Clients**: `@distilled.cloud/*` (proxmox, unifi, docker, forgejo, technitium, discord, …). OpenBao has none:
    we write one.
-5. **Effect**: layers, schema, config. Secrets come from OpenBao or sops at run time, never stored in state.
+5. **Effect**: layers, schema, config. Secrets come from OpenBao at run time (a build from nothing's: from the
+   owner), never stored in state.
 
 Support code that is no provider (the SSH transport, the state store, `Owner`, `Process`) is in `src/lib/`. Test
 environment builders (dev guests, Proxmox VE in QEMU, an OpenBao dev server) are in `test/fixtures/`; tests mirror

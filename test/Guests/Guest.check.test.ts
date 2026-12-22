@@ -24,7 +24,12 @@ import * as Guests from "../../src/Guests/index.ts";
 import { MachineTrust } from "../../src/Lab/MachineTrust.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
-import { makeIdentity, type Options, SshClient } from "../../src/lib/Ssh/SshClient.ts";
+import {
+  makeIdentity,
+  type Options,
+  postQuantumKex,
+  SshClient,
+} from "../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as Proxmox from "../../src/providers/Proxmox/index.ts";
@@ -241,9 +246,10 @@ test.provider(
       expect(release).toStartWith("13.");
       const settings = yield* ssh.run(
         alpine.address,
-        "sshd -T | grep -E '^(maxsessions|passwordauthentication|trustedusercakeys) '",
+        "sshd -T | grep -E '^(kexalgorithms|maxsessions|passwordauthentication|trustedusercakeys) ' | sort",
       );
       expect(Str.split(Str.trim(settings), "\n")).toEqual([
+        `kexalgorithms ${postQuantumKex}`,
         "maxsessions 64",
         "passwordauthentication no",
         "trustedusercakeys /etc/ssh/infra-as-effect-user-ca.pub",

@@ -56,6 +56,11 @@ const edgeZone = Arr.join(
     '    answer "{{ .Name }} 60 IN A 192.0.2.1"',
     "  }",
     "}",
+    "cftunnel.com {",
+    "  template IN A {",
+    '    answer "{{ .Name }} 60 IN A 192.0.2.1"',
+    "  }",
+    "}",
     ". {",
     "  forward . 127.0.0.11",
     "}",
@@ -397,12 +402,14 @@ test.provider(
         `docker inspect --format '{{.State.Running}} {{.RestartCount}}' ${deployed.cloudflared}`,
       );
       expect(state).toBe("true 0");
-      // A failed dial of the edge address `edgeZone` gives: one line names both.
+      // Post-quantum only, it asks Cloudflare for its root certificate first: a failed dial of the address `edgeZone`
+      // gives, one line naming both.
       yield* eventually(
         Dev.inGuest(guest, `docker logs ${deployed.cloudflared} 2>&1`).pipe(
           Effect.filterOrFail(
-            (logs) => /ERR .*192\.0\.2\.1/.test(logs),
-            () => Unexpected.make({ message: "cloudflared has not failed to reach the edge yet" }),
+            (logs) => /Bootstrap request failed.*192\.0\.2\.1/.test(logs),
+            () =>
+              Unexpected.make({ message: "cloudflared has not failed to reach Cloudflare yet" }),
           ),
         ),
       );

@@ -10,7 +10,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Str from "effect/String";
 import { CertificateAuthority } from "../../lib/Ssh/CertificateAuthority.ts";
-import { RemoteCommandError, SshClient } from "../../lib/Ssh/SshClient.ts";
+import { postQuantumKex, RemoteCommandError, SshClient } from "../../lib/Ssh/SshClient.ts";
 import { ownerTag } from "./Config.ts";
 import { InvalidLxcProps } from "./Errors.ts";
 import type { LxcAttributes } from "./LxcGuest.ts";
@@ -94,6 +94,7 @@ AuthenticationMethods publickey
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
+KexAlgorithms ${postQuantumKex}
 MaxSessions 64
 `;
 
