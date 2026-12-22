@@ -39,6 +39,9 @@ import { dataPath as forgejoData } from "../../src/Git/Forgejo.ts";
 import {
   bootstrap,
   connect,
+  CoreOutput,
+  dnsCredentials,
+  dnsLogin,
   type Logins,
   machineTrustPath,
   type Reach,
@@ -68,7 +71,6 @@ import * as FixtureStack from "../fixtures/Stack.ts";
 import * as Tls from "../fixtures/Tls.ts";
 import * as Webhook from "../fixtures/Webhook.ts";
 import * as Fake from "../providers/Cloudflare/Fake.ts";
-import * as Nodes from "../providers/Technitium/nodes.ts";
 import * as Lab from "./lab.ts";
 
 const { zoltan, engi, nas } = Lab.guests;
@@ -106,7 +108,6 @@ const within =
         orElse: () => LabStepTimedOut.make({ step, within: duration }),
       }),
     );
-const technitiumPassword = secret();
 const resticPassword = secret();
 const sambaPassword = secret();
 const bouncerKey = secret();
@@ -188,27 +189,20 @@ const cloudflareProviders = Cloudflare.providers().pipe(
   Layer.provide(cloudflare.pipe(Deferred.await, Layer.succeed(Cloudflare.Credentials))),
 );
 
-/** What calls OpenBao. */
-const openBaoProviders = OpenBao.providers().pipe(
-  Layer.provide(
-    openbao.pipe(
-      Ref.get,
-      Effect.flatMap(Effect.fromNullishOr),
-      Effect.orDie,
-      Layer.succeed(OpenBao.Credentials),
-    ),
-  ),
+const openBaoCredentials = openbao.pipe(
+  Ref.get,
+  Effect.flatMap(Effect.fromNullishOr),
+  Effect.orDie,
+  Layer.succeed(OpenBao.Credentials),
 );
+/** What calls OpenBao. */
+const openBaoProviders = OpenBao.providers().pipe(Layer.provide(openBaoCredentials));
 
 /** OpenBao's SSH CAs and the node's trust in them. */
 const accessProviders = Layer.mergeAll(Host.providers(), openBaoProviders).pipe(
   Layer.provide(ssh),
   Layer.provideMerge(FetchHttpClient.layer),
   Layer.orDie,
-);
-
-const technitiumLogin = Ref.get(servicesCa).pipe(
-  Effect.map((from) => ({ username: Nodes.username, password: technitiumPassword, ca: from })),
 );
 
 /** Every other service, and what the stack keeps in OpenBao, Forgejo and Technitium. */
@@ -223,7 +217,9 @@ const servicesProviders = Layer.mergeAll(
   Forgejo.providers(),
   TailscaleProvider.providers(),
   Technitium.providers().pipe(
-    Layer.provide(Layer.succeed(Technitium.Credentials, technitiumLogin)),
+    Layer.provide(dnsCredentials),
+    Layer.provide(OpenBao.OpenBaoClient.layer),
+    Layer.provide(openBaoCredentials),
   ),
 ).pipe(
   Layer.merge(cloudflareProviders),
@@ -334,7 +330,7 @@ const fixture = beforeAll(
 type Fixture = Effect.Success<typeof fixture>;
 
 /** What restic's and OpenBao's stack returned. */
-type Deployed = Lab.CoreOutput & { readonly jobs: { readonly openbao: unknown } };
+type Deployed = CoreOutput & { readonly jobs: { readonly openbao: unknown } };
 
 /** OpenBao's API from this computer, through its forward. */
 const baoWith = (f: Fixture, token: Redacted.Redacted) =>
@@ -500,12 +496,17 @@ const asForgejoAdmin = (
 /** Calls on the DNS cluster's primary (`url`), logged in as its administrator. */
 const onPrimary = <A>(
   f: Fixture,
+  root: Redacted.Redacted,
   url: string,
   call: (api: TechnitiumClient.Session) => Effect.Effect<A, TechnitiumClient.NodeError>,
 ) =>
-  Effect.scoped(TechnitiumClient.session(url).pipe(Effect.flatMap(call))).pipe(
-    Effect.provideService(Technitium.Credentials, technitiumLogin),
-    onGuestApi(f),
+  baoWith(f, root).pipe(
+    Effect.flatMap((bao) =>
+      Effect.scoped(TechnitiumClient.session(url).pipe(Effect.flatMap(call))).pipe(
+        Effect.provideService(Technitium.Credentials, dnsLogin(bao)),
+        onGuestApi(f),
+      ),
+    ),
   );
 
 /** Puts the run's CA into a guest's trust: interloper reaches Headscale over a certificate from it. */
@@ -591,6 +592,11 @@ const answers = (f: Fixture, hosts: Lab.Hosts, traefik: string) =>
         .run(hosts.nas.host, `nslookup -type=soa ${Lab.domains.lan} ${address}`)
         .pipe(eventually({ within: "2 minutes" }));
       expect(answer).toContain(Lab.domains.lan);
+      // A route's name, from the inventory: at zoltan's Traefik.
+      const route = yield* f.client
+        .run(hosts.nas.host, `nslookup bao.${Lab.domains.lan} ${address}`)
+        .pipe(eventually({ within: "2 minutes" }));
+      expect(route).toContain(zoltan.address);
     }
     // Forgejo answers its health check, through its forward, over its certificate.
     const forgejoHealth = yield* f.http.get(`https://${zoltan.address}:3000/api/healthz`).pipe(
@@ -646,7 +652,7 @@ const seed = (f: Fixture, root: Redacted.Redacted, primary: string) =>
         HttpClientRequest.bodyJsonUnsafe({ name: seeded.repository, auto_init: true }),
       ),
     );
-    yield* onPrimary(f, primary, (api) =>
+    yield* onPrimary(f, root, primary, (api) =>
       api.call(
         `adding ${seeded.record.name} A`,
         Zones.addRecord({
@@ -734,9 +740,9 @@ test.provider(
                   .deploy(Lab.labCore({ stage: f.stage, resticPassword, sealKey }).pipe(takeOver))
                   .pipe(
                     Effect.flatMap((made) =>
-                      Lab.backupsOf(made.backups).pipe(
-                        Effect.flatMap((backups) =>
-                          Deferred.succeed(coreOutput, { ...made, backups }),
+                      Schema.decodeEffect(CoreOutput)(made).pipe(
+                        Effect.flatMap((output) =>
+                          Deferred.succeed(coreOutput, { ...output, jobs: made.jobs }),
                         ),
                       ),
                     ),
@@ -792,7 +798,6 @@ test.provider(
               stage: f.stage,
               core,
               access,
-              technitiumPassword,
               sambaPassword,
               pdmRootPasswordHash: f.pdmRootPasswordHash,
               bouncerKey,

@@ -1,3 +1,4 @@
+export * from "./AllowedDomain.ts";
 export * from "./Blocklists.ts";
 export { ClientOptions } from "./Client.ts";
 export * from "./Cluster.ts";

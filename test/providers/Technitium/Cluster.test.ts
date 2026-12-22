@@ -56,6 +56,8 @@ const fixture = beforeAll(
 );
 
 const domain = "c.test.invalid";
+/** The domain no blocklist blocks. */
+const allowed = "Errors.Example.invalid";
 
 interface Options {
   readonly domain?: string;
@@ -109,6 +111,7 @@ const lab = (nodes: ReadonlyArray<Nodes.Node>, options: Options) =>
       cluster: dns,
       urls: ["http://192.0.2.1/blocklist.txt"],
     });
+    yield* Technitium.AllowedDomain("allowed", { cluster: dns, domain: allowed });
     return dns;
   });
 
@@ -145,6 +148,11 @@ const ClusterState = Schema.Struct({
 const Settings = Schema.Struct({
   forwarders: Schema.String.pipe(Schema.Array, Schema.NullOr),
   blockListUrls: Schema.String.pipe(Schema.Array, Schema.NullOr),
+});
+
+/** What a node answers for the allowed domains' zones at a name. */
+const AllowedZones = Schema.Struct({
+  records: Schema.Array(Schema.Struct({ name: Schema.String, type: Schema.String })),
 });
 
 const ZoneList = Schema.Struct({ zones: Schema.Array(Schema.Struct({ name: Schema.String })) });
@@ -209,6 +217,21 @@ test.provider(
         { within: "180 seconds" },
       );
 
+      /** Whether the node allows the domain. */
+      const allows = (node: Nodes.Node) =>
+        nodes.api(node, "allowed/list", { domain: allowed }).pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(AllowedZones)),
+          Effect.map((zones) => Arr.some(zones.records, (record) => record.type === "SOA")),
+        );
+      yield* eventually(
+        allows(ns2).pipe(
+          Effect.filterOrFail(Boolean, () =>
+            Mismatch.make({ message: "ns2 doesn't allow the domain" }),
+          ),
+        ),
+        { within: "180 seconds" },
+      );
+
       // Nothing changed: nothing to do.
       const again = yield* stack.plan(lab([ns1, ns2], { www: "192.0.2.10" }));
       expect(Arr.dedupe(Record.values(actions(again)))).toEqual(["noop"]);
@@ -228,8 +251,15 @@ test.provider(
         protocol: "Udp",
         forwarder: "192.0.2.53",
       });
+      // So is the allowed domain, no longer allowed.
+      yield* nodes.api(ns1, "allowed/flush");
       const drifted = yield* stack.plan(lab([ns1, ns2], { www: "192.0.2.10" }));
-      expect(actions(drifted)).toMatchObject({ pub: "update", app: "noop", dns: "noop" });
+      expect(actions(drifted)).toMatchObject({
+        pub: "update",
+        allowed: "update",
+        app: "noop",
+        dns: "noop",
+      });
       yield* stack.deploy(lab([ns1, ns2], { www: "192.0.2.10" }));
       const repaired = yield* stack.plan(lab([ns1, ns2], { www: "192.0.2.10" }));
       expect(Arr.dedupe(Record.values(actions(repaired)))).toEqual(["noop"]);
@@ -272,7 +302,7 @@ test.provider(
       const settled = yield* stack.plan(lab([rebuilt, ns2], { www: "192.0.2.12" }));
       expect(Arr.dedupe(Record.values(actions(settled)))).toEqual(["noop"]);
 
-      // Removed: no cluster, no zones, no forwarders, no blocklists.
+      // Removed: no cluster, no zones, no forwarders, no blocklists, nothing allowed.
       yield* stack.destroy();
       yield* hasRoles([rebuilt, ns2], ["none", "none"]);
       for (const node of [rebuilt, ns2]) {
@@ -281,6 +311,8 @@ test.provider(
       }
       const settings = yield* read(Settings, ns2, "settings/get");
       expect(settings).toEqual({ forwarders: null, blockListUrls: null });
+      const stillAllowed = yield* allows(ns2);
+      expect(stillAllowed).toBe(false);
     }),
   { timeout: 900_000 },
 );

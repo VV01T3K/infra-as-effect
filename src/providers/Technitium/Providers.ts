@@ -1,5 +1,6 @@
 import * as Provider from "alchemy/Provider";
 import * as Layer from "effect/Layer";
+import { AllowedDomain, AllowedDomainProvider } from "./AllowedDomain.ts";
 import { Blocklists, BlocklistsProvider } from "./Blocklists.ts";
 import { Cluster, ClusterProvider } from "./Cluster.ts";
 import { Forwarders, ForwardersProvider } from "./Forwarders.ts";
@@ -12,7 +13,7 @@ export class Providers extends Provider.ProviderCollection<Providers>()("Technit
 export const providers = () =>
   Layer.effect(
     Providers,
-    Provider.collection([Cluster, Zone, Record, Forwarders, Blocklists]),
+    Provider.collection([Cluster, Zone, Record, Forwarders, Blocklists, AllowedDomain]),
   ).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -21,6 +22,7 @@ export const providers = () =>
         RecordProvider,
         ForwardersProvider,
         BlocklistsProvider,
+        AllowedDomainProvider,
       ),
     ),
   );

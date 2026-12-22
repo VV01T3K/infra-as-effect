@@ -24,6 +24,9 @@ export interface AccessProps {
   readonly forwarding?: boolean;
 }
 
+/** Where services' secrets are in OpenBao, and the CA of their certificates. */
+export const mounts = { kv: "kv", pki: "pki" } as const;
+
 /** Three hours, as `loginValidity`: the longest a login may last. */
 const longestLogin = 3 * 60 * 60;
 /** 52 weeks: how long a guest's host certificate lasts (`Proxmox.LxcSsh`). */
@@ -42,6 +45,10 @@ export const Issuer = Schema.Struct({
   ca: Schema.String,
 });
 export type Issuer = typeof Issuer.Type;
+
+/** What `Access` returns, once deployed: what every service's stack takes. */
+export const AccessOutput = Schema.Struct({ kv: Schema.String, certificates: Issuer });
+export type AccessOutput = typeof AccessOutput.Type;
 
 /** A service's certificate, for `names` and `addresses`, from the lab's own CA. */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
@@ -101,13 +108,13 @@ export const Access = (id: string, props: AccessProps) =>
       );
 
       const approle = yield* OpenBao.AuthMethod("approle", { path: "approle", type: "approle" });
-      const kv = yield* OpenBao.SecretsMount("kv", { path: "kv", type: "kv-v2" });
+      const kv = yield* OpenBao.SecretsMount("kv", { path: mounts.kv, type: "kv-v2" });
       yield* Secrets.BackupLogin("openbao-backup-login", {
         server: props.openbao,
         mount: approle.path,
       });
       const pki = yield* OpenBao.SecretsMount("pki", {
-        path: "pki",
+        path: mounts.pki,
         type: "pki",
         maxTtl: caLifetime,
       });

@@ -3,10 +3,12 @@ import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
 import type * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Data from "../Backups/Data.ts";
 import * as Restic from "../Backups/Restic.ts";
 import * as Guests from "../Guests/index.ts";
 import * as Secrets from "../Secrets/index.ts";
+import type { Target } from "../Target.ts";
 
 export interface CoreProps<Writer extends string> {
   /** The machine with `tank`, which holds the backups: its SSH name, address and host key. */
@@ -89,3 +91,51 @@ export const Core = <const Writer extends string>(props: CoreProps<Writer>) =>
       jobs: { openbao: openbao.data.backup },
     };
   });
+
+/** What `Core` returns, once deployed: what every service's stack takes. */
+export const CoreOutput = Schema.Struct({
+  repository: Schema.Struct({
+    address: Schema.String,
+    port: Schema.Int,
+    user: Schema.String,
+    path: Schema.String,
+    hostKey: Schema.String,
+    initialized: Schema.optionalKey(Schema.String),
+  }),
+  /** The restic client on each machine with data, by its name. */
+  backups: Schema.Record(
+    Schema.String,
+    Schema.Struct({ directory: Schema.String, ready: Schema.String }),
+  ),
+  openbao: Schema.Struct({
+    directory: Schema.String,
+    host: Schema.String,
+    network: Schema.String,
+  }),
+});
+export type CoreOutput = typeof CoreOutput.Type;
+
+/** `Core` made no restic client on the machine. */
+export class NoBackupClient extends Schema.TaggedError<
+  NoBackupClient,
+  { readonly brand: unique symbol }
+>()("NoBackupClient", { machine: Schema.String }) {
+  override get message() {
+    return `${this.machine} has no restic client: name it in Core's writers`;
+  }
+}
+
+/** The restic client `Core` made on `machine`, for a service on it (`target`). */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- three values, none of them piped.
+export const backupsOn = (core: CoreOutput, machine: string, target: Target) =>
+  Effect.fromNullishOr(core.backups[machine]).pipe(
+    Effect.mapBoth({
+      onFailure: () => NoBackupClient.make({ machine }),
+      onSuccess: ({ directory, ready }): Restic.Client => ({
+        target,
+        directory,
+        ready,
+        repository: core.repository,
+      }),
+    }),
+  );

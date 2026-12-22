@@ -1,6 +1,7 @@
 // The live lab's machines and guests, from infra-as-script's `inventory/hosts.yml`, in the target architecture
 // (docs/plan.md): every guest an LXC, ci and deploy too, and RustFS's share gone from nas. Each machine is its own
 // Proxmox VE, with its own API: its guests are a stack of their own.
+import * as Inventory from "../Inventory.ts";
 import type { LabGuest, LabNetwork } from "./Guests.ts";
 
 /**
@@ -113,6 +114,7 @@ export const serviceNames = {
   dnsEngi: `engi.${dnsDomain}`,
   forgejo: `git.${domains.lan}`,
   appsProxy: `mantis.${domains.lan}`,
+  pdm: `pdm.${domains.lan}`,
 } as const;
 
 /** The router's networks guests sit on, on each machine's `vmbr0`. VLAN 1 is the bridge's untagged one. */
@@ -220,3 +222,117 @@ export const guests = {
     },
   },
 } as const satisfies { readonly [M in Machine]: Readonly<Record<string, LabGuest>> };
+
+/**
+ * The router: its address, and its own certificate, self-signed for `unifi.local` until 2028-12-29. A reset router
+ * makes another one.
+ */
+const router = {
+  address: "10.0.0.1",
+  serverName: "unifi.local",
+  ca: `-----BEGIN CERTIFICATE-----
+MIIDNTCCAh2gAwIBAgIJQ3bfqb6BzbJeMA0GCSqGSIb3DQEBCwUAMBYxFDASBgNV
+BAMTC3VuaWZpLmxvY2FsMB4XDTI2MDkyNjE2MjUwNloXDTI4MTIyOTE2MjUwNlow
+FjEUMBIGA1UEAxMLdW5pZmkubG9jYWwwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAw
+ggEKAoIBAQCY55EfxKrg2DX3zoteWECd6wp2eb+Llb4bNMuJsFxQcSbjcGpzznwB
+DTdxbYeVEFm0+jE1elUBdWR96iC1JNL0rTvzM1JncPpxRW/2g1WWzSscrtR23/Q4
+6eUuXbdn9uNBYSW3anCYYMYS7141Ezf7TEgAu2HCfFc4WSYteeOdOudjpmlgL8Xh
+9/QA1t+tWEElGLdhMXPtr2++ZfGPH5xbYuEx6Mxwp+aYP9JVeRagnDD+mS23TZKf
+DLu2tKbrENxOc5MegPRdLTMx6qsUr40VZoloZw1Mj+cjTURgaSuDYCfOil4s0pFU
+vWIhH3pWH4WZUqsrOpiCLWN/09ayi9X3AgMBAAGjgYUwgYIwCwYDVR0PBAQDAgL0
+MDEGA1UdJQQqMCgGCCsGAQUFBwMBBggrBgEFBQcDAgYIKwYBBQUHAwMGCCsGAQUF
+BwMIMEAGA1UdEQQ5MDeCC3VuaWZpLmxvY2Fsgglsb2NhbGhvc3SCBVs6OjFdhwR/
+AAABhxD+gAAAAAAAAAAAAAAAAAABMA0GCSqGSIb3DQEBCwUAA4IBAQCS1IMApnWM
+hILZRomFKwvNWRZJARCKBhNA90bTo+mLEnaEZKwmwwPC68BDEYh5hML9kJmB6lH4
+Yz+5nRpkw34p7zGR/JMn/E4iHxbcpY9SFTie/UxizuVpLFGG0ejZPYGCGp64/UOk
+p0m4SKUOjqvMgueVd+S2Yioar37Ea2QXM6YWDGJPZcT3HWjY/+ThyndoUOkTQnIM
+4jxXIwA7anMw5MvF+CSi2AlJxAPhgdv++JlJn/BazA94z0DKeEtGR+4BRrmsPJZ5
+VTx9MlkgC4Rgs/LLdhR25CYOGqDsSafwkDZJuYJ5+MocStqb8aBnyAnonHb3gwMN
+mHwM3xbAr3il
+-----END CERTIFICATE-----`,
+} as const;
+
+/**
+ * Every name the lab's DNS and its proxy (Traefik on zoltan) serve. `ca`: of the certificates the services show the
+ * proxy (`Access`).
+ */
+export const inventory = (ca: string) =>
+  Inventory.make({
+    domains,
+    hosts: {
+      torus: { address: machines.torus.address },
+      kestrel: { address: machines.kestrel.address },
+      zoltan: { address: guests.kestrel.zoltan.address },
+      // Not `pdm` and `unifi`: those names are routes, through the proxy.
+      "pdm-guest": { address: guests.kestrel.pdm.address },
+      router: { address: router.address },
+      mantis: { address: guests.kestrel.mantis.address },
+      engi: { address: guests.torus.engi.address },
+      ci: { address: guests.torus.ci.address },
+      deploy: { address: guests.torus.deploy.address },
+      nas: { address: guests.torus.nas.address },
+      interloper: { address: guests.torus.interloper.address },
+    },
+    backends: {
+      openbao: { host: "zoltan", port: 8200 },
+      forgejo: { host: "zoltan", port: 3000, tls: { serverName: serviceNames.forgejo, ca } },
+      pdm: { host: "pdm-guest", port: 8443, tls: { serverName: serviceNames.pdm, ca } },
+      router: {
+        host: "router",
+        port: 443,
+        tls: { serverName: router.serverName, ca: router.ca },
+      },
+      apps: { host: "mantis", port: 443, tls: { serverName: serviceNames.appsProxy, ca } },
+    },
+    routes: {
+      bao: { backend: "openbao", exposure: "lan" },
+      git: { backend: "forgejo", exposure: "lan" },
+      pdm: { backend: "pdm", exposure: "lan" },
+      unifi: { backend: "router", exposure: "lan" },
+      cruise: { backend: "apps", exposure: "public" },
+    },
+  });
+
+/** What the lab's DNS blocks, downloaded again every 24 hours, and what it answers all the same. */
+export const dns = {
+  blocklists: [
+    // AdGuard DNS filter
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+    // AdAway Default Blocklist
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt",
+    // Steven Black's List
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_33.txt",
+    // POL: CERT Polska malicious domains
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_41.txt",
+    // POL: Polish filters for Pi-hole
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_14.txt",
+    // HaGeZi's Pro++
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_51.txt",
+    // HaGeZi's DNS Rebind Protection
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_71.txt",
+    // HaGeZi's DynDNS Blocklist
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_54.txt",
+    // HaGeZi's The World's Most Abused TLDs
+    "https://adguardteam.github.io/HostlistsRegistry/assets/filter_56.txt",
+    "https://v.firebog.net/hosts/Easyprivacy.txt",
+    "https://v.firebog.net/hosts/Prigent-Ads.txt",
+    "https://raw.githubusercontent.com/crazy-max/WindowsSpyBlocker/master/data/hosts/spy.txt",
+    "https://hostfiles.frogeye.fr/firstparty-trackers-hosts.txt",
+    "https://raw.githubusercontent.com/DandelionSprout/adfilt/master/Alternate%20versions%20Anti-Malware%20List/AntiMalwareHosts.txt",
+    "https://v.firebog.net/hosts/Prigent-Crypto.txt",
+    "https://phishing.army/download/phishing_army_blocklist_extended.txt",
+    "https://gitlab.com/quidsup/notrack-blocklists/raw/master/notrack-malware.txt",
+    "https://raw.githubusercontent.com/Spam404/lists/master/main-blacklist.txt",
+    "https://raw.githubusercontent.com/AssoEchap/stalkerware-indicators/master/generated/hosts",
+    "https://urlhaus.abuse.ch/downloads/hostfile/",
+    "https://lists.cyberhost.uk/malware.txt",
+    "https://v.firebog.net/hosts/static/w3kbl.txt",
+    "https://raw.githubusercontent.com/anudeepND/blacklist/master/adservers.txt",
+    "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+    "https://raw.githubusercontent.com/bigdargon/hostsVN/master/hosts",
+  ],
+  allowed: [
+    // Research Cruise's error reports: its Sentry organization alone, so other Sentry traffic stays blocked.
+    "o4511473684840448.ingest.de.sentry.io",
+  ],
+} as const;

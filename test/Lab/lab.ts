@@ -13,15 +13,16 @@ import * as Schema from "effect/Schema";
 import * as Alerts from "../../src/Alerts/index.ts";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Backups from "../../src/Backups/index.ts";
-import type * as Restic from "../../src/Backups/Restic.ts";
-import * as Dns from "../../src/Dns/index.ts";
 import * as Git from "../../src/Git/index.ts";
 import * as Guests from "../../src/Guests/index.ts";
 import * as Inventory from "../../src/Inventory.ts";
 import {
   Access,
+  type AccessOutput,
+  backupsOn,
   Core,
-  type Issuer,
+  type CoreOutput,
+  Dns,
   LabGuests,
   type LabGuest,
   serviceCertificate,
@@ -30,10 +31,9 @@ import { Pdm, PdmAccess } from "../../src/Pdm/index.ts";
 import * as Platform from "../../src/Platform/Contract.ts";
 import * as Forgejo from "../../src/providers/Forgejo/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
-import * as Technitium from "../../src/providers/Technitium/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
 import { Tailscale } from "../../src/Tailscale/index.ts";
-import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
+import { type PinnedImage, pinnedImage } from "../../src/Target.ts";
 import * as Acme from "../fixtures/Acme.ts";
 import { whoamiImage } from "../fixtures/Docker.ts";
 import * as Headscale from "../fixtures/Headscale.ts";
@@ -170,7 +170,7 @@ export const labCore = (props: {
 /** The third stack: OpenBao's SSH CAs, the node's trust in them, and what services keep in OpenBao (`Access`). */
 export const labAccess = (props: {
   readonly stage: Pick<Check.CheckStage, "node">;
-  readonly core: CoreOutput;
+  readonly core: Pick<CoreOutput, "openbao">;
 }) =>
   Access("access", {
     openbao: props.core.openbao,
@@ -204,23 +204,12 @@ const serviceNames = {
   forgejo: "forgejo",
   appsProxy: "mantis",
 } as const;
+/** A domain no blocklist blocks. */
+const allowedDomain = "errors.example.invalid";
 /** The repository the deploy runner and CI's deploy login are for. */
 export const repository = { owner: "infra", name: "lab" } as const;
 /** The audience jobs ask their ID token for. */
 export const audience = `https://bao.${domains.lan}`;
-
-/** What a writer's restic client returned, once deployed. */
-const Writer = Schema.Struct({ directory: Schema.String, ready: Schema.String });
-/** `labCore`'s clients, once deployed. */
-export const backupsOf = (deployed: unknown) =>
-  Schema.decodeUnknownEffect(Schema.Struct({ zoltan: Writer, engi: Writer }))(deployed);
-
-/** What `labCore` returned, once deployed. */
-export interface CoreOutput {
-  readonly repository: Restic.Repository;
-  readonly backups: Effect.Success<ReturnType<typeof backupsOf>>;
-  readonly openbao: { readonly directory: string; readonly host: string };
-}
 
 /** A backup job as a deploy returns it, settled: what `Restic.snapshots` and `restore` take. */
 export const jobOf = (declared: unknown) =>
@@ -232,8 +221,7 @@ export interface ServicesProps {
   readonly stage: Pick<Check.CheckStage, "node" | "nodeAddress" | "fingerprint">;
   readonly core: CoreOutput;
   /** The kv engine in OpenBao, and where services get their certificates, as `labAccess` returns them. */
-  readonly access: { readonly kv: string; readonly certificates: Issuer };
-  readonly technitiumPassword: Redacted.Redacted;
+  readonly access: AccessOutput;
   readonly sambaPassword: Redacted.Redacted;
   readonly pdmRootPasswordHash: Redacted.Redacted;
   readonly bouncerKey: Redacted.Redacted;
@@ -302,40 +290,44 @@ export const labServices = (props: ServicesProps) =>
     const ci = yield* Guests.target("ci-engine", hosts.ci.host);
     const deploy = yield* Guests.target("deploy-engine", hosts.deploy.host);
     const mantis = yield* Guests.target("mantis-engine", hosts.mantis.host);
-    /** A machine's restic client, as `labCore` made it. */
-    const backups = (name: "zoltan" | "engi", target: Target): Restic.Client => ({
-      target,
-      directory: core.backups[name].directory,
-      ready: core.backups[name].ready,
-      repository: core.repository,
+    const zoltanBackups = yield* backupsOn(core, "zoltan", zoltan);
+    const engiBackups = yield* backupsOn(core, "engi", engi);
+    // The names the lab serves. zoltan lists each public app's, forwarded to mantis's proxy over HTTPS, trusting only
+    // its CA.
+    const inventory = Inventory.make({
+      domains,
+      hosts: {
+        zoltan: { address: guests.zoltan.address },
+        mantis: { address: guests.mantis.address },
+      },
+      backends: {
+        openbao: { host: "zoltan", port: 8200 },
+        apps: {
+          host: "mantis",
+          port: 443,
+          tls: { serverName: serviceNames.appsProxy, ca: issuer.ca },
+        },
+      },
+      routes: {
+        bao: { backend: "openbao", exposure: "lan" },
+        [shop.name]: { backend: "apps", exposure: "public" },
+      },
     });
 
-    // DNS: a server on zoltan and on engi, the cluster over them.
-    const dnsZoltanTls = yield* certificate("dnsZoltan", "zoltan");
-    const dnsEngiTls = yield* certificate("dnsEngi", "engi");
-    const dnsZoltan = yield* Dns.TechnitiumServer("dns-zoltan", {
-      target: zoltan,
-      name: "zoltan",
+    // DNS: a server on zoltan and on engi, the cluster over them. The blocklist is a dead address: the stage has no
+    // way out.
+    const dns = yield* Dns("dns", {
       domain: dnsDomain,
-      address: guests.zoltan.address,
-      adminPassword: props.technitiumPassword,
-      certificate: dnsZoltanTls.pfx,
-      backup: Data.backedUp({ client: backups("zoltan", zoltan) }),
+      servers: [
+        { name: "zoltan", address: guests.zoltan.address, backups: zoltanBackups },
+        { name: "engi", address: guests.engi.address, backups: engiBackups },
+      ],
+      access: props.access,
+      inventory,
+      proxy: "zoltan",
+      blocklists: ["http://192.0.2.1/blocklist.txt"],
+      allowed: [allowedDomain],
     });
-    const dnsEngi = yield* Dns.TechnitiumServer("dns-engi", {
-      target: engi,
-      name: "engi",
-      domain: dnsDomain,
-      address: guests.engi.address,
-      adminPassword: props.technitiumPassword,
-      certificate: dnsEngiTls.pfx,
-      backup: Data.backedUp({ client: backups("engi", engi) }),
-    });
-    const cluster = yield* Technitium.Cluster("dns", {
-      domain: dnsDomain,
-      nodes: [dnsZoltan.node, dnsEngi.node],
-    });
-    yield* Technitium.Zone("lan-zone", { cluster, name: domains.lan, type: "Primary" });
 
     // The public apps' proxy on mantis, and an app on it with the Platform's route labels.
     const appsProxyTls = yield* certificate("appsProxy", "mantis");
@@ -365,27 +357,7 @@ export const labServices = (props: ServicesProps) =>
       start: true,
     });
 
-    // The proxy: Cloudflare's edge and its tunnel, CrowdSec, Traefik, and Pebble for its certificates. zoltan lists
-    // each public app's name, forwarded to mantis's proxy over HTTPS, trusting only its CA.
-    const inventory = Inventory.make({
-      domains,
-      hosts: {
-        zoltan: { address: guests.zoltan.address },
-        mantis: { address: guests.mantis.address },
-      },
-      backends: {
-        openbao: { host: "zoltan", port: 8200 },
-        apps: {
-          host: "mantis",
-          port: 443,
-          tls: { serverName: serviceNames.appsProxy, ca: issuer.ca },
-        },
-      },
-      routes: {
-        bao: { backend: "openbao", exposure: "lan" },
-        [shop.name]: { backend: "apps", exposure: "public" },
-      },
-    });
+    // The proxy: Cloudflare's edge and its tunnel, CrowdSec, Traefik, and Pebble for its certificates.
     const edge = yield* Proxy.Edge("edge", {
       inventory,
       zone: domains.public,
@@ -436,7 +408,7 @@ export const labServices = (props: ServicesProps) =>
       tls: { ...forgejoTls, ca: issuer.ca },
       secrets: { mount: kv, path: "services/forgejo" },
       admin: { username: repository.owner, email: `${repository.owner}@${domains.public}` },
-      backup: backups("zoltan", zoltan),
+      backup: zoltanBackups,
     });
     const repo = yield* Forgejo.Repository("lab-repository", {
       forgejo: forgejo.connection,
@@ -511,12 +483,12 @@ export const labServices = (props: ServicesProps) =>
     return {
       forgejo: forgejo.url,
       traefik: traefik.container.name,
-      primary: cluster.primaryUrl,
+      primary: dns.primary,
       repository: repo.id,
       jobs: {
         forgejo: forgejo.data.backup,
-        dnsZoltan: dnsZoltan.data.backup,
-        dnsEngi: dnsEngi.data.backup,
+        dnsZoltan: dns.jobs["zoltan"],
+        dnsEngi: dns.jobs["engi"],
       },
     };
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));

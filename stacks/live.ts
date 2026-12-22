@@ -5,13 +5,20 @@
 // plan that logs in nowhere). For the state: STATE_BUCKET_* and ALCHEMY_STATE_PASSPHRASE, or `.alchemy` here.
 import { fileURLToPath } from "node:url";
 import { DockerEnvironment } from "@alchemy.run/docker/Docker";
+import { Stage } from "alchemy/Stage";
+import { State } from "alchemy/State";
 import * as Arr from "effect/Array";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Record from "effect/Record";
+import * as Schema from "effect/Schema";
+import { AccessOutput } from "../src/Lab/Access.ts";
+import { CoreOutput } from "../src/Lab/Core.ts";
 import * as Live from "../src/Lab/Live.ts";
 import { logins, type Reach } from "../src/Lab/Logins.ts";
+import { state } from "../src/Platform/Contract.ts";
 
-export { state } from "../src/Platform/Contract.ts";
+export { state };
 
 /** Every guest of the lab, on either machine. */
 export const guests = { ...Live.guests.torus, ...Live.guests.kestrel };
@@ -39,3 +46,37 @@ export const openbao = {
   /** Its directory on zoltan, `Secrets.OpenBaoServer`'s default. */
   directory: "/opt/openbao",
 } as const;
+
+/** A stack this one builds on isn't there, or an older one that returned something else. */
+class StackNotDeployed extends Schema.TaggedError<
+  StackNotDeployed,
+  { readonly brand: unique symbol }
+>()("StackNotDeployed", { stack: Schema.String, cause: Schema.optional(Schema.Defect()) }) {
+  override get message() {
+    return `deploy stacks/${this.stack}.ts first: this stack takes what it returned`;
+  }
+}
+
+/**
+ * What the stack `name` returned at this stage, as its last deploy stored it. Plain values, known in the plan: a change
+ * in that stack reaches this one at its next deploy.
+ */
+const outputOf = <S extends Schema.Decoder<unknown>>(name: string, schema: S) =>
+  Effect.gen(function* () {
+    const stage = yield* Stage;
+    const store = yield* Effect.flatten(State);
+    const stored = yield* store.getOutput({ stack: name, stage });
+    return yield* Schema.decodeUnknownEffect(schema)(stored).pipe(
+      Effect.mapError((cause) => StackNotDeployed.make({ stack: name, cause })),
+    );
+  });
+
+/** What every service's stack takes: the backups (`stacks/core.ts`), and OpenBao's engines (`stacks/access.ts`). */
+export const base = Effect.gen(function* () {
+  return {
+    core: yield* outputOf("core", CoreOutput),
+    access: yield* outputOf("access", AccessOutput),
+  };
+  // Alchemy gives a stack its state store, but not in the types.
+  // oxlint-disable-next-line effecttsgo/strict-effect-provide
+}).pipe(Effect.provide(state));
