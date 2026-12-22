@@ -5,11 +5,12 @@ record the new reason here.
 
 ## Repository
 
-- **GitHub gets a private mirror; a public package later** (2026-12-07, owner). Forgejo stays the source, its CI and
-  its runners. From phase 4 Forgejo pushes a private mirror to GitHub, as infra-as-script's is. A public repository,
-  if any, holds only the generic providers (Proxmox, Technitium, UniFi, OpenBao, Forgejo) as a package, started with
-  fresh history and scanned with gitleaks before the first push, never this repository's history: its stacks name
-  the lab's hosts, addresses and layout.
+- **The GitHub mirror is public** (2026-12-22, owner; replaces "GitHub gets a private mirror; a public package later",
+  2026-12-07). Forgejo stays the source, its CI and its runners. The earlier decision kept this repository's history
+  private because its stacks name the lab's hosts, addresses and layout. Those are public now, with the machines' SSH
+  host public keys and Proxmox CA certificates; none of them grants access. No secret is in the history: gitleaks over
+  all of it finds only the sample key in the CrowdSec plugin's upstream manifest. So every commit is written for
+  publication: no secrets, and nothing that would help someone get in.
 
 ## Access and secrets
 
