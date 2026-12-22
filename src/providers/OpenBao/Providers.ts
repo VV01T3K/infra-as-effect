@@ -2,9 +2,12 @@ import * as Provider from "alchemy/Provider";
 import * as Layer from "effect/Layer";
 import { AppRole, AppRoleProvider } from "./AppRole.ts";
 import { AuthMethod, AuthMethodProvider } from "./AuthMethod.ts";
+import { Certificate, CertificateProvider } from "./Certificate.ts";
 import { OpenBaoClient } from "./Client.ts";
 import { JwtAuth, JwtAuthProvider } from "./JwtAuth.ts";
 import { JwtRole, JwtRoleProvider } from "./JwtRole.ts";
+import { PkiCa, PkiCaProvider } from "./PkiCa.ts";
+import { PkiRole, PkiRoleProvider } from "./PkiRole.ts";
 import { Policy, PolicyProvider } from "./Policy.ts";
 import { GeneratedSecret, GeneratedSecretProvider } from "./Secret.ts";
 import { SecretsMount, SecretsMountProvider } from "./SecretsMount.ts";
@@ -26,6 +29,9 @@ export const providers = () =>
       JwtRole,
       SshCa,
       SshRole,
+      PkiCa,
+      PkiRole,
+      Certificate,
       GeneratedSecret,
     ]),
   ).pipe(
@@ -39,6 +45,9 @@ export const providers = () =>
         JwtRoleProvider,
         SshCaProvider,
         SshRoleProvider,
+        PkiCaProvider,
+        PkiRoleProvider,
+        CertificateProvider,
         GeneratedSecretProvider,
       ),
     ),
@@ -57,9 +66,11 @@ path "auth/+/config" { capabilities = ["create", "read", "update"] }
 path "+/config/ca" { capabilities = ["read"] }
 path "+/issuers" { capabilities = ["list"] }
 path "+/issuers/import/*" { capabilities = ["create", "update"] }
-path "+/issuer/*" { capabilities = ["delete"] }
+path "+/issuers/generate/root/internal" { capabilities = ["create", "update"] }
+path "+/issuer/*" { capabilities = ["read", "delete"] }
 path "+/roles/*" { capabilities = ["create", "read", "update", "delete"] }
 path "+/sign/*" { capabilities = ["update"] }
+path "+/issue/*" { capabilities = ["update"] }
 path "+/data/*" { capabilities = ["create", "read", "update"] }
 path "+/metadata/*" { capabilities = ["delete"] }
 `;

@@ -101,6 +101,20 @@ export type Machine = keyof typeof machines;
 /** OpenBao's address for clients, through zoltan's Traefik. */
 export const openBaoAddress = "https://bao.lab.wsiwiec.com";
 
+/** The lab's domains: names for the lab's own networks, and public ones. */
+export const domains = { lan: "lab.wsiwiec.com", public: "wsiwiec.com" } as const;
+
+/** The DNS cluster's own domain, below the lab's: it never changes once made. */
+export const dnsDomain = `dns.${domains.lan}`;
+
+/** The name each service with a certificate of the lab's CA is asked for (`Access`). */
+export const serviceNames = {
+  dnsZoltan: `zoltan.${dnsDomain}`,
+  dnsEngi: `engi.${dnsDomain}`,
+  forgejo: `git.${domains.lan}`,
+  appsProxy: `mantis.${domains.lan}`,
+} as const;
+
 /** The router's networks guests sit on, on each machine's `vmbr0`. VLAN 1 is the bridge's untagged one. */
 export const networks = {
   management: { bridge: "vmbr0", prefix: 24, gateway: "10.1.0.1" },

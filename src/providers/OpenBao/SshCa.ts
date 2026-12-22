@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { moved } from "../../lib/Moved.ts";
 import { OpenBaoClient } from "./Client.ts";
-import { OpenBaoUnexpectedResponse, SeveralSshCas } from "./Errors.ts";
+import { OpenBaoUnexpectedResponse, SeveralCas } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
 import { checkName } from "./Role.ts";
 
@@ -75,7 +75,7 @@ export const SshCaProvider = Provider.effect(
       );
       if (found === undefined || found.keys.length === 0) return undefined;
       if (found.keys.length > 1) {
-        return yield* SeveralSshCas.make({ mount, issuers: found.keys });
+        return yield* SeveralCas.make({ mount, issuers: found.keys });
       }
       const issuerId = found.keys[0] ?? "";
       const info = found.key_info?.[issuerId];
@@ -165,7 +165,7 @@ export const SshCaProvider = Provider.effect(
       delete: Effect.fn(function* ({ output, session }) {
         const found = yield* observe(output.mount).pipe(
           // Several CAs: none of them is deleted by guesswork.
-          Effect.catchTag("SeveralSshCas", (error) =>
+          Effect.catchTag("SeveralCas", (error) =>
             session
               .note(`${output.mount} holds several CAs; kept: ${error.message}`)
               .pipe(Effect.as(undefined)),

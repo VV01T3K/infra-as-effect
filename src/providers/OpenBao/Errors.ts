@@ -94,16 +94,16 @@ export class MountTypeMismatch extends Schema.TaggedError<
 }
 
 /**
- * An SSH engine holds more than one CA. Machines trust one; which one signs is up to the default issuer, so the
+ * An SSH or PKI engine holds more than one CA. Machines trust one; which one signs is up to the default issuer, so the
  * extra ones are for a person to remove.
  */
-export class SeveralSshCas extends Schema.TaggedError<
-  SeveralSshCas,
-  { readonly brand: unique symbol }
->()("SeveralSshCas", {
-  mount: Schema.String,
-  issuers: Schema.Array(Schema.String),
-}) {
+export class SeveralCas extends Schema.TaggedError<SeveralCas, { readonly brand: unique symbol }>()(
+  "SeveralCas",
+  {
+    mount: Schema.String,
+    issuers: Schema.Array(Schema.String),
+  },
+) {
   override get message(): string {
     return `${this.mount}/ in OpenBao holds ${this.issuers.length} CAs (${Arr.join(this.issuers, ", ")}); delete the extra ones by hand (${this.mount}/issuer/<id>)`;
   }

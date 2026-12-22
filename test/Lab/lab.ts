@@ -18,7 +18,14 @@ import * as Dns from "../../src/Dns/index.ts";
 import * as Git from "../../src/Git/index.ts";
 import * as Guests from "../../src/Guests/index.ts";
 import * as Inventory from "../../src/Inventory.ts";
-import { Access, Core, LabGuests, type LabGuest } from "../../src/Lab/index.ts";
+import {
+  Access,
+  Core,
+  type Issuer,
+  LabGuests,
+  type LabGuest,
+  serviceCertificate,
+} from "../../src/Lab/index.ts";
 import { Pdm, PdmAccess } from "../../src/Pdm/index.ts";
 import * as Platform from "../../src/Platform/Contract.ts";
 import * as Forgejo from "../../src/providers/Forgejo/index.ts";
@@ -169,6 +176,7 @@ export const labAccess = (props: {
     openbao: props.core.openbao,
     machines: [props.stage.node],
     guests: guestNames,
+    services: Record.values(serviceNames),
     // This computer reaches the stage's guests only through its node.
     forwarding: true,
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
@@ -189,6 +197,13 @@ export const jobImage: PinnedImage = {
 export const domains = { public: "example.test", lan: "lab.example.test" } as const;
 /** The Technitium cluster's domain, which never changes once made. */
 export const dnsDomain = "dns.lab.example.test";
+/** The name each service with a certificate of the lab's CA is asked for: the apps' proxy by zoltan's Traefik. */
+const serviceNames = {
+  dnsZoltan: `zoltan.${dnsDomain}`,
+  dnsEngi: `engi.${dnsDomain}`,
+  forgejo: "forgejo",
+  appsProxy: "mantis",
+} as const;
 /** The repository the deploy runner and CI's deploy login are for. */
 export const repository = { owner: "infra", name: "lab" } as const;
 /** The audience jobs ask their ID token for. */
@@ -216,15 +231,8 @@ export const jobOf = (declared: unknown) =>
 export interface ServicesProps {
   readonly stage: Pick<Check.CheckStage, "node" | "nodeAddress" | "fingerprint">;
   readonly core: CoreOutput;
-  /** The kv engine in OpenBao, as `labAccess` returns it. */
-  readonly kv: string;
-  readonly tls: {
-    readonly forgejo: Git.ForgejoTls;
-    /** Each DNS server's web certificate, PKCS#12 without a password, in base64. */
-    readonly technitium: { readonly zoltan: Redacted.Redacted; readonly engi: Redacted.Redacted };
-    /** The apps' proxy's certificate on mantis, for `appsProxyName`, and the CA zoltan's Traefik trusts for it. */
-    readonly appsProxy: Proxy.AppsProxyTls & { readonly ca: string };
-  };
+  /** The kv engine in OpenBao, and where services get their certificates, as `labAccess` returns them. */
+  readonly access: { readonly kv: string; readonly certificates: Issuer };
   readonly technitiumPassword: Redacted.Redacted;
   readonly sambaPassword: Redacted.Redacted;
   readonly pdmRootPasswordHash: Redacted.Redacted;
@@ -246,8 +254,6 @@ export const ingress = {
 export const tunnelEdge = ["192.0.2.1:7844"];
 /** interloper's tag, and the routes it offers the tailnet: the lab's network. */
 export const tailnet = { tag: "tag:interloper", routes: ["10.0.2.0/24"] } as const;
-/** The name zoltan's Traefik asks the apps' proxy for: what its certificate is for. */
-export const appsProxyName = "mantis";
 /** A public app on mantis, standing in for the owner's: whoami, answering with the request it got. */
 export const shop = { name: "shop", port: 80 } as const;
 const whoami = whoamiImage;
@@ -283,6 +289,14 @@ export const labStandIns = (props: {
 export const labServices = (props: ServicesProps) =>
   Effect.gen(function* () {
     const { core } = props;
+    const { kv, certificates: issuer } = props.access;
+    /** The certificate of a service on `guest`, from OpenBao's CA. */
+    const certificate = (service: keyof typeof serviceNames, guest: GuestName) =>
+      serviceCertificate(`${service}-certificate`, {
+        issuer,
+        names: [serviceNames[service]],
+        addresses: [guests[guest].address],
+      });
     const zoltan = yield* Guests.target("zoltan-engine", hosts.zoltan.host);
     const engi = yield* Guests.target("engi-engine", hosts.engi.host);
     const ci = yield* Guests.target("ci-engine", hosts.ci.host);
@@ -297,13 +311,15 @@ export const labServices = (props: ServicesProps) =>
     });
 
     // DNS: a server on zoltan and on engi, the cluster over them.
+    const dnsZoltanTls = yield* certificate("dnsZoltan", "zoltan");
+    const dnsEngiTls = yield* certificate("dnsEngi", "engi");
     const dnsZoltan = yield* Dns.TechnitiumServer("dns-zoltan", {
       target: zoltan,
       name: "zoltan",
       domain: dnsDomain,
       address: guests.zoltan.address,
       adminPassword: props.technitiumPassword,
-      certificate: props.tls.technitium.zoltan,
+      certificate: dnsZoltanTls.pfx,
       backup: Data.backedUp({ client: backups("zoltan", zoltan) }),
     });
     const dnsEngi = yield* Dns.TechnitiumServer("dns-engi", {
@@ -312,7 +328,7 @@ export const labServices = (props: ServicesProps) =>
       domain: dnsDomain,
       address: guests.engi.address,
       adminPassword: props.technitiumPassword,
-      certificate: props.tls.technitium.engi,
+      certificate: dnsEngiTls.pfx,
       backup: Data.backedUp({ client: backups("engi", engi) }),
     });
     const cluster = yield* Technitium.Cluster("dns", {
@@ -322,9 +338,10 @@ export const labServices = (props: ServicesProps) =>
     yield* Technitium.Zone("lan-zone", { cluster, name: domains.lan, type: "Primary" });
 
     // The public apps' proxy on mantis, and an app on it with the Platform's route labels.
+    const appsProxyTls = yield* certificate("appsProxy", "mantis");
     const appsProxy = yield* Proxy.AppsProxy("apps-proxy", {
       target: mantis,
-      tls: props.tls.appsProxy,
+      tls: appsProxyTls,
       front: guests.zoltan.address,
     });
     /** The Platform's outputs at this stage, as an app's labels take them. */
@@ -361,7 +378,7 @@ export const labServices = (props: ServicesProps) =>
         apps: {
           host: "mantis",
           port: 443,
-          tls: { serverName: appsProxyName, ca: props.tls.appsProxy.ca },
+          tls: { serverName: serviceNames.appsProxy, ca: issuer.ca },
         },
       },
       routes: {
@@ -412,11 +429,12 @@ export const labServices = (props: ServicesProps) =>
     yield* Alerts.DiskAlerts("disks", { target: node, discord, zfs: true }).pipe(adopt(true));
 
     // Git: Forgejo on zoltan, a runner for checks on ci and one for deploys on deploy, CI's OpenBao login.
+    const forgejoTls = yield* certificate("forgejo", "zoltan");
     const forgejo = yield* Git.Forgejo("forgejo", {
       target: zoltan,
       url: `https://${guests.zoltan.address}:3000/`,
-      tls: props.tls.forgejo,
-      secrets: { mount: props.kv, path: "services/forgejo" },
+      tls: { ...forgejoTls, ca: issuer.ca },
+      secrets: { mount: kv, path: "services/forgejo" },
       admin: { username: repository.owner, email: `${repository.owner}@${domains.public}` },
       backup: backups("zoltan", zoltan),
     });

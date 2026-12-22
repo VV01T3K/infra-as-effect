@@ -26,5 +26,6 @@ export default Alchemy.Stack(
     openbao: { directory: openbao.directory, host: openbao.server.host },
     machines: Record.keys(Live.machines),
     guests: guestNames,
+    services: Record.values(Live.serviceNames),
   }),
 );

@@ -1,4 +1,5 @@
 export * from "./AppRole.ts";
+export * from "./Certificate.ts";
 export * from "./Client.ts";
 export * from "./Credentials.ts";
 export * from "./Errors.ts";
@@ -7,6 +8,8 @@ export * from "./JwtRole.ts";
 export * from "./AuthMethod.ts";
 export type { MountAttributes } from "./MountTable.ts";
 export * from "./SecretsMount.ts";
+export * from "./PkiCa.ts";
+export * from "./PkiRole.ts";
 export * from "./Policy.ts";
 export * from "./Providers.ts";
 export * from "./Secret.ts";

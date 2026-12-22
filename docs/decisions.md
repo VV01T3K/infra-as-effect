@@ -99,6 +99,14 @@ record the new reason here.
   everything OpenBao holds; and losing the key loses the data and every snapshot of it (its copy is a bootstrap
   secret, in the owner's password manager). Rejected: unsealing by hand after every restart (CI stops until the
   owner is at a laptop).
+- **Services show each other certificates from OpenBao's own CA** (2026-12-23). Technitium's nodes, Forgejo and the
+  apps' proxy on mantis serve HTTPS to other services and to deploys, not to browsers: Traefik has Let's Encrypt's
+  certificates for those. Their CA is a PKI engine in OpenBao (`Access`), its key never out of it, so a restore of
+  OpenBao brings it back. It issues only the names the lab lists. Each certificate lasts 52 weeks, as a guest's host
+  certificate does, and a deploy renews it once less than a third is left (`OpenBao.Certificate`). Like those, nothing
+  renews it if no deploy runs for that long. The keys are in the deploys' state, sealed. Rejected: Let's Encrypt for
+  them (each service would need Cloudflare's token or a copy from Traefik), and self-signed ones made on each guest, as
+  infra-as-script has (trusted by reading them from the guest).
 - **OpenBao's backup logs in only from inside its container** (2026-12-12). The nightly dump takes a raft snapshot
   with an AppRole role that has no secret ID but takes logins, and its tokens, only from 127.0.0.1, which only a
   process in OpenBao's own container has: `docker exec` there is root on zoltan, which holds the seal key and the

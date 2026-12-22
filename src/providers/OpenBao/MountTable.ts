@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import { moved } from "../../lib/Moved.ts";
 import { OpenBaoClient } from "./Client.ts";
 import { InvalidOpenBaoProps, MountTypeMismatch, OpenBaoUnexpectedResponse } from "./Errors.ts";
+import { checkSeconds } from "./Role.ts";
 
 export interface MountAttributes {
   path: string;
@@ -15,6 +16,8 @@ export interface MountAttributes {
   description: string;
   /** OpenBao's ID of the mount, as policies' identity templates and audit logs name it. */
   accessor: string;
+  /** The longest anything it issues may last, in seconds; 0: OpenBao's own limit. */
+  maxTtl: number;
 }
 
 /** A mount table entry, as `sys/mounts/<path>` and `sys/auth/<path>` return it. */
@@ -23,6 +26,7 @@ const Entry = Schema.Struct({
   description: Schema.String,
   accessor: Schema.optional(Schema.String),
   options: Schema.Record(Schema.String, Schema.String).pipe(Schema.NullOr, Schema.optional),
+  config: Schema.Struct({ max_lease_ttl: Schema.optional(Schema.Int) }).pipe(Schema.optional),
 });
 
 export interface Table {
@@ -68,6 +72,15 @@ const sameType = ({
         MountTypeMismatch.make({ path: found.path, expected: wanted, found: found.type }),
       );
 
+/** Whether `found` has the longest lifetime the props ask for, if they ask for one. */
+const sameLimit = ({
+  found,
+  wanted,
+}: {
+  readonly found: MountAttributes;
+  readonly wanted: number | undefined;
+}) => wanted === undefined || found.maxTtl === wanted;
+
 /** Reads, enables, tunes and disables entries of one mount table. */
 export const makeTable = Effect.fnUntraced(function* (table: Table) {
   const bao = yield* OpenBaoClient;
@@ -82,28 +95,40 @@ export const makeTable = Effect.fnUntraced(function* (table: Table) {
       type: typeOf(entry),
       description: entry.description,
       accessor: entry.accessor ?? "",
+      maxTtl: entry.config?.max_lease_ttl ?? 0,
     };
     return attributes;
   });
 
-  /** Makes the entry match: enabled if missing, its description set if it differs. */
+  /** Makes the entry match: enabled if missing, its description and longest lifetime set if they differ. */
   const ensure = Effect.fnUntraced(function* (props: {
     readonly path: string;
     readonly type: string;
     readonly description?: string | undefined;
+    readonly maxTtl?: number | undefined;
   }) {
     const path = yield* checkPath(table.resourceType, props.path);
     const description = props.description ?? "";
+    yield* checkSeconds({
+      resourceType: table.resourceType,
+      prop: "maxTtl",
+      value: props.maxTtl,
+    });
+    const limit = props.maxTtl === undefined ? {} : { max_lease_ttl: `${props.maxTtl}s` };
     const found = yield* observe(path);
     if (found === undefined) {
       yield* bao.write(at(path), `enabling ${table.noun} ${path}`, {
         ...wireType(props.type),
         description,
+        config: limit,
       });
     } else {
       yield* sameType({ found, wanted: props.type });
-      if (found.description !== description) {
-        yield* bao.write(`${at(path)}/tune`, `changing ${table.noun} ${path}`, { description });
+      if (found.description !== description || !sameLimit({ found, wanted: props.maxTtl })) {
+        yield* bao.write(`${at(path)}/tune`, `changing ${table.noun} ${path}`, {
+          description,
+          ...limit,
+        });
       }
     }
     const now = yield* observe(path);
@@ -127,6 +152,7 @@ interface MountProps {
   readonly path: string;
   readonly type: string;
   readonly description?: string;
+  readonly maxTtl?: number;
 }
 
 export const makeProvider = <P extends MountProps>(table: Table) =>
@@ -184,6 +210,7 @@ export const makeProvider = <P extends MountProps>(table: Table) =>
           return yield* MountTypeMismatch.make({ path, expected: props.type, found: found.type });
         }
         return found.description !== (props.description ?? "") ||
+          !sameLimit({ found, wanted: props.maxTtl }) ||
           found.accessor !== output?.accessor
           ? update
           : ({ action: "noop", stables: ["path", "accessor"] } satisfies Diff);

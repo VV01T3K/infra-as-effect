@@ -76,7 +76,7 @@ const makeTls = Effect.fnUntraced(function* (directory: string, address: string)
     dns: false,
     file: "tls",
   });
-  const tls: Git.ForgejoTls = { certificate: cert.certificate, key: cert.key, ca };
+  const tls = { certificate: cert.certificate, key: cert.key, ca } satisfies Git.ForgejoTls;
   yield* fs.remove(path.join(directory, "ca.key"));
   yield* fs.remove(path.join(directory, "tls.key"));
   yield* fs.remove(cert.pfxPath);

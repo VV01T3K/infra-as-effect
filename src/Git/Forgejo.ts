@@ -13,7 +13,14 @@ import type { Connection } from "../providers/Forgejo/Client.ts";
 import { Instance } from "../providers/Forgejo/Instance.ts";
 import * as Host from "../providers/Host/index.ts";
 import * as OpenBao from "../providers/OpenBao/index.ts";
-import { directory, type PinnedImage, pinnedImage, secretFiles, type Target } from "../Target.ts";
+import {
+  directory,
+  type PinnedImage,
+  pinnedImage,
+  secretFiles,
+  type Target,
+  type Value,
+} from "../Target.ts";
 
 /** The rootless image. */
 export const forgejoImage: PinnedImage = {
@@ -30,9 +37,9 @@ const secretsPath = "/run/secrets";
 
 export interface ForgejoTls {
   /** Forgejo's certificate (PEM, with its intermediates), for the name in `url`. */
-  readonly certificate: string;
+  readonly certificate: Value<string>;
   /** Its private key (PEM). */
-  readonly key: Redacted.Redacted;
+  readonly key: Value<Redacted.Redacted>;
   /** The CA that signed it (PEM): what runners and OpenBao trust for Forgejo. */
   readonly ca: string;
 }

@@ -2,6 +2,7 @@ import { adopt } from "alchemy/AdoptPolicy";
 import type { Input } from "alchemy/Input";
 import * as Namespace from "alchemy/Namespace";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as OpenBao from "../providers/OpenBao/index.ts";
 import * as Secrets from "../Secrets/index.ts";
 import { signers } from "./Logins.ts";
@@ -12,6 +13,8 @@ export interface AccessProps {
   readonly openbao: { readonly directory: string; readonly host: Input<string> };
   /** The Proxmox machines, as SSH names them: they take logins certified by OpenBao from here on. */
   readonly machines: ReadonlyArray<string>;
+  /** The names services show certificates for to each other: all the lab's own CA issues. */
+  readonly services: ReadonlyArray<string>;
   /** The names and addresses of the guests: all a host certificate may name. */
   readonly guests: ReadonlyArray<string>;
   /**
@@ -26,10 +29,42 @@ const longestLogin = 3 * 60 * 60;
 /** 52 weeks: how long a guest's host certificate lasts (`Proxmox.LxcSsh`). */
 const longestHostCertificate = 52 * 7 * 24 * 60 * 60;
 
+/** 52 weeks: how long a service's certificate lasts (`serviceCertificate`). */
+const longestCertificate = 52 * 7 * 24 * 60 * 60;
+/** Ten years: how long the services' CA lasts. */
+const caLifetime = 10 * 365 * 24 * 60 * 60;
+
+/** Where the services' certificates come from, as `Access` returns it once deployed. */
+export const Issuer = Schema.Struct({
+  mount: Schema.String,
+  role: Schema.String,
+  /** The CA's certificate (PEM): what one service trusts for another. */
+  ca: Schema.String,
+});
+export type Issuer = typeof Issuer.Type;
+
+/** A service's certificate, for `names` and `addresses`, from the lab's own CA. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
+export const serviceCertificate = (
+  id: string,
+  props: {
+    readonly issuer: Issuer;
+    readonly names: ReadonlyArray<string>;
+    readonly addresses: ReadonlyArray<string>;
+  },
+) => {
+  const { issuer, names, addresses } = props;
+  return OpenBao.Certificate(id, { ...issuer, names, addresses, ttl: longestCertificate }).pipe(
+    // A plain record: a resource's attributes don't survive a spread.
+    Effect.map(({ certificate, key, pfx }) => ({ certificate, key, pfx })),
+  );
+};
+
 /**
  * Who may log in, once OpenBao runs: its two SSH CAs, for logins and for host keys, with the roles the stacks sign with
  * (`logins`), and each Proxmox machine trusting the first. With it, what else of OpenBao every service builds on: the
- * kv engine their secrets are in, and the login of OpenBao's own backup. Adopts what a restored OpenBao already has.
+ * kv engine their secrets are in, the CA of the certificates they show each other, and the login of OpenBao's own
+ * backup. Adopts what a restored OpenBao already has.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
 export const Access = (id: string, props: AccessProps) =>
@@ -71,6 +106,29 @@ export const Access = (id: string, props: AccessProps) =>
         server: props.openbao,
         mount: approle.path,
       });
-      return { kv: kv.path };
+      const pki = yield* OpenBao.SecretsMount("pki", {
+        path: "pki",
+        type: "pki",
+        maxTtl: caLifetime,
+      });
+      const servicesCa = yield* OpenBao.PkiCa("services-ca", {
+        mount: pki.path,
+        commonName: "Lab services",
+        ttl: caLifetime,
+      });
+      const servicesRole = yield* OpenBao.PkiRole("services-role", {
+        mount: servicesCa.mount,
+        name: "services",
+        allowedNames: props.services,
+        maxTtl: longestCertificate,
+      });
+      return {
+        kv: kv.path,
+        certificates: {
+          mount: servicesRole.mount,
+          role: servicesRole.name,
+          ca: servicesCa.certificate,
+        },
+      };
     }),
   ).pipe(adopt(true));

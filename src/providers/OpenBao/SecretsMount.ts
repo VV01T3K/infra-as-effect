@@ -7,10 +7,12 @@ import type { Providers } from "./Providers.ts";
 export interface SecretsMountProps {
   /** Where the engine is enabled, without slashes around it, e.g. `kv` or `ssh-user`. Changing it replaces the mount. */
   path: string;
-  /** `kv-v2`: secrets with versions; `ssh`: an SSH certificate authority. */
-  type: "kv-v2" | "ssh";
+  /** `kv-v2`: secrets with versions; `ssh`: an SSH certificate authority; `pki`: a TLS one. */
+  type: "kv-v2" | "ssh" | "pki";
   /** @default "" */
   description?: string;
+  /** The longest anything it issues may last, in seconds. None: as the engine has it (32 days, for a new one). */
+  maxTtl?: number;
 }
 
 /**

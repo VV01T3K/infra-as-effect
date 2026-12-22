@@ -71,7 +71,7 @@ import * as Fake from "../providers/Cloudflare/Fake.ts";
 import * as Nodes from "../providers/Technitium/nodes.ts";
 import * as Lab from "./lab.ts";
 
-const { zoltan, engi, nas, mantis } = Lab.guests;
+const { zoltan, engi, nas } = Lab.guests;
 /** The guest ports this computer calls: the providers' APIs, Traefik, Samba. */
 const forwarded = [
   [zoltan.address, 8200],
@@ -119,7 +119,8 @@ const current = Deferred.makeUnsafe<Current>();
 const pve = Deferred.makeUnsafe<Check.CheckStage>();
 const dockerConfig = Deferred.makeUnsafe<string>();
 const reach = Deferred.makeUnsafe<GuestReach.Forwards>();
-const runCa = Deferred.makeUnsafe<string>();
+/** The CA of the services' certificates, OpenBao's, once it has it. */
+const servicesCa = Ref.makeUnsafe("");
 const cloudflare = Deferred.makeUnsafe<Cloudflare.Connection>();
 /** OpenBao as the providers call it: the bootstrap run's connection, with a deploy token. */
 const openbao = Ref.makeUnsafe<OpenBao.Connection | undefined>(undefined);
@@ -206,6 +207,10 @@ const accessProviders = Layer.mergeAll(Host.providers(), openBaoProviders).pipe(
   Layer.orDie,
 );
 
+const technitiumLogin = Ref.get(servicesCa).pipe(
+  Effect.map((from) => ({ username: Nodes.username, password: technitiumPassword, ca: from })),
+);
+
 /** Every other service, and what the stack keeps in OpenBao, Forgejo and Technitium. */
 const servicesProviders = Layer.mergeAll(
   Host.providers(),
@@ -218,15 +223,7 @@ const servicesProviders = Layer.mergeAll(
   Forgejo.providers(),
   TailscaleProvider.providers(),
   Technitium.providers().pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.succeed(
-          Technitium.Credentials,
-          Effect.succeed({ username: Nodes.username, password: technitiumPassword }),
-        ),
-        runCa.pipe(Deferred.await, Effect.map(trusting), Layer.effect(FetchHttpClient.RequestInit)),
-      ),
-    ),
+    Layer.provide(Layer.succeed(Technitium.Credentials, technitiumLogin)),
   ),
 ).pipe(
   Layer.merge(cloudflareProviders),
@@ -267,34 +264,14 @@ const fixture = beforeAll(
     yield* Webhook.start((script) => client.run(stage.node, script));
     yield* client.run(stage.node, Webhook.smartdInStage);
 
-    // Certificates the lab gets from OpenBao's CA, from a CA of the run.
+    // Headscale stands in for a server outside the lab: its certificate is from a CA of the run.
     const tls = path.join(directory, "tls");
     yield* fs.makeDirectory(tls);
     const caPem = yield* Tls.makeCa(tls);
-    const forgejo = yield* Tls.certificate({
-      directory: tls,
-      name: "forgejo",
-      addresses: [zoltan.address],
-    });
-    const dnsZoltan = yield* Tls.certificate({
-      directory: tls,
-      name: "zoltan",
-      addresses: [zoltan.address],
-    });
     const headscale = yield* Tls.certificate({
       directory: tls,
       name: "headscale",
       addresses: [zoltan.address],
-    });
-    const dnsEngi = yield* Tls.certificate({
-      directory: tls,
-      name: "engi",
-      addresses: [engi.address],
-    });
-    const appsProxy = yield* Tls.certificate({
-      directory: tls,
-      name: Lab.appsProxyName,
-      addresses: [mantis.address],
     });
     const table = yield* GuestReach.forwards({ stage, ports: forwarded });
     const pebbleCa = yield* Acme.pebbleCa;
@@ -313,7 +290,6 @@ const fixture = beforeAll(
     yield* Deferred.succeed(pve, stage);
     yield* Deferred.succeed(current, logins);
     yield* Deferred.succeed(reach, table);
-    yield* Deferred.succeed(runCa, caPem);
     // In memory: everything they make is in the stage, which a run after a killed one makes again.
     const core = yield* FixtureStack.make("lab-core", coreProviders, { durable: false });
     const access = yield* FixtureStack.make("lab-access", accessProviders, { durable: false });
@@ -349,11 +325,6 @@ const fixture = beforeAll(
       caPem,
       pebbleCa,
       pdmRootPasswordHash,
-      tls: {
-        forgejo: { certificate: forgejo.certificate, key: forgejo.key, ca: caPem },
-        technitium: { zoltan: dnsZoltan.pfx, engi: dnsEngi.pfx },
-        appsProxy: { certificate: appsProxy.certificate, key: appsProxy.key, ca: caPem },
-      },
     };
     // A first run builds the check stage's image too.
   }).pipe(within("bringing the stage and its fixtures up", "55 minutes")),
@@ -493,14 +464,16 @@ const smb = (f: Fixture, command: string) => {
   ]);
 };
 
-/** A guest's HTTP API from this computer: through its forward, its certificate checked against the run's CA. */
+/** A guest's HTTP API from this computer: through its forward, its certificate checked against OpenBao's CA. */
 const onGuestApi =
   (f: Fixture) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    effect.pipe(
+    Ref.get(servicesCa).pipe(
+      Effect.flatMap((from) =>
+        Effect.provideService(effect, FetchHttpClient.RequestInit, trusting(from)),
+      ),
       Effect.provideService(HttpClient.HttpClient, f.http),
       Effect.provideService(FetchHttpClient.Fetch, GuestReach.guestFetch(f.table)),
-      Effect.provideService(FetchHttpClient.RequestInit, trusting(f.caPem)),
     );
 
 const forgejoApi = `https://${zoltan.address}:3000/api/v1`;
@@ -531,10 +504,7 @@ const onPrimary = <A>(
   call: (api: TechnitiumClient.Session) => Effect.Effect<A, TechnitiumClient.NodeError>,
 ) =>
   Effect.scoped(TechnitiumClient.session(url).pipe(Effect.flatMap(call))).pipe(
-    Effect.provideService(
-      Technitium.Credentials,
-      Effect.succeed({ username: Nodes.username, password: technitiumPassword }),
-    ),
+    Effect.provideService(Technitium.Credentials, technitiumLogin),
     onGuestApi(f),
   );
 
@@ -737,7 +707,7 @@ test.provider(
             const takeOver = adopt(restoring !== undefined);
             const started = yield* Clock.currentTimeMillis;
             const coreOutput = yield* Deferred.make<Deployed>();
-            const kvOutput = yield* Deferred.make<string>();
+            const accessOutput = yield* Deferred.make<Lab.ServicesProps["access"]>();
             const guestsDone = yield* Ref.make(started);
             const asked = yield* Ref.make(0);
 
@@ -788,10 +758,11 @@ test.provider(
                 Effect.gen(function* () {
                   yield* Ref.set(openbao, connection);
                   const made = yield* Deferred.await(coreOutput);
-                  const { kv } = yield* f.access.deploy(
+                  const access = yield* f.access.deploy(
                     Lab.labAccess({ stage: f.stage, core: made }),
                   );
-                  yield* Deferred.succeed(kvOutput, kv);
+                  yield* Ref.set(servicesCa, access.certificates.ca);
+                  yield* Deferred.succeed(accessOutput, access);
                 }).pipe(within("deploying OpenBao's SSH CAs", "3 minutes")),
             });
             // Asked for its trust once, and left with OpenBao's CA alone.
@@ -800,7 +771,7 @@ test.provider(
             const trusted = yield* f.client.run(f.stage.node, `cat ${machineTrustPath}`);
             expect(trusted).toContain(run.ca.userCaPublicKey);
             const core = yield* Deferred.await(coreOutput);
-            const kv = yield* Deferred.await(kvOutput);
+            const access = yield* Deferred.await(accessOutput);
             const guestsUp = yield* Ref.get(guestsDone);
             const coreDone = yield* Clock.currentTimeMillis;
 
@@ -820,8 +791,7 @@ test.provider(
             const servicesProps: Lab.ServicesProps = {
               stage: f.stage,
               core,
-              kv,
-              tls: f.tls,
+              access,
               technitiumPassword,
               sambaPassword,
               pdmRootPasswordHash: f.pdmRootPasswordHash,

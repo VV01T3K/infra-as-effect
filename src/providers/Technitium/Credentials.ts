@@ -9,6 +9,8 @@ import type * as Redacted from "effect/Redacted";
 export interface Login {
   readonly username: string;
   readonly password: Redacted.Redacted;
+  /** The CA the nodes' certificates come from (PEM). @default the CAs this computer trusts */
+  readonly ca?: string;
 }
 
 /** The login, resolved when a node is called, never while the providers are built. */

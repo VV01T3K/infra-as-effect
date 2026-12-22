@@ -12,7 +12,14 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Pem from "../lib/Pem.ts";
 import * as Host from "../providers/Host/index.ts";
-import { directory, type PinnedImage, pinnedImage, secretFiles, type Target } from "../Target.ts";
+import {
+  directory,
+  type PinnedImage,
+  pinnedImage,
+  secretFiles,
+  type Target,
+  type Value,
+} from "../Target.ts";
 
 /** Traefik's own image: the apps' proxy needs no plugin. */
 export const appsProxyImage: PinnedImage = {
@@ -22,9 +29,9 @@ export const appsProxyImage: PinnedImage = {
 
 export interface AppsProxyTls {
   /** Its certificate (PEM, with its intermediates), for the name the front proxy asks for. */
-  readonly certificate: string;
+  readonly certificate: Value<string>;
   /** Its private key (PEM). */
-  readonly key: Redacted.Redacted;
+  readonly key: Value<Redacted.Redacted>;
 }
 
 export interface AppsProxyProps {
@@ -110,6 +117,18 @@ const tlsSettings = {
   },
 };
 
+/** What is wrong with a pair given here. One that a resource issues is known only once it has: a pair by its making. */
+const tlsProblems = ({ certificate, key }: AppsProxyTls): ReadonlyArray<string> => {
+  if (Output.isOutput(certificate) || Output.isOutput(key)) return [];
+  return Option.match(Pem.certificates(certificate), {
+    onNone: () => ["tls.certificate holds something other than PEM certificates"],
+    onSome: (pem) =>
+      Pem.isForKey(Redacted.value(key))(pem)
+        ? []
+        : ["tls.certificate's first certificate is not for tls.key"],
+  });
+};
+
 /**
  * Traefik on `target` for the public apps: a Docker network the apps join, and routes from their labels (the
  * Platform's `router` settings: entry point `websecure`, TLS on). Its output is what the Platform's live stage passes
@@ -124,19 +143,11 @@ export const AppsProxy = (id: string, props: AppsProxyProps) =>
     id,
     Effect.gen(function* () {
       const { target } = props;
-      const certificates = Pem.certificates(props.tls.certificate);
       const problems = [
         ...(isIP(props.front) === 0 ? [`front ("${props.front}") is not one IP address`] : []),
-        ...(Option.isNone(certificates)
-          ? ["tls.certificate holds something other than PEM certificates"]
-          : Pem.isForKey(Redacted.value(props.tls.key))(certificates.value)
-            ? []
-            : ["tls.certificate's first certificate is not for tls.key"]),
+        ...tlsProblems(props.tls),
       ];
-      if (Option.isNone(certificates) || Arr.isArrayNonEmpty(problems)) {
-        return yield* InvalidAppsProxy.make({ problems });
-      }
-      const certificatePem = certificates.value;
+      if (Arr.isArrayNonEmpty(problems)) return yield* InvalidAppsProxy.make({ problems });
       const path = props.directory ?? "/opt/apps-proxy";
       const port = props.port ?? 443;
       const network = yield* Docker.Network("network", { context: target.context });
@@ -155,7 +166,7 @@ export const AppsProxy = (id: string, props: AppsProxyProps) =>
       const certificate = yield* Host.File("certificate", {
         host: dir.host,
         path: `${path}/tls.pem`,
-        content: certificatePem,
+        content: props.tls.certificate,
       });
       const secrets = yield* secretFiles("secrets", target, `${path}-secrets`, {
         "tls.key": props.tls.key,

@@ -3,6 +3,7 @@ import * as User from "@distilled.cloud/technitium/user";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import type * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as Redacted from "effect/Redacted";
@@ -102,6 +103,16 @@ export interface Session {
   ) => Effect.Effect<A, NodeError>;
 }
 
+const init = (ca: string): BunFetchRequestInit => ({ tls: { ca } });
+
+/** Bun's fetch takes the CA to trust per request. */
+const trusting =
+  (ca: string | undefined) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    ca === undefined
+      ? effect
+      : Effect.provideService(effect, FetchHttpClient.RequestInit, init(ca));
+
 /**
  * Logs in to the node at `url` for the enclosing scope, which logs out when it closes. A wrong password is
  * `TechnitiumForbidden`; a node that does not answer is `NodeUnreachable`. The URL must be HTTPS, or HTTP on a
@@ -109,6 +120,7 @@ export interface Session {
  */
 export const session = Effect.fnUntraced(function* (url: string) {
   const login = yield* yield* Credentials;
+  const tls = trusting(login.ca);
   const { callTimeout } = yield* ClientOptions;
   const context = yield* Effect.context<HttpClient.HttpClient>();
   const origin = yield* Technitium.normalizeApiUrl(url).pipe(
@@ -124,7 +136,7 @@ export const session = Effect.fnUntraced(function* (url: string) {
     User.login({ user: login.username, pass: login.password }),
     callTimeout,
     true,
-  );
+  ).pipe(tls);
   if (loggedIn.token === undefined) {
     return yield* TechnitiumRequestFailed.make({
       url,
@@ -136,6 +148,7 @@ export const session = Effect.fnUntraced(function* (url: string) {
   yield* Effect.addFinalizer(() =>
     // A session a join ended (it replaces the node's users) or that expired is gone already: nothing is left to end.
     callWith(origin, token, "logging out", User.logout({}), callTimeout).pipe(
+      tls,
       Effect.provideContext(context),
       Effect.ignore,
     ),
@@ -144,6 +157,7 @@ export const session = Effect.fnUntraced(function* (url: string) {
     url: origin,
     call: (operation, effect, options) =>
       callWith(origin, token, operation, effect, options?.timeout ?? callTimeout).pipe(
+        tls,
         Effect.provideContext(context),
       ),
   };
