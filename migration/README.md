@@ -10,11 +10,19 @@ When the switch-over is done and verified, delete this folder, `test/migration/`
 ## Any time before: the DNS names
 
 The new DNS answers only what the inventory (`src/Lab/Live.ts`) names; the old one also has a wildcard and whatever was
-added by hand. This lists what the old one has and the new one won't, and only reads. One terminal holds a tunnel to its
-web service (one YubiKey touch), another runs the comparison:
+added by hand. This lists what the old one has and the new one won't, and only reads. Run on 2026-12-23: nothing to decide
+on. Run it again if a name was added by hand since.
+
+One terminal, in infra-as-script's checkout, holds a tunnel to its web service. It asks for the YubiKey's PIN and a touch,
+then prints nothing:
 
 ```sh
-ssh -N -L 127.0.0.1:5380:10.20.0.10:5380 root@10.1.0.2
+mise x -- ops/scripts/with-fleet-key.sh ssh -N -L 127.0.0.1:5380:10.20.0.10:5380 root@10.1.0.2
+```
+
+Another, here, runs the comparison:
+
+```sh
 read -rsp "a token that may read OpenBao's kv/services: " BAO_TOKEN; export BAO_TOKEN
 BAO_ADDR=https://<openbao> bun migration/main.ts dns
 ```
