@@ -7,6 +7,33 @@ here brings the old data to them.
 When the switch-over is done and verified, delete this folder, `test/migration/` and `migration` in `tsconfig.json`'s
 `include` (Git keeps them).
 
+## A day before: the router
+
+`stacks/router.ts` takes the router over from infra-as-script. It changes three things, which the old lab works with too:
+
+- DHCP hands out the new DNS addresses, 10.20.0.10 and .20, instead of .54 and .55. They are today's zoltan and engi,
+  whose Technitium answers at them already. A device keeps what it was handed for up to a day: without that day, some
+  would still ask the old addresses after the switch-over.
+- The guests with data may reach torus's SSH, for their backups.
+- CI's deploys may reach interloper's SSH.
+
+First the old lab's last nightly drift check must be green: the router is then set as `infra/unifi/main.tf` says, which
+is what `test/Lab/Router.test.ts` starts from. The logins are typed in, never on the command line:
+
+```sh
+read -rp 'user: ' UNIFI_USERNAME; read -rsp 'password: ' UNIFI_PASSWORD; read -rsp 'API key: ' UNIFI_API_KEY
+export UNIFI_USERNAME UNIFI_PASSWORD UNIFI_API_KEY   # and the state's (stacks/live.ts)
+alchemy deploy --stage live stacks/router.ts
+```
+
+The plan says 14 to create and 3 adopted, nothing to delete: what is in a network is looked up only once the network is
+taken over. The deploy then says what it really does: "changing network Personal", "changing network Infra", "changing
+firewall policy Allow ci_ssh_from to Proxmox SSH", "creating firewall policy Allow backups to torus", and no other
+"changing" or "creating network", "zone", "policy", "port" or "client".
+
+From then on infra-as-script's drift check reports the router; its `mise run network` would set the old DNS addresses
+again, which is the way back.
+
 ## Steps
 
 Each is run by the owner, against the live lab, in this order within the switch-over.

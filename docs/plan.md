@@ -82,9 +82,9 @@ Layers, each using only the one below, laid out as Alchemy's `project-structure/
    `alchemy dev` picks live or local providers. The live stacks are in `stacks/`, one file per stack, so a
    change to one service touches no other: each Proxmox machine's guests (`torus.ts`, `kestrel.ts`), restic and
    OpenBao (`core.ts`), OpenBao's CAs and engines (`access.ts`), then `dns.ts`, `proxy.ts`, `forgejo.ts`,
-   `platform.ts`, `alerts.ts`, `samba.ts`, `tailscale.ts` and `pdm.ts`. The router's is still to come.
-   `stacks/bootstrap.ts` runs the first six in order for a build from nothing (docs/decisions.md). The whole lab is composed in `test/Lab/`
-   (`bun run lab:check`); `alchemy.run.ts` is a smoke stack against this computer's Docker.
+   `platform.ts`, `alerts.ts`, `samba.ts`, `tailscale.ts` and `pdm.ts`; and the router
+   (`router.ts`), which needs no other. `stacks/bootstrap.ts` runs the first six in order for a build from nothing
+   (docs/decisions.md). The whole lab is composed in `test/Lab/` (`bun run lab:check`); `alchemy.run.ts` is a smoke stack against this computer's Docker.
 2. **Lab units** (`src/<Concern>/`): the platform services, grouped by what changes together: `Proxy` (Traefik,
    CrowdSec, cloudflared, the Cloudflare edge), `Git` (Forgejo, its runners, CI's OpenBao login), `Backups` (restic,
    Samba, the `Data` declarations), `Secrets` (the OpenBao server and its backup's login), `Dns` (a Technitium

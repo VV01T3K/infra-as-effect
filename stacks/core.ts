@@ -13,7 +13,7 @@ import { Core } from "../src/Lab/Core.ts";
 import * as Live from "../src/Lab/Live.ts";
 import * as DockerSsh from "../src/providers/Docker/index.ts";
 import * as Host from "../src/providers/Host/index.ts";
-import { dockerConfig, guests, liveLogins, state } from "./live.ts";
+import { dockerConfig, liveLogins, state } from "./live.ts";
 
 export default Alchemy.Stack(
   "core",
@@ -33,11 +33,7 @@ export default Alchemy.Stack(
         address: Live.machines.torus.address,
         hostKey: Live.machines.torus.hostKey,
       },
-      writers: {
-        zoltan: guests.zoltan.address,
-        engi: guests.engi.address,
-        mantis: guests.mantis.address,
-      },
+      writers: Live.backupWriters,
       openbao: { on: "zoltan", apiAddress: Live.openBaoAddress },
       resticPassword: yield* Config.Redacted("RESTIC_PASSWORD"),
       sealKey: yield* Config.Redacted("OPENBAO_SEAL_KEY"),

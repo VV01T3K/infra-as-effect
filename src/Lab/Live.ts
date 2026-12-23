@@ -2,6 +2,7 @@
 // (docs/plan.md): every guest an LXC, ci and deploy too, and RustFS's share gone from nas. Each machine is its own
 // Proxmox VE, with its own API: its guests are a stack of their own.
 import * as Inventory from "../Inventory.ts";
+import type { RouterProps } from "../Router/index.ts";
 import type { PinnedImage } from "../Target.ts";
 import type { LabGuest, LabNetwork } from "./Guests.ts";
 
@@ -224,11 +225,18 @@ export const guests = {
   },
 } as const satisfies { readonly [M in Machine]: Readonly<Record<string, LabGuest>> };
 
+/** The guests with data, by their address: each backs up to torus itself. */
+export const backupWriters = {
+  zoltan: guests.kestrel.zoltan.address,
+  engi: guests.torus.engi.address,
+  mantis: guests.kestrel.mantis.address,
+} as const;
+
 /**
  * The router: its address, and its own certificate, self-signed for `unifi.local` until 2028-12-29. A reset router
  * makes another one.
  */
-const router = {
+export const router = {
   address: "10.0.0.1",
   serverName: "unifi.local",
   ca: `-----BEGIN CERTIFICATE-----
@@ -252,6 +260,137 @@ VTx9MlkgC4Rgs/LLdhR25CYOGqDsSafwkDZJuYJ5+MocStqb8aBnyAnonHb3gwMN
 mHwM3xbAr3il
 -----END CERTIFICATE-----`,
 } as const;
+
+/** What every DHCP server hands out but the default network's: the lab's DNS, and names below its domain. */
+const labDhcp = { dnsServers: nameservers.lab, domain: domains.lan } as const;
+
+/** A trunk: the machines' network untagged, every other tagged. */
+const trunk = { network: "management", forward: "all" } as const;
+/** The personal network alone. */
+const personalOnly = {
+  network: "personal",
+  forward: "native",
+  taggedVlanMgmt: "block_all",
+} as const;
+
+const machineAddresses = [machines.torus.address, machines.kestrel.address] as const;
+
+/**
+ * What the router is set to (`stacks/router.ts`). The guests' zone may start no connection into `Internal`, where the
+ * machines are, but the ones named here. Each machine's own firewall lets in on its own terms.
+ *
+ * Set by hand on the router, and left as it is: UniFi OS, the WAN, the VPN tunnel, the devices' adoption and names, the
+ * built-in zones and policies, and the Wi-Fi access point's fixed address (10.0.0.2). Not here because this repo is
+ * public: a Wi-Fi MAC address can be looked up to where it is.
+ */
+export const routerSettings = {
+  networks: {
+    // The router's own network: the machines' and interloper's.
+    management: {
+      name: "Default",
+      vlan: 1,
+      address: "10.1.0.1/24",
+      // Its hosts ask the router, so they resolve names while the lab's DNS is down.
+      dhcp: { start: "10.1.0.200", stop: "10.1.0.254", domain: "localdomain" },
+      mdns: true,
+    },
+    personal: {
+      name: "Personal",
+      vlan: 10,
+      address: `${router.address}/24`,
+      dhcp: { start: "10.0.0.6", stop: "10.0.0.254", ...labDhcp },
+      mdns: true,
+    },
+    infra: {
+      name: "Infra",
+      vlan: networks.infra.vlan,
+      address: `${networks.infra.gateway}/24`,
+      dhcp: { start: "10.20.0.200", stop: "10.20.0.250", ...labDhcp },
+      mdns: true,
+    },
+  },
+  zones: { infra: { name: "Infra", networks: ["infra"] } },
+  // Named as infra-as-script named them: that is how the router's own are found.
+  policies: {
+    "internal-to-infra": {
+      name: "Allow Internal to Infra",
+      action: "allow",
+      source: { zone: "Internal" },
+      destination: { zone: "infra" },
+    },
+    // PDM; CI's plans and deploys.
+    "proxmox-api": {
+      name: "Allow api_from to Proxmox API",
+      action: "allow",
+      protocol: "tcp",
+      source: {
+        zone: "infra",
+        addresses: [
+          guests.kestrel.pdm.address,
+          guests.torus.ci.address,
+          guests.torus.deploy.address,
+        ],
+      },
+      destination: { zone: "Internal", addresses: machineAddresses, ports: [8006] },
+    },
+    // CI's deploys: the machines, and the one guest that is not in the guests' network.
+    "deploy-ssh": {
+      name: "Allow ci_ssh_from to Proxmox SSH",
+      action: "allow",
+      protocol: "tcp",
+      source: { zone: "infra", addresses: [guests.torus.deploy.address] },
+      destination: {
+        zone: "Internal",
+        addresses: [...machineAddresses, guests.torus.interloper.address],
+        ports: [22],
+      },
+    },
+    // restic, over SFTP.
+    backups: {
+      name: "Allow backups to torus",
+      action: "allow",
+      protocol: "tcp",
+      source: {
+        zone: "infra",
+        addresses: [backupWriters.zoltan, backupWriters.engi, backupWriters.mantis],
+      },
+      destination: { zone: "Internal", addresses: [machines.torus.address], ports: [22] },
+    },
+  },
+  devices: {
+    // USW Flex Mini
+    "flex-mini": {
+      mac: "58:d6:1f:5a:44:69",
+      ports: {
+        1: { name: "uplink (UCG port 1)", ...trunk },
+        3: { name: "torus", ...trunk },
+        4: { name: "Port 4", ...personalOnly },
+        5: { name: "kestrel", ...trunk },
+      },
+    },
+    // UCG Ultra, the router itself
+    gateway: {
+      mac: "74:fa:29:55:44:53",
+      ports: {
+        1: { name: "Flex Mini", ...trunk },
+        2: { name: "Port 2 (Archer AP)", ...personalOnly, settingPreference: "manual" },
+        4: { name: "desk", network: "personal", forward: "customize" },
+      },
+    },
+  },
+  clients: {
+    torus: {
+      mac: "c4:65:16:af:f3:ea",
+      address: machines.torus.address,
+      network: "management",
+    },
+    kestrel: {
+      mac: "e0:51:d8:1a:12:db",
+      address: machines.kestrel.address,
+      network: "management",
+    },
+  },
+} as const satisfies RouterProps<"management" | "personal" | "infra", "infra">;
 
 /**
  * Every name the lab's DNS and its proxy (Traefik on zoltan) serve. `ca`: of the certificates the services show the
