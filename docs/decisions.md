@@ -16,8 +16,15 @@ record the new reason here.
 
 - **No sops: the bootstrap secrets are in the owner's password manager** (2026-12-22, owner). What a build from nothing
   needs before OpenBao answers: OpenBao's seal key, root token and recovery key, restic's password, the state's
-  passphrase and the router's login. The owner gives them to that run; everything else is in OpenBao. Losing the
-  password manager and zoltan together loses the backups too, so a printed copy is advised.
+  passphrase and bucket keys, and the router's login. The owner gives them to that run; everything else is in OpenBao.
+  Losing the password manager and zoltan together loses the backups too, so a printed copy is advised.
+- **An everyday deploy needs only a login to OpenBao** (2026-12-23; `bun stacks/deploy.ts`). No YubiKey and nothing
+  pasted in: CI logs in with its job's own token (role `ci-deploy`: this repository's `main`, on the deploy runner, one
+  hour), and OpenBao signs the SSH logins. Each run makes its own token for a Proxmox machine's API over SSH and removes
+  it. The state's passphrase and bucket keys, restic's password and the seal key come from `kv/services/deploy`, where
+  the bootstrap run saves them at its end. That gives a deploy nothing new: it is root on zoltan already, where the seal
+  key and OpenBao's data are. It doesn't replace the password manager either: a build from nothing has no OpenBao to
+  read them from. The router is not part of it: its login is the owner's (`docs/plan.md`, "Open questions").
 - **Post-quantum key exchange, required where both ends are ours** (2026-12-22, owner). Traffic recorded today could be
   decrypted once a quantum computer exists, so what matters now is how keys are agreed.
   - Required, no fallback: SSH from the stacks, to the guests and from restic (`postQuantumKex`: ML-KEM with X25519,
@@ -49,7 +56,7 @@ record the new reason here.
   every guest again: each guest and machine then trusts only OpenBao's CA. After it, everyday deploys log in through
   OpenBao, with no YubiKey. The restore drill builds the lab with the same function (`bun run lab:check`), so the run
   is tested before it is needed.
-  It asks for four secrets, all from the owner's password manager: the state's passphrase, restic's password,
+  It asks for these, all from the owner's password manager: the state's passphrase and bucket, restic's password,
   OpenBao's seal key and its root token. Everything else it makes for itself and removes: a token for each Proxmox
   machine's API (over SSH, three hours at most), and a deploy token of OpenBao, which it reaches through an SSH
   tunnel, as Traefik isn't up yet.

@@ -16,12 +16,12 @@ const Made = Schema.fromJsonString(
 
 /**
  * A token of root's for `machine`'s API, made over SSH and deleted with the scope; it ends by itself after three hours.
- * The bootstrap run's, before OpenBao can hold one.
+ * So no deploy needs a stored one.
  */
 export const machineToken = Effect.fn("Lab.machineToken")(function* (machine: string) {
   const ssh = yield* SshClient;
   const now = yield* Clock.currentTimeMillis;
-  const name = `bootstrap-${now}`;
+  const name = `deploy-${now}`;
   const expire = Math.ceil(now / 1000) + 3 * 60 * 60;
   const made = yield* Effect.acquireRelease(
     ssh.run(

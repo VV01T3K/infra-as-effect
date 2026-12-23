@@ -114,7 +114,7 @@ Each is run by the owner, against the live lab, in this order within the switch-
    Test: `test/migration/BackupImport.test.ts`.
 
 6. **The other stacks**, in any order: `forgejo` (before step 5), `platform`, `alerts`, `samba`, `tailscale` and `pdm`,
-   each `alchemy deploy --stage live stacks/<name>.ts`.
+   each `bun stacks/deploy.ts <name>` (its header says what it logs in with).
 
 ## Tests that go with it
 

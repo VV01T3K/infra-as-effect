@@ -1,0 +1,80 @@
+// An everyday deploy of the lab: every stack in order, or the ones named. It needs only a login to OpenBao, which has
+// or signs everything else, and no YubiKey.
+//   bun stacks/deploy.ts [stack...]
+//
+// Environment: BAO_TOKEN, or a CI job's own token (`Lab.deployLogin`). The router has a login of its own and is not
+// here (stacks/router.ts).
+import * as BunRuntime from "@effect/platform-bun/BunRuntime";
+import * as BunServices from "@effect/platform-bun/BunServices";
+import * as Arr from "effect/Array";
+import * as Argument from "effect/cli/Argument";
+import * as Command from "effect/cli/Command";
+import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Lab from "../src/Lab/index.ts";
+import * as Live from "../src/Lab/Live.ts";
+import { CertificateAuthority } from "../src/lib/Ssh/CertificateAuthority.ts";
+import { SshClient } from "../src/lib/Ssh/SshClient.ts";
+import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
+import { Credentials } from "../src/providers/OpenBao/Credentials.ts";
+import { reach } from "./live.ts";
+import { deploy, deployMachine } from "./run.ts";
+
+/** Each after the ones it builds on. */
+export const order = [
+  "torus",
+  "kestrel",
+  "core",
+  "access",
+  "dns",
+  "proxy",
+  "forgejo",
+  "platform",
+  "alerts",
+  "samba",
+  "tailscale",
+  "pdm",
+] as const;
+
+const run = Effect.fnUntraced(function* (named: ReadonlyArray<(typeof order)[number]>) {
+  const connection = yield* Lab.deployLogin(Live.openBaoAddress);
+  const openBao = OpenBaoClient.make.pipe(
+    Effect.provideService(Credentials, Effect.succeed(connection)),
+  );
+  const secrets = yield* Lab.readDeploySecrets.pipe(
+    Effect.provideServiceEffect(OpenBaoClient, openBao),
+  );
+  const ca = yield* CertificateAuthority.makeOpenBao(Lab.signers).pipe(
+    Effect.provideServiceEffect(OpenBaoClient, openBao),
+  );
+  const ssh = yield* Lab.connect(reach, ca);
+  const environment = { ...secrets, BAO_ADDR: connection.address, BAO_TOKEN: connection.token };
+  const stacks = Arr.filter(order, (stack) => named.length === 0 || Arr.contains(named, stack));
+  yield* Effect.forEach(
+    stacks,
+    (stack) =>
+      stack === "torus" || stack === "kestrel"
+        ? deployMachine(stack, environment).pipe(Effect.provideService(SshClient, ssh))
+        : deploy(`stacks/${stack}.ts`, environment),
+    { concurrency: 1, discard: true },
+  );
+}, Effect.scoped);
+
+const command = Command.make(
+  "deploy",
+  {
+    stacks: Argument.Literals("stack", order).pipe(
+      Argument.withDescription("Only these stacks; without any, all of them"),
+      Argument.variadic(),
+    ),
+  },
+  ({ stacks }) => run(stacks),
+).pipe(Command.withDescription("Deploys the lab's stacks, in the order they build on each other"));
+
+if (import.meta.main) {
+  BunRuntime.runMain(
+    Command.run(command, { version: "0" }).pipe(
+      Effect.provide([BunServices.layer, FetchHttpClient.layer]),
+    ),
+  );
+}

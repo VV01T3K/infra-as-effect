@@ -294,9 +294,12 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
       yes per guest (rule 7). Never destroyed: the `tank` pool's disks (the backups live there, and there is no
       off-site copy) and the router. Before trusting the NAS, torus's bad memory stick is replaced;
    4. the public apps deploy from their own repositories onto the Platform; Arcane removed;
-   5. retire infra-as-script: move its still-true docs (state, decisions, recovery) here, then archive it, and delete
+   5. CI deploys: a workflow that runs `bun stacks/deploy.ts` on every push to `main`, on the deploy runner. Not before,
+      as today's Forgejo would start it. Settle with it how a deploy changes what CI itself runs on (the `deploy`
+      guest, its runner, Forgejo) without stopping itself;
+   6. retire infra-as-script: move its still-true docs (state, decisions, recovery) here, then archive it, and delete
       the one-time steps of `migration/` (its README says what goes);
-   6. post-quantum SSH logins: OpenSSH 10.6 from Debian's backports on the Proxmox machines, then a post-quantum CA in
+   7. post-quantum SSH logins: OpenSSH 10.6 from Debian's backports on the Proxmox machines, then a post-quantum CA in
       OpenBao (docs/decisions.md, "Post-quantum").
 
 ## State

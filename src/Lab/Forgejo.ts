@@ -10,6 +10,7 @@ import * as ForgejoProvider from "../providers/Forgejo/index.ts";
 import * as OpenBao from "../providers/OpenBao/index.ts";
 import type { PinnedImage, Target } from "../Target.ts";
 import { type AccessOutput, serviceCertificate } from "./Access.ts";
+import { ciLogin } from "./Deploy.ts";
 
 export interface LabForgejoProps {
   /** Its machine's restic client: Forgejo runs on the same machine. */
@@ -97,14 +98,15 @@ export const LabForgejo = (id: string, props: LabForgejoProps) =>
       });
 
       const policy = yield* OpenBao.Policy("ci-deploy-policy", {
-        name: "ci-deploy",
+        name: ciLogin.role,
         policy: OpenBao.deployPolicy,
       });
       yield* CiLogin("ci-login", {
         forgejo,
         audience: props.audience,
+        mount: ciLogin.mount,
         roles: {
-          "ci-deploy": {
+          [ciLogin.role]: {
             repository: {
               fullName: Output.interpolate`${repository.owner}/${repository.name}`,
               id: repository.id,

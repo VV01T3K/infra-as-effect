@@ -1,7 +1,7 @@
 // restic and OpenBao, which come up before anything reads a secret (`Core`): after the guests.
 //
-// Environment: RESTIC_PASSWORD and OPENBAO_SEAL_KEY, from the owner's password manager, and a CA for the logins
-// (stacks/live.ts).
+// Environment: RESTIC_PASSWORD and OPENBAO_SEAL_KEY, which the bootstrap run asks for and stacks/deploy.ts reads from
+// OpenBao, and a CA for the logins (stacks/live.ts).
 import * as Alchemy from "alchemy";
 import { adopt } from "alchemy/AdoptPolicy";
 import { KeyPairProvider } from "alchemy/KeyPair";

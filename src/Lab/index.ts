@@ -2,6 +2,7 @@ export * from "./Access.ts";
 export * from "./Alerts.ts";
 export * from "./Bootstrap.ts";
 export * from "./Core.ts";
+export * from "./Deploy.ts";
 export * from "./Dns.ts";
 export * from "./Forgejo.ts";
 export * from "./Guests.ts";

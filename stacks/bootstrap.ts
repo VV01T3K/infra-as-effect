@@ -1,10 +1,9 @@
 // Builds the lab's base from nothing, or goes on where such a run stopped (`Lab.bootstrap`): the guests, restic and
 // OpenBao with its data from the newest backup, OpenBao's SSH CAs, then DNS and the proxy, which OpenBao is reached
-// through. Then everyday deploys take over.
+// through. Then everyday deploys take over (stacks/deploy.ts).
 //   bun stacks/bootstrap.ts
 // It asks for the secrets it needs (the owner's password manager has them) and, once, for a YubiKey. The switch-over
 // from infra-as-script starts it with its own steps in between: migration/bootstrap.ts.
-import { fileURLToPath } from "node:url";
 import * as BunRuntime from "@effect/platform-bun/BunRuntime";
 import * as BunServices from "@effect/platform-bun/BunServices";
 import * as Arr from "effect/Array";
@@ -14,53 +13,19 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import type * as PlatformError from "effect/PlatformError";
-import * as ChildProcess from "effect/process/ChildProcess";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Record from "effect/Record";
-import type * as Redacted from "effect/Redacted";
 import * as Str from "effect/String";
 import * as Lab from "../src/Lab/index.ts";
 import * as Live from "../src/Lab/Live.ts";
-import * as Process from "../src/lib/Process.ts";
 import { SshClient } from "../src/lib/Ssh/SshClient.ts";
+import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
+import { Credentials } from "../src/providers/OpenBao/Credentials.ts";
 import * as Secrets from "../src/Secrets/index.ts";
 import { openbao, reach } from "./live.ts";
+import { deploy, deployGuests } from "./run.ts";
 
-const checkout = fileURLToPath(new URL("..", import.meta.url));
-
-/** Runs `alchemy deploy` on the stack in `file`, with its output here. */
-const deploy = (
-  file: string,
-  environment: Readonly<Record<string, string | Redacted.Redacted>>,
-  flags: ReadonlyArray<string> = [],
-) =>
-  Effect.gen(function* () {
-    yield* Console.log(`\n== ${file}`);
-    const child = yield* ChildProcess.make(
-      "bun",
-      ["--bun", "node_modules/.bin/alchemy", "deploy", "--yes", "--stage", "live", ...flags, file],
-      {
-        cwd: checkout,
-        env: environment,
-        extendEnv: true,
-        stdin: "ignore",
-        stdout: "inherit",
-        stderr: "inherit",
-      },
-    );
-    yield* child.exitCode.pipe(
-      Effect.filterOrFail(
-        (exitCode) => exitCode === 0,
-        (exitCode) =>
-          Process.CommandError.make({
-            command: `alchemy deploy ${file}`,
-            exitCode,
-            stderr: "see above",
-          }),
-      ),
-    );
-  }).pipe(Effect.scoped);
-
+/** A secret from the owner's password manager. */
 const ask = (message: string) =>
   Prompt.run(
     Prompt.Hidden({
@@ -72,8 +37,7 @@ const ask = (message: string) =>
 
 type StepError =
   | PlatformError.PlatformError
-  | Effect.Error<ReturnType<typeof deploy>>
-  | Effect.Error<ReturnType<typeof Lab.machineToken>>
+  | Effect.Error<ReturnType<typeof deployGuests>>
   | Effect.Error<ReturnType<typeof Secrets.openFromBackup>>;
 
 export interface LiveSteps<E> {
@@ -87,8 +51,12 @@ export interface LiveSteps<E> {
 
 export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
   Effect.gen(function* () {
-    const secrets = {
+    const secrets: Lab.DeploySecrets = {
       ALCHEMY_STATE_PASSPHRASE: yield* ask("The state's passphrase"),
+      STATE_BUCKET_ENDPOINT: yield* ask("The state bucket's endpoint (https://…)"),
+      STATE_BUCKET_NAME: yield* ask("The state bucket's name"),
+      STATE_BUCKET_ACCESS_KEY_ID: yield* ask("The state bucket's access key ID"),
+      STATE_BUCKET_SECRET_ACCESS_KEY: yield* ask("The state bucket's secret access key"),
       RESTIC_PASSWORD: yield* ask("restic's password"),
       OPENBAO_SEAL_KEY: yield* ask("OpenBao's seal key"),
     };
@@ -96,21 +64,8 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
     const machines = Record.values(Live.machines);
 
     const guests = (logins: Lab.Logins) =>
-      Effect.forEach(
-        Record.keys(Live.machines),
-        (machine) =>
-          Effect.gen(function* () {
-            const token = yield* Lab.machineToken(machine).pipe(
-              Effect.provideService(SshClient, logins.ssh),
-            );
-            yield* deploy(`stacks/${machine}.ts`, {
-              ...secrets,
-              ...logins.environment,
-              PROXMOX_TOKEN_ID: token.id,
-              PROXMOX_TOKEN_SECRET: token.secret,
-            });
-          }).pipe(Effect.scoped),
-        { concurrency: 1, discard: true },
+      deployGuests({ ...secrets, ...logins.environment }).pipe(
+        Effect.provideService(SshClient, logins.ssh),
       );
 
     const lab = yield* Lab.bootstrap<
@@ -159,6 +114,11 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
       // Adopted: Cloudflare's names and tunnel outlive the lab, whatever state it lost.
       yield* deploy(file, { ...secrets, ...lab.environment }, ["--adopt"]);
     }
+    // With these in OpenBao, everyday deploys (stacks/deploy.ts) need only a login there.
+    yield* Lab.saveDeploySecrets(secrets).pipe(
+      Effect.provideServiceEffect(OpenBaoClient, OpenBaoClient.make),
+      Effect.provideService(Credentials, Effect.succeed(lab.openbao)),
+    );
   }).pipe(Effect.scoped, Effect.provide([BunServices.layer, FetchHttpClient.layer]));
 
 if (import.meta.main) {

@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Order from "effect/Order";
 import * as Record from "effect/Record";
 import * as Str from "effect/String";
 import { labRecords } from "../../src/Dns/index.ts";
 import type { LabGuest } from "../../src/Lab/Guests.ts";
 import * as Live from "../../src/Lab/Live.ts";
+import { order } from "../../stacks/deploy.ts";
 
 const all: ReadonlyArray<LabGuest> = [
   ...Record.values(Live.guests.torus),
@@ -57,5 +59,16 @@ describe("the live lab", () => {
     const names = Arr.map(Record.keys(routes), (name) => `${name}.${domains.lan}`);
     expect(names).toContain(Live.serviceNames.forgejo);
     expect(names).toContain(Live.serviceNames.pdm);
+  });
+
+  test("an everyday deploy has every stack but the router", () => {
+    // What the stacks share, and the two commands.
+    const others = ["bootstrap", "deploy", "guests", "live", "run"];
+    const files = Arr.map(
+      Arr.fromIterable(new Bun.Glob("*.ts").scanSync(`${import.meta.dir}/../../stacks`)),
+      Str.replace(".ts", ""),
+    );
+    const stacks = Arr.filter(files, (file) => !Arr.contains([...others, "router"], file));
+    expect(Arr.sort(stacks, Order.String)).toEqual(Arr.sort(order, Order.String));
   });
 });
