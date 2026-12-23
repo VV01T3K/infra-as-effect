@@ -1,4 +1,4 @@
-# Traefik with the CrowdSec bouncer as a local plugin (src/Components/Traefik.ts). Traefik runs the plugin from the copy
+# Traefik with the CrowdSec bouncer as a local plugin (src/Proxy/Traefik.ts). Traefik runs the plugin from the copy
 # in plugins-local/, so it never downloads code at start, and what runs is what this repo's history shows. The copy is
 # upstream's code at CROWDSEC_PLUGIN_VERSION: change the version here, then run scripts/vendor-traefik-plugin.sh,
 # which replaces the copy to match; never edit it by hand. The build fails when the two disagree.

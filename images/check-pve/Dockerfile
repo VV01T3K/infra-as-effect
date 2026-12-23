@@ -17,7 +17,7 @@ RUN apk add --no-cache xz \
     > /rootfs/etc/apk/repositories \
  && tar -cJf /alpine.tar.xz --numeric-owner -C /rootfs .
 
-FROM debian:trixie-20261123-slim AS debian-template
+FROM debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS debian-template
 RUN apt-get update \
   && apt-get install -y --no-install-recommends zstd \
   && rm -rf /var/lib/apt/lists/*
@@ -31,14 +31,14 @@ RUN mkdir /rootfs \
     > /rootfs/etc/apt/apt.conf.d/99-check-proxy \
  && tar -cpf - --numeric-owner -C /rootfs . | zstd -q -T0 -o /debian.tar.zst
 
-FROM debian:trixie-20261123-slim AS listen
+FROM debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS listen
 RUN apt-get update \
   && apt-get install -y --no-install-recommends gcc libc6-dev \
   && rm -rf /var/lib/apt/lists/*
 COPY listen.c /
 RUN gcc -shared -fPIC -Wall -Werror -o /listen.so /listen.c
 
-FROM debian:trixie-20261123-slim
+FROM debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # QEMU, the tools that prepare the automated-installation ISO, and what the script talks to them with.
 RUN apt-get update \

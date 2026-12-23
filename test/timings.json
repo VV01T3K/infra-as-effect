@@ -20,7 +20,6 @@
     "test/lib/DockerImage.test.ts": 30009,
     "test/migration/Forgejo.test.ts": 26758,
     "test/Backups/AppBackups.test.ts": 26302,
-    "test/lib/State/Bucket.test.ts": 23264,
     "test/providers/Host/Host.test.ts": 18863,
     "test/Proxy/AppsProxy.test.ts": 18348,
     "test/providers/Docker/Docker.test.ts": 18120,
