@@ -265,8 +265,9 @@ record the new reason here.
   renaming files to split the range only works around it.
 - **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
   a load of 25 on the development laptop. Two at once passed (2026-12-17), at about 258 s each with 5 GB free;
-  three is too many. Agents sharing a computer run at most one focused test file each while another check runs. No
-  lock enforces it: a broken overlap only fails, and is re-run.
+  three is too many. Agents sharing a computer run at most one focused test file each while another check runs.
+  Potluck keeps to it (2026-12-23, owner; `AGENTS.md`): one round at a time on the computer, the drill's included, and
+  commits that wait share the next. A check started straight with `bun` is not in its queue.
 - **The whole lab is built in the check stage by its own command** (phase 3 step 9). `bun run lab:check` builds it
   from nothing (`test/Lab/`, files named `*.lab.test.ts`); `bun run test` skips those. The VM takes 8 GiB and every
   guest runs at once, too much beside the rest of the suite on the development laptop (it ran out of memory on

@@ -55,9 +55,17 @@ for working inside them (`.agents/`, PR and release rules) are for those repos.
 
 mise pins Bun, the only runtime: no Node. The package CLIs (alchemy, tsrs, oxlint, oxfmt) say `node` in their
 shebangs; `bunfig.toml` (`[run] bun = true`) and `bun --bun` in install scripts run them on Bun. `bun run check`
-before every commit: format, lint, typecheck, tests. Only one full check per Docker engine at a time (docs/decisions.md).
-While working, `bun run test:changed` runs only the tests a change affects (all of them when `images/`, `patches/` or
-dependencies changed); the full check still runs before every PR and merge.
+before every PR and merge: format, lint, typecheck, tests. While working, `bun run test:changed` runs only the tests a
+change affects (all of them when `images/`, `patches/` or dependencies changed).
+
+The full check and the drill go through potluck (the `potluck` skill), never straight to `bun`: it runs one at a time
+on this computer, as they need (docs/decisions.md), and tests the commits that wait merged together onto `origin/main`.
+Commit first, then in the background:
+
+```sh
+cook potluck -- 'bun install --frozen-lockfile && bun run check'
+cook potluck -- 'bun install --frozen-lockfile && bun run lab:check'   # what test/Lab builds changed
+```
 
 - Type checks run on tsrs (the Rust port of TypeScript 7), patched by `@effect/tsgo` with Effect's diagnostics.
   Installing re-patches (`prepare`).
