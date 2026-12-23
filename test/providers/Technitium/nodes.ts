@@ -93,12 +93,16 @@ interface Server {
 /**
  * Starts the network and the CA for the enclosing scope; `start` adds a server. Closing the scope removes every
  * server and the network; a killed run's are removed by the next run (the fixture stack, test/fixtures/Stack.ts).
+ * `testFile` gives the caller names of its own: test files run at the same time.
  */
-export const make = Effect.fn("TechnitiumNodes.make")(function* (password: string) {
+export const make = Effect.fn("TechnitiumNodes.make")(function* (
+  testFile: string,
+  password: string,
+) {
   const fs = yield* FileSystem.FileSystem;
   const client = yield* HttpClient.HttpClient;
-  const prefix = `iae-tn-${yield* FixtureStack.worktree}`;
-  const stack = yield* FixtureStack.make("technitium-nodes", Docker.providers());
+  const prefix = `iae-tn-${testFile}-${yield* FixtureStack.worktree}`;
+  const stack = yield* FixtureStack.make(`technitium-${testFile}`, Docker.providers());
   // The stack's own: the servers mount their certificates from it.
   const { directory } = stack;
   const ca = yield* Tls.makeCa(directory);

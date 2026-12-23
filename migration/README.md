@@ -7,6 +7,24 @@ here brings the old data to them.
 When the switch-over is done and verified, delete this folder, `test/migration/` and `migration` in `tsconfig.json`'s
 `include` (Git keeps them).
 
+## Any time before: the DNS names
+
+The new DNS answers only what the inventory (`src/Lab/Live.ts`) names; the old one also has a wildcard and whatever was
+added by hand. This lists what the old one has and the new one won't, and only reads. One terminal holds a tunnel to its
+web service (one YubiKey touch), another runs the comparison:
+
+```sh
+ssh -N -L 127.0.0.1:5380:10.20.0.10:5380 root@10.1.0.2
+read -rsp "a token that may read OpenBao's kv/services: " BAO_TOKEN; export BAO_TOKEN
+BAO_ADDR=https://<openbao> bun migration/main.ts dns
+```
+
+Names known to go are listed with why (`retired` in `migration/Dns.ts`). The rest is the owner's to decide: into the
+inventory, or not needed. A name used only through the wildcard is in no record. infra-as-script's Traefik routes were
+read for those (2026-12-23): `arcane`, `cliproxy`, `s3` and `s3-console` go, `komodo.wsiwiec.com` (Arcane's staging
+deploys from GitHub) goes with Arcane, and `unifi` is a route of the new inventory.
+Test: `test/migration/Dns.test.ts`.
+
 ## A day before: the router
 
 `stacks/router.ts` takes the router over from infra-as-script. It changes three things, which the old lab works with too:
@@ -50,7 +68,8 @@ Each is run by the owner, against the live lab, in this order within the switch-
    secrets).
 
    ```sh
-   BAO_ADDR=https://<openbao> BAO_TOKEN=<a token that may read and write kv/services> bun migration/main.ts secrets
+   read -rsp "a token that may read and write OpenBao's kv/services: " BAO_TOKEN; export BAO_TOKEN
+   BAO_ADDR=https://<openbao> bun migration/main.ts secrets
    ```
 
    Running it again changes nothing; a new name that already holds another value fails, nothing written.

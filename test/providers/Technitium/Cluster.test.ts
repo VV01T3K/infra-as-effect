@@ -48,7 +48,7 @@ const { test, beforeAll } = Test.make({
 
 const fixture = beforeAll(
   Effect.gen(function* () {
-    const nodes = yield* Nodes.make(password);
+    const nodes = yield* Nodes.make("cluster", password);
     yield* Deferred.succeed(ca, nodes.ca);
     return nodes;
   }),
