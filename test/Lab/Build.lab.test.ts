@@ -15,6 +15,7 @@ import * as PveApi from "@distilled.cloud/proxmox";
 import * as Zones from "@distilled.cloud/technitium/zones";
 import { adopt } from "alchemy/AdoptPolicy";
 import { KeyPairProvider } from "alchemy/KeyPair";
+import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -862,7 +863,21 @@ test.provider(
             yield* Effect.logInfo(
               `${restoring === undefined ? "lab built from nothing" : "lab built again from nothing and restored"} in ${seconds(started, built)} s (guests ${seconds(started, guestsUp)} s, the rest of the bootstrap run ${seconds(guestsUp, coreDone)} s, services ${seconds(coreDone, built)} s)`,
             );
-            return { core, services, root: run.rootToken, took: seconds(started, built) };
+            /** What the nightly check finds: the state against the lab, then the code. */
+            const differs = Effect.all(
+              [
+                FixtureStack.drifted(stack),
+                f.core.drifted,
+                f.access.drifted,
+                f.services.drifted,
+                stack.plan(Lab.labGuests(f.stage)).pipe(Effect.map(FixtureStack.changes)),
+                f.core.changes(Lab.labCore({ stage: f.stage, resticPassword, sealKey })),
+                f.access.changes(Lab.labAccess({ stage: f.stage, core })),
+                f.services.changes(Lab.labServices(servicesProps)),
+              ],
+              { concurrency: 1 },
+            ).pipe(Effect.map(Arr.flatten), within("checking for drift", "3 minutes"));
+            return { core, services, differs, root: run.rootToken, took: seconds(started, built) };
           });
 
         /** The lab is lost: every stack removed and the guests destroyed. `tank` stays, as the node's pool would. */
@@ -882,6 +897,19 @@ test.provider(
         yield* answers(f, hosts, first.services).pipe(
           within("the built lab answering", "8 minutes"),
         );
+
+        // The nightly check (stacks/drift.ts): nothing has changed since the build, and a change by hand shows.
+        const untouched = yield* first.differs;
+        expect(untouched).toEqual([]);
+        yield* f.client.run(hosts.zoltan.host, "echo '# by hand' >> /etc/conf.d/postgresql");
+        const touched = yield* first.differs;
+        expect(touched).toEqual([
+          "state/settings (Host.File): drifted",
+          "state/settings (Host.File): update",
+          // PostgreSQL restarts with the file, and what runs in it comes after.
+          "state/service (Host.Service): update",
+          "state/database (Host.Command): update",
+        ]);
 
         // Data in every stateful service, then each backup job run once, engi's after the record reached it.
         yield* seed(f, first.root, first.services.primary).pipe(within("seeding", "3 minutes"));

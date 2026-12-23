@@ -19,6 +19,7 @@ import * as Data from "../../src/Backups/Data.ts";
 import { SshClient } from "../../src/lib/Ssh/SshClient.ts";
 import * as Host from "../../src/providers/Host/index.ts";
 import * as State from "../../src/State/index.ts";
+import { checkArgs } from "../../stacks/drift.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { eventually } from "../fixtures/Docker.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
@@ -183,6 +184,25 @@ test(
     const second = yield* deploy(run, { FIXTURE_NOTES: "a,b" });
     expect(outcome(second)).toBe("succeeded");
     expect(second.output).toContain("Plan: no changes");
+  }).pipe(Effect.scoped),
+  { timeout: 60_000 },
+);
+
+test(
+  "the nightly check of a stack passes when nothing would change, and else fails and changes nothing",
+  Effect.gen(function* () {
+    const run = yield* makeRun("check");
+    const check = (notes: string) =>
+      alchemy(run, [...checkArgs, entrypoint, "--stage", STAGE], { FIXTURE_NOTES: notes });
+    const deployed = yield* deploy(run, { FIXTURE_NOTES: "a,b" });
+    expect(outcome(deployed)).toBe("succeeded");
+    const same = yield* check("a,b");
+    expect(outcome(same)).toBe("succeeded");
+    const different = yield* check("a,c");
+    expect(Number(different.exitCode)).toBe(1);
+    expect(different.output).toContain("Plan: 1 to create, 1 to delete");
+    const names = yield* recorded(run.stack);
+    expect(names).toEqual(["a", "b"]);
   }).pipe(Effect.scoped),
   { timeout: 60_000 },
 );

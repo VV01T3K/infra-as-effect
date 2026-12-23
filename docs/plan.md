@@ -296,7 +296,8 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
    4. the public apps deploy from their own repositories onto the Platform; Arcane removed;
    5. CI deploys: a workflow that runs `bun stacks/deploy.ts` on every push to `main`, on the deploy runner. Not before,
       as today's Forgejo would start it. Settle with it how a deploy changes what CI itself runs on (the `deploy`
-      guest, its runner, Forgejo) without stopping itself;
+      guest, its runner, Forgejo) without stopping itself. With it, a nightly one that runs `bun stacks/drift.ts`,
+      its failure posted to Discord as a failed deploy's is;
    6. retire infra-as-script: move its still-true docs (state, decisions, recovery) here, then archive it, and delete
       the one-time steps of `migration/` (its README says what goes);
    7. post-quantum SSH logins: OpenSSH 10.6 from Debian's backports on the Proxmox machines, then a post-quantum CA in

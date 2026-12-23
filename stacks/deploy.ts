@@ -12,31 +12,8 @@ import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as Lab from "../src/Lab/index.ts";
-import * as Live from "../src/Lab/Live.ts";
-import { CertificateAuthority } from "../src/lib/Ssh/CertificateAuthority.ts";
 import { SshClient } from "../src/lib/Ssh/SshClient.ts";
-import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
-import { Credentials } from "../src/providers/OpenBao/Credentials.ts";
-import * as State from "../src/State/index.ts";
-import { reach, stateHost } from "./live.ts";
-import { deploy, deployMachine } from "./run.ts";
-
-/** Each after the ones it builds on. */
-export const order = [
-  "torus",
-  "kestrel",
-  "core",
-  "access",
-  "dns",
-  "proxy",
-  "forgejo",
-  "platform",
-  "alerts",
-  "samba",
-  "tailscale",
-  "pdm",
-] as const;
+import { deploy, open, order } from "./run.ts";
 
 const names = [...order, "router"] as const;
 
@@ -44,36 +21,13 @@ const run = Effect.fnUntraced(function* (
   named: ReadonlyArray<(typeof names)[number]>,
   adopt: boolean,
 ) {
-  const connection = yield* Lab.deployLogin(Live.openBaoAddress);
-  const openBao = OpenBaoClient.make.pipe(
-    Effect.provideService(Credentials, Effect.succeed(connection)),
-  );
-  const secrets = yield* Lab.readDeploySecrets.pipe(
-    Effect.provideServiceEffect(OpenBaoClient, openBao),
-  );
-  const ca = yield* CertificateAuthority.makeOpenBao(Lab.signers).pipe(
-    Effect.provideServiceEffect(OpenBaoClient, openBao),
-  );
-  const ssh = yield* Lab.connect(reach, ca);
-  const environment = {
-    ...secrets,
-    STATE_DATABASE_URL: yield* State.connection(stateHost).pipe(
-      Effect.provideService(SshClient, ssh),
-    ),
-    BAO_ADDR: connection.address,
-    BAO_TOKEN: connection.token,
-  };
+  const { environment, ssh } = yield* open;
   const stacks =
     named.length === 0 ? order : Arr.filter(names, (stack) => Arr.contains(named, stack));
-  const flags = adopt ? ["--adopt"] : [];
-  yield* Effect.forEach(
-    stacks,
-    (stack) =>
-      stack === "torus" || stack === "kestrel"
-        ? deployMachine(stack, environment, flags).pipe(Effect.provideService(SshClient, ssh))
-        : deploy(`stacks/${stack}.ts`, environment, flags),
-    { concurrency: 1, discard: true },
-  );
+  yield* Effect.forEach(stacks, (stack) => deploy(stack, environment, adopt ? ["--adopt"] : []), {
+    concurrency: 1,
+    discard: true,
+  }).pipe(Effect.provideService(SshClient, ssh));
 }, Effect.scoped);
 
 const command = Command.make(

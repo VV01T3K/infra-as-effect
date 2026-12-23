@@ -4,14 +4,18 @@
 // `scratchStack`), outside a test file.
 import { fileURLToPath } from "node:url";
 import * as Core from "@alchemy.run/test/Core";
+import * as Drift from "alchemy/Drift";
 import type { Input } from "alchemy/Input";
+import * as Plan from "alchemy/Plan";
 import type { StackServices } from "alchemy/Stack";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Hash from "effect/Hash";
 import type * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Random from "effect/Random";
+import * as Record from "effect/Record";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
@@ -66,6 +70,29 @@ const failed = (name: string, step: string) => (cause: unknown) =>
     message: `fixture stack ${name}: ${step} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
     cause,
   });
+
+/** What `plan` would change. */
+export const changes = (plan: Plan.Plan) =>
+  Arr.map(
+    Arr.filter(Plan.describePlan(plan).resources, ({ action }) => action !== "noop"),
+    ({ fqn, resourceType, action }) => `${fqn} (${resourceType}): ${action}`,
+  );
+
+/** What `alchemy drift` finds in the scratch `stack` that isn't as its last deploy left it, of what it can read. */
+export const drifted = (stack: Core.ScratchStack) =>
+  Drift.detect(stack).pipe(
+    Effect.map((found) =>
+      Arr.map(
+        Arr.filter(
+          Record.values(found.resources),
+          ({ action }) => action === "drifted" || action === "missing",
+        ),
+        ({ fqn, resourceType, action }) => `${fqn} (${resourceType}): ${action}`,
+      ),
+    ),
+    // oxlint-disable-next-line effecttsgo/strict-effect-provide -- the scratch's state, which only it has.
+    Effect.provide(stack.state),
+  );
 
 /**
  * Opens the fixture stack `name` for the enclosing scope: destroys what an earlier run left in it, and destroys it
@@ -144,6 +171,11 @@ export const make = Effect.fn("FixtureStack.make")(function* <ROut>(
   return {
     directory,
     deploy,
+    /** What deploying `resources` would change. */
+    changes: <A, E>(resources: Effect.Effect<A, E, ROut | StackServices>) =>
+      run("planning", stack.plan(resources)).pipe(Effect.map(changes)),
+    /** `drifted`, of this stack. */
+    drifted: run("checking for drift", Core.withProviders(drifted(stack), made, stack.name)),
     /**
      * Deploys `resources`, giving their Docker network a subnet no other network on the engine holds: a /27 of
      * 172.16.0.0/16, the same for every deploy of the stack.

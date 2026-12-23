@@ -3,11 +3,13 @@ import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Order from "effect/Order";
 import * as Record from "effect/Record";
+import * as Ref from "effect/Ref";
 import * as Str from "effect/String";
 import { labRecords } from "../../src/Dns/index.ts";
 import type { LabGuest } from "../../src/Lab/Guests.ts";
 import * as Live from "../../src/Lab/Live.ts";
-import { order } from "../../stacks/deploy.ts";
+import { checkAll, LabDrifted } from "../../stacks/drift.ts";
+import { order } from "../../stacks/run.ts";
 
 const all: ReadonlyArray<LabGuest> = [
   ...Record.values(Live.guests.torus),
@@ -62,13 +64,24 @@ describe("the live lab", () => {
   });
 
   test("an everyday deploy has every stack but the router", () => {
-    // What the stacks share, and the two commands.
-    const others = ["bootstrap", "deploy", "guests", "live", "run"];
+    // What the stacks share, and the commands.
+    const others = ["bootstrap", "deploy", "drift", "guests", "live", "run"];
     const files = Arr.map(
       Arr.fromIterable(new Bun.Glob("*.ts").scanSync(`${import.meta.dir}/../../stacks`)),
       Str.replace(".ts", ""),
     );
     const stacks = Arr.filter(files, (file) => !Arr.contains([...others, "router"], file));
     expect(Arr.sort(stacks, Order.String)).toEqual(Arr.sort(order, Order.String));
+  });
+
+  test("the nightly check goes on after a stack that differs, and names each", () => {
+    const checked = Ref.makeUnsafe(Arr.empty<string>());
+    const exitCodes: Readonly<Record<string, number>> = { torus: 1, pdm: 1 };
+    const error = checkAll((stack) =>
+      checked.pipe(Ref.update(Arr.append(stack)), Effect.as(exitCodes[stack] ?? 0)),
+    ).pipe(Effect.flip, Effect.runSync);
+    expect(checked.pipe(Ref.get, Effect.runSync)).toEqual([...order]);
+    expect(error).toBeInstanceOf(LabDrifted);
+    expect(error).toMatchObject({ stacks: ["torus", "pdm"] });
   });
 });

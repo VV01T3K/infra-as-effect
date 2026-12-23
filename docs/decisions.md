@@ -108,6 +108,14 @@ record the new reason here.
   - A new kind that holds what can't be made again sets `defaultRemovalPolicy: "protect"`.
   - Rejected: a checker of our own between plan and apply, with a flag to allow a change (Alchemy has this, and holds
     whoever starts the deploy to it).
+- **A nightly check says when the lab stops being as the code has it** (2026-12-23, owner; `bun stacks/drift.ts`). It
+  is Alchemy's own deploy with `--detect-drift` and nobody to approve it, on every stack: it changes nothing and fails
+  if anything would change. `--repair` puts back what differs.
+  - It takes both of Alchemy's comparisons. The state against the lab (`alchemy drift`) sees Docker containers and
+    Cloudflare; but it compares only what a resource returns, so it misses, say, an OpenBao policy's rules. A plan
+    sees those, as our own providers compare every setting with the real one.
+  - The lab drill fails if a fresh build counts as changed, or a change by hand doesn't.
+  - Neither sees what no stack makes: a container or a file added by hand.
 - **The deploy runner takes jobs from any branch of its repository** (2026-12-05, owner; as infra-as-script's of
   2026-11-18). Forgejo can't limit a runner to a branch. OpenBao enforces the split: the deploy role allows only
   `refs/heads/main` from the deploy runner's address, so a job on another branch is refused (400) and one on the

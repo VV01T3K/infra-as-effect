@@ -25,7 +25,7 @@ import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
 import { Credentials } from "../src/providers/OpenBao/Credentials.ts";
 import * as Secrets from "../src/Secrets/index.ts";
 import { openbao, reach } from "./live.ts";
-import { deploy, deployGuests, moveState } from "./run.ts";
+import { deploy, moveState } from "./run.ts";
 
 /** A secret from the owner's password manager. */
 const ask = (message: string) =>
@@ -42,7 +42,7 @@ const takeOver = ["--adopt"];
 
 type StepError =
   | PlatformError.PlatformError
-  | Effect.Error<ReturnType<typeof deployGuests>>
+  | Effect.Error<ReturnType<typeof deploy>>
   | Effect.Error<ReturnType<typeof Secrets.openFromBackup>>;
 
 export interface LiveSteps<E> {
@@ -64,10 +64,15 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
     const rootToken = yield* ask("OpenBao's root token");
     const machines = Record.values(Live.machines);
 
-    const guests = (logins: Lab.Logins) =>
-      deployGuests({ ...secrets, ...logins.environment }, takeOver).pipe(
-        Effect.provideService(SshClient, logins.ssh),
-      );
+    const deployed = (
+      stacks: ReadonlyArray<string>,
+      logins: Pick<Lab.Logins, "environment" | "ssh">,
+    ) =>
+      Effect.forEach(
+        stacks,
+        (stack) => deploy(stack, { ...secrets, ...logins.environment }, takeOver),
+        { concurrency: 1, discard: true },
+      ).pipe(Effect.provideService(SshClient, logins.ssh));
 
     const lab = yield* Lab.bootstrap<
       E | StepError,
@@ -97,9 +102,9 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
       guests: (logins) =>
         steps.beforeGuests.pipe(
           Effect.provideService(SshClient, logins.ssh),
-          Effect.andThen(guests(logins)),
+          Effect.andThen(deployed(Record.keys(Live.machines), logins)),
         ),
-      core: (logins) => deploy("stacks/core.ts", { ...secrets, ...logins.environment }, takeOver),
+      core: (logins) => deployed(["core"], logins),
       open: (logins) =>
         steps.beforeRestore.pipe(
           Effect.andThen(
@@ -108,13 +113,10 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
           Effect.as(rootToken),
           Effect.provideService(SshClient, logins.ssh),
         ),
-      access: (logins) =>
-        deploy("stacks/access.ts", { ...secrets, ...logins.environment }, takeOver),
+      access: (logins) => deployed(["access"], logins),
     });
     // OpenBao's name and its address: every later deploy reads its secrets there.
-    for (const file of ["stacks/dns.ts", "stacks/proxy.ts"]) {
-      yield* deploy(file, { ...secrets, ...lab.environment }, takeOver);
-    }
+    yield* deployed(["dns", "proxy"], lab);
     const moved = yield* moveState(secrets.ALCHEMY_STATE_PASSPHRASE).pipe(
       Effect.provideService(SshClient, lab.ssh),
     );
