@@ -353,11 +353,10 @@ export const Traefik = (id: string, props: TraefikProps) =>
         "crowdsec-key": props.crowdsec.key,
         ...(acme.dns.provider === "cloudflare" ? { "cloudflare-token": acme.dns.apiToken } : {}),
       });
-      const built = yield* Docker.Image("image", {
-        // Without provenance, a build of the same files gets the same id: no new image at every plan.
-        build: { context: imageDirectory, options: ["--provenance=false"] },
+      const image = yield* LoadedImage("image", {
+        image: { build: imageDirectory },
+        context: target.context,
       });
-      const image = yield* LoadedImage("loaded-image", { image: built, context: target.context });
       const network = yield* Docker.Network("network", { context: target.context });
       const certificates = yield* Data.volume("certificates", {
         target,
@@ -444,6 +443,6 @@ export const Traefik = (id: string, props: TraefikProps) =>
               ...(tunnel.image === undefined ? {} : { image: tunnel.image }),
             });
 
-      return { container, image: built, cloudflared: connector?.container };
+      return { container, image, cloudflared: connector?.container };
     }),
   );

@@ -163,6 +163,10 @@ record the new reason here.
 
 ## Providers
 
+- **An image is known by its digest or its files, not by this computer's copy** (2026-12-23). The laptop and CI both
+  deploy, each with its own Docker. Alchemy's `RemoteImage` and `Image` compare with the local engine, so the first
+  deploy from another computer would have loaded every image again and replaced every container. `LoadedImage` takes the
+  pinned reference or the build directory itself, and needs a Docker here only to load a new one.
 - **Docker engine hosts allow 64 SSH sessions per connection** (2026-12-07, owner). The Docker providers reach an
   engine as Docker documents it, `DOCKER_HOST=ssh://`, over the `SshClient`'s ControlMaster connection; each dial of
   the Docker CLI is one session on it, beside the client's own commands (at most 10). sshd's default `MaxSessions` of 10

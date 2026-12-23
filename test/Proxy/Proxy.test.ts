@@ -251,7 +251,6 @@ const lab = (guest: Dev.Guest, pebbleCa: string, backendCa: string, labRoutes: R
       crowdsec: crowdsec.container.name,
       traefik: traefik.container.name,
       cloudflared: traefik.cloudflared?.name ?? "",
-      image: traefik.image.imageRef,
       pebble: acme.container,
     };
   }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "destroy"));
@@ -544,9 +543,6 @@ test.provider(
       yield* stack.destroy();
       const after = yield* leftovers(guest);
       expect(after).toEqual(before);
-      // The image built on this computer is gone too.
-      const image = yield* Process.exec("docker", ["image", "inspect", deployed.image]);
-      expect(image.exitCode).not.toBe(0);
     }).pipe(
       // A failed run removes what it deployed too, while the guest is still there.
       Effect.onError(() => stack.destroy().pipe(Effect.ignore)),

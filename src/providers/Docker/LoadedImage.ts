@@ -4,6 +4,7 @@ import {
   dockerContextName,
   dockerPhysicalName,
 } from "@alchemy.run/docker/Docker";
+import { hashDirectory } from "alchemy/Command/Memo";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
@@ -50,24 +51,23 @@ export class UnexpectedLoadOutput extends Schema.TaggedError<
   }
 }
 
-/** The `default` context, which names this computer's engine, names another one (`DOCKER_HOST`). */
-export class SourceNotLocal extends Schema.TaggedError<
-  SourceNotLocal,
-  { readonly brand: unique symbol }
->()("SourceNotLocal", {
-  host: Schema.String,
-}) {
-  override get message(): string {
-    return `a loaded image comes from this computer's engine, but Docker's default context is ${this.host} (DOCKER_HOST): expected a unix socket`;
-  }
+/** An upstream image, pinned by tag and digest (`tag` is `<tag>@sha256:<digest>`). */
+export interface PinnedImage {
+  readonly name: string;
+  readonly tag: string;
+}
+
+/** An image of our own: the directory its `Dockerfile` is in. */
+export interface BuiltImage {
+  readonly build: string;
 }
 
 export interface LoadedImageProps {
   /**
-   * The image in this computer's Docker: a reference (`alpine:3.24`, an image id), or a `Docker.Image`. Another
-   * image, or new content under the same reference, loads a new copy and removes the old one once nothing runs it.
+   * What to load. A new digest, or a changed file in the directory, loads a new copy and removes the old one once
+   * nothing runs it.
    */
-  image: string | { imageRef: string; imageId?: string };
+  image: PinnedImage | BuiltImage;
   /** The engine to load it into: a `Docker.Context` (`host=ssh://root@<guest>`) or a context's name. */
   context: Docker.ContextRef;
 }
@@ -77,15 +77,19 @@ export interface LoadedImageAttributes {
   imageRef: string;
   /** The image's id in the target engine. */
   imageId: string;
-  /** The id of the image it was loaded from, in this computer's Docker. */
-  sourceId: string;
+  /** What it was loaded from: the pinned reference, or the hash of the directory's files. */
+  source: string;
   /** The target engine's context. */
   context: string;
 }
 
 /**
- * An image from this computer's Docker, loaded into another engine without a registry (`docker save` here,
- * `docker load` there). The copy gets a reference of its own for a `Docker.Container` in that engine.
+ * An image in an engine that pulls from no registry: pulled or built in this computer's Docker (its `default` context,
+ * `DOCKER_HOST` included), then copied over (`docker save` here, `docker load` there). The copy gets a reference of its
+ * own for a `Docker.Container` in that engine.
+ *
+ * Only a copy still to be loaded needs this computer's Docker: a plan compares digests and files, so it is the same on
+ * every computer, whatever images that one has (docs/decisions.md).
  *
  * New content loads a new copy under a new reference, which replaces the containers that run it. Removing the
  * resource removes its reference, and the image unless something else uses it.
@@ -93,7 +97,10 @@ export interface LoadedImageAttributes {
  * @example
  * ```typescript
  * const guest = yield* Docker.Context("guest", { docker: "host=ssh://root@10.0.0.5" });
- * const image = yield* LoadedImage("app-image", { image: "app:1.2.3", context: guest });
+ * const image = yield* LoadedImage("app-image", {
+ *   image: { name: "docker.io/library/app", tag: "1.2.3@sha256:..." },
+ *   context: guest,
+ * });
  * yield* Docker.Container("app", { image, context: guest, dnsSearch: ["."] });
  * ```
  */
@@ -107,11 +114,15 @@ export interface LoadedImage extends Resource<
 
 export const LoadedImage = Resource<LoadedImage>("DockerSsh.LoadedImage");
 
-/** What names the source image here: its id when known, else its reference. */
-const sourceRef = (image: LoadedImageProps["image"]): string =>
-  typeof image === "string" ? image : (image.imageId ?? image.imageRef);
+const refOf = (image: PinnedImage) => `${image.name}:${image.tag}`;
 
-/** This computer's engine: the source of every copy, whatever context the environment selects. */
+/** What the image is, wherever it is: its pinned reference, or the hash of every file it is built from. */
+const sourceOf = (image: LoadedImageProps["image"]) =>
+  "build" in image
+    ? hashDirectory({ cwd: image.build, memo: { include: ["**/*"], exclude: [] } })
+    : Effect.succeed(refOf(image));
+
+/** This computer's engine: where images are pulled and built, whatever context the environment selects. */
 const local = "default";
 
 /** The context's name, `default` for this computer's engine. */
@@ -217,27 +228,40 @@ export const LoadedImageProvider = Provider.effect(
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
       );
 
-    /** This computer's engine, as the `default` context names it: a unix socket (rootless Docker's too). */
-    const localEngine = docker
-      .run(["context", "inspect", local, "--format", "{{.Endpoints.docker.Host}}"])
-      .pipe(
-        Effect.flatMap(({ stdout }) => {
-          const host = Str.trim(stdout);
-          return Str.startsWith("unix://")(host)
-            ? Effect.void
-            : Effect.fail(SourceNotLocal.make({ host }));
-        }),
-      );
+    /** Pulls or builds the image here, unless it is here already; its id, for the enclosing scope. */
+    const fetch = Effect.fnUntraced(function* (image: LoadedImageProps["image"], imageRef: string) {
+      if ("build" in image) {
+        const tag = `${imageRef}-build`;
+        yield* Effect.acquireRelease(
+          docker.run([
+            "--context",
+            local,
+            "build",
+            "--quiet",
+            "--provenance=false",
+            "--tag",
+            tag,
+            image.build,
+          ]),
+          // What was built stays in the build cache.
+          () => docker.image.remove(tag, false, local).pipe(Effect.orDie),
+        );
+        return (yield* docker.image.inspect(tag, local)).Id;
+      }
+      const ref = refOf(image);
+      const here = yield* idOf(ref, local);
+      if (here !== undefined) return here;
+      yield* docker.image.pull(ref, undefined, local);
+      return (yield* docker.image.inspect(ref, local)).Id;
+    });
 
-    /** The id of the source image here; fails if there is none. */
-    const sourceIdOf = (image: LoadedImageProps["image"]) =>
-      localEngine.pipe(
-        Effect.andThen(docker.image.inspect(sourceRef(image), local)),
-        Effect.map((found) => found.Id),
-      );
-
-    /** Copies the image `sourceId` into `context` and names it `imageRef` there; returns its id there. */
-    const load = Effect.fnUntraced(function* (sourceId: string, context: string, imageRef: string) {
+    /** Copies `image` into `context` and names it `imageRef` there; returns its id there. */
+    const load = Effect.fnUntraced(function* (
+      image: LoadedImageProps["image"],
+      context: string,
+      imageRef: string,
+    ) {
+      const sourceId = yield* fetch(image, imageRef);
       // Read `DockerEnvironment` per invocation, matching Alchemy's `DockerLive`.
       const env = yield* DockerEnvironment;
       const stdout = yield* streamImageTransfer({
@@ -256,7 +280,7 @@ export const LoadedImageProvider = Provider.effect(
       );
       yield* docker.run(["--context", context, "tag", imageId, imageRef]);
       return imageId;
-    });
+    }, Effect.scoped);
 
     return LoadedImage.Provider.of({
       list: () => Effect.succeed([]),
@@ -272,25 +296,21 @@ export const LoadedImageProvider = Provider.effect(
         const attributes: LoadedImageAttributes = {
           imageRef,
           imageId,
-          sourceId: output?.sourceId ?? "",
+          source: output?.source ?? "",
           context,
         };
         return attributes;
       }),
 
       diff: Effect.fn(function* ({ olds, news, output }) {
-        // A source this deploy builds first may come out with other content: plan a new copy.
+        // Its engine changes in this deploy.
         if (!isResolved(news)) return { action: "replace" } as const;
-        if (
-          contextOf(olds.context) !== contextOf(news.context) ||
-          sourceRef(olds.image) !== sourceRef(news.image)
-        ) {
+        if (contextOf(olds.context) !== contextOf(news.context)) {
           return { action: "replace" } as const;
         }
         if (output === undefined) return undefined;
-        if ((yield* sourceIdOf(news.image)) !== output.sourceId) {
-          return { action: "replace" } as const;
-        }
+        const source = yield* sourceOf(news.image);
+        if (source !== output.source) return { action: "replace" } as const;
         if ((yield* idOf(output.imageRef, output.context)) !== output.imageId) {
           return { action: "update" } as const;
         }
@@ -300,14 +320,14 @@ export const LoadedImageProvider = Provider.effect(
       reconcile: Effect.fn(function* ({ id, instanceId, news, output }) {
         const context = contextOf(news.context);
         const imageRef = output?.imageRef ?? (yield* imageRefOf(id, instanceId));
-        const sourceId = yield* sourceIdOf(news.image);
+        const source = yield* sourceOf(news.image);
         const present = yield* idOf(imageRef, context);
         // Loaded already when the reference still names what an earlier deploy loaded from this source.
         const imageId =
-          present !== undefined && output?.sourceId === sourceId && output.imageId === present
+          present !== undefined && output?.source === source && output.imageId === present
             ? present
-            : yield* load(sourceId, context, imageRef);
-        const attributes: LoadedImageAttributes = { imageRef, imageId, sourceId, context };
+            : yield* load(news.image, context, imageRef);
+        const attributes: LoadedImageAttributes = { imageRef, imageId, source, context };
         return attributes;
       }),
 

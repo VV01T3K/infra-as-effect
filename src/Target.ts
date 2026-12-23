@@ -1,4 +1,3 @@
-import * as Docker from "@alchemy.run/docker";
 import type { Docker as DockerEngine } from "@alchemy.run/docker/Docker";
 import type { Input } from "alchemy/Input";
 import type * as Output from "alchemy/Output";
@@ -7,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
 import type * as Redacted from "effect/Redacted";
 import { quote } from "./lib/Ssh/SshClient.ts";
-import { LoadedImage } from "./providers/Docker/LoadedImage.ts";
+import { LoadedImage, type PinnedImage } from "./providers/Docker/LoadedImage.ts";
 import * as Host from "./providers/Host/index.ts";
 
 /** A machine or guest a component runs on: its files over SSH, its containers in its Docker engine. */
@@ -21,11 +20,7 @@ export interface Target {
 /** A value known now, or once a resource it comes from is deployed. */
 export type Value<A> = A | Output.Output<A>;
 
-/** An upstream image, pinned by tag and digest (`tag` is `<tag>@sha256:<digest>`). */
-export interface PinnedImage {
-  readonly name: string;
-  readonly tag: string;
-}
+export type { PinnedImage };
 
 /**
  * Puts a pinned image into the target's engine: pulled into this computer's Docker, then loaded over SSH. Guests
@@ -33,15 +28,7 @@ export interface PinnedImage {
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
 export const pinnedImage = (id: string, image: PinnedImage, target: Target) =>
-  Effect.gen(function* () {
-    const pulled = yield* Docker.RemoteImage(`${id}-pulled`, {
-      name: image.name,
-      tag: image.tag,
-      alwaysPull: false,
-      context: "default",
-    });
-    return yield* LoadedImage(id, { image: pulled, context: target.context });
-  });
+  LoadedImage(id, { image, context: target.context });
 
 /**
  * A component's directory on the target. Its files name the returned `host`, to be written after it and removed

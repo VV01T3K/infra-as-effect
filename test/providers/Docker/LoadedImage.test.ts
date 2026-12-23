@@ -1,7 +1,6 @@
 import { describe, expect } from "bun:test";
-import { DockerEnvironment, DockerLive } from "@alchemy.run/docker/Docker";
+import { DockerLive } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
-import { noopSession } from "alchemy/Report";
 import { Stack } from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -15,7 +14,7 @@ import {
   ImageTransferFailed,
   LoadedImage,
   LoadedImageProvider,
-  SourceNotLocal,
+  type LoadedImageProps,
   streamImageTransfer,
 } from "../../../src/providers/Docker/LoadedImage.ts";
 
@@ -122,43 +121,53 @@ fi`);
 
 describe("LoadedImageProvider", () => {
   test(
-    "fails with SourceNotLocal when the default context is not a unix socket",
+    "plans from digests and files, without asking this computer's Docker",
     Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-image-" });
+      yield* fs.writeFileString(path.join(directory, "Dockerfile"), "FROM scratch\n");
+      // The guest has the image; any other command, one here above all, fails the plan.
       const bin = yield* fakeDocker(`
-if [ "$1" = "context" ] && [ "$2" = "inspect" ] && [ "$3" = "default" ]; then
-  echo "$DOCKER_HOST"
+if [ "$*" = "--context guest image inspect copy:latest" ]; then
+  echo '[{"Id":"sha256:abc"}]'
 else
   echo "unexpected args: $*" >&2
   exit 9
 fi`);
-
-      const providerLayer = LoadedImageProvider.pipe(
+      const services = yield* LoadedImageProvider.pipe(
         Layer.provide(DockerLive),
         Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({ DOCKER_BIN: bin }))),
+        Layer.build,
       );
-      const services = yield* Layer.build(providerLayer);
       const provider = yield* Effect.provideContext(LoadedImage.Provider, services);
-
-      const error = yield* provider
-        .reconcile({
-          id: "img-remote",
-          fqn: "img-remote",
-          instanceId: "img-remote",
-          news: { image: "app:1", context: "guest" },
-          olds: undefined,
-          output: undefined,
-          session: noopSession,
-          bindings: [],
-        })
-        .pipe(
-          Effect.provideService(DockerEnvironment, { DOCKER_HOST: "ssh://root@remote" }),
-          Effect.flip,
+      const plan = (source: string, image: LoadedImageProps["image"]) =>
+        Effect.fromNullishOr(
+          provider.diff?.({
+            id: "copy",
+            fqn: "copy",
+            instanceId: "copy",
+            olds: { image, context: "guest" },
+            news: { image, context: "guest" },
+            output: { imageRef: "copy:latest", imageId: "sha256:abc", source, context: "guest" },
+            oldBindings: [],
+            newBindings: [],
+          }),
+        ).pipe(
+          Effect.flatten,
+          Effect.map((difference) => difference?.action),
         );
 
-      expect(error).toBeInstanceOf(SourceNotLocal);
-      if (Schema.is(SourceNotLocal)(error)) {
-        expect(error.host).toBe("ssh://root@remote");
-      }
+      const pinned = { name: "docker.io/library/app", tag: "1@sha256:abc" };
+      const planned = yield* Effect.all(
+        {
+          same: plan("docker.io/library/app:1@sha256:abc", pinned),
+          newDigest: plan("docker.io/library/app:1@sha256:old", pinned),
+          newFiles: plan("the hash of other files", { build: directory }),
+        },
+        { concurrency: 1 },
+      );
+      expect(planned).toEqual({ same: "noop", newDigest: "replace", newFiles: "replace" });
     }).pipe(
       Effect.provideService(Stack, {
         name: "loaded-image-test",

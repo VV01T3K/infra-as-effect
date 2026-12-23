@@ -1,12 +1,13 @@
 /* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
@@ -41,29 +42,6 @@ const selected = Test.make({
     Layer.orDie,
   ),
 });
-/** The guest's address, once the stage runs. */
-const guestAddress = Deferred.makeUnsafe<string>();
-// The same providers in an environment whose default engine is the guest's (`DOCKER_HOST`).
-const elsewhere = Test.make({
-  providers: DockerSsh.providers().pipe(
-    Layer.provide(harness.ssh),
-    Layer.provide(
-      Layer.effect(
-        DockerEnvironment,
-        Effect.all([Deferred.await(harness.dockerConfig), Deferred.await(guestAddress)], {
-          concurrency: 2,
-        }).pipe(
-          Effect.map(([directory, address]) => ({
-            DOCKER_CONFIG: directory,
-            DOCKER_HOST: `ssh://root@${address}`,
-          })),
-        ),
-      ),
-    ),
-    Layer.orDie,
-  ),
-});
-
 const base = imageRef(alpineImage);
 
 /**
@@ -75,29 +53,28 @@ LABEL infra-as-effect.test=${variant}
 CMD ["sh", "-c", "trap 'exit 0' TERM; while true; do printf 'HTTP/1.0 200 OK\\\\r\\\\n\\\\r\\\\n%s\\\\n' \\"$MESSAGE\\" | nc -l -p 8080 > /dev/null & wait $!; done"]
 `;
 
-/** Builds the server's image for `variant` on this computer, untagged; removes it with the scope. */
-const buildServer = (variant: string) =>
-  Effect.acquireRelease(
-    Process.run("docker", ["build", "--quiet", "-"], { stdin: serverDockerfile(variant) }).pipe(
-      Effect.map(Str.trim),
-    ),
-    (id) => Process.run("docker", ["image", "rm", id]).pipe(Effect.orDie),
-  );
+/** The directory `variant` of the server's image is built from; removed with the scope. */
+const serverDirectory = Effect.fnUntraced(function* (variant: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-image-" });
+  yield* fs.writeFileString(path.join(directory, "Dockerfile"), serverDockerfile(variant));
+  return directory;
+});
 
 const fixture = beforeAll(
   Effect.gen(function* () {
     const { stage, identity } = yield* harness.start({ name: "docker", guests: 1 });
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    yield* Deferred.succeed(guestAddress, guest.address);
     yield* Deferred.succeed(unsignedLogin, {
       identity: { key: identity.key, certificate: `${identity.key}-missing-cert.pub` },
       knownHosts: stage.knownHosts,
       user: "root",
     });
 
-    // Two versions of the server's image on this computer, untagged, removed with the fixture.
+    // Two versions of the server's image.
     const images = yield* Effect.all(
-      { v1: buildServer(`${guest.name}-v1`), v2: buildServer(`${guest.name}-v2`) },
+      { v1: serverDirectory(`${guest.name}-v1`), v2: serverDirectory(`${guest.name}-v2`) },
       { concurrency: 2 },
     );
     return { guest, images };
@@ -118,7 +95,10 @@ const server = (guest: Dev.Guest, options: { readonly image: string; readonly me
   Effect.gen(function* () {
     const engine = yield* Docker.Context("engine", { docker: `host=ssh://root@${guest.address}` });
     const network = yield* Docker.Network("network", { context: engine });
-    const image = yield* DockerSsh.LoadedImage("image", { image: options.image, context: engine });
+    const image = yield* DockerSsh.LoadedImage("image", {
+      image: { build: options.image },
+      context: engine,
+    });
     const container = yield* Docker.Container("server", {
       context: engine,
       image,
@@ -128,7 +108,12 @@ const server = (guest: Dev.Guest, options: { readonly image: string; readonly me
       dnsSearch: ["."],
       start: true,
     });
-    return { network: network.name, image: image.imageRef, container: container.id };
+    return {
+      network: network.name,
+      image: image.imageRef,
+      imageId: image.imageId,
+      container: container.id,
+    };
   });
 
 /** What the guest's Docker holds, read inside the guest. */
@@ -157,8 +142,10 @@ test.provider(
       const deployed = yield* guestDocker(guest);
       expect(deployed.containers).not.toBe("");
       expect(deployed.networks).toBe(first.network);
-      // The image was copied, not rebuilt or pulled: the guest holds the same image id.
-      expect(deployed.images).toBe(images.v1);
+      expect(deployed.images).toBe(first.imageId);
+      // This computer keeps no copy.
+      const here = yield* Process.run("docker", ["images", "-q", `${first.image}-build`]);
+      expect(here).toBe("");
       // After the deploy, one SSH connection to the guest stays open: the master its Docker commands went over.
       const connections = yield* Dev.inGuest(
         guest,
@@ -203,7 +190,7 @@ test.provider(
       expect(third.image).not.toBe(second.image);
       expect(third.container).not.toBe(second.container);
       const replaced = yield* guestDocker(guest);
-      expect(replaced.images).toBe(images.v2);
+      expect(replaced.images).toBe(third.imageId);
 
       yield* stack.destroy();
       const after = yield* guestDocker(guest);
@@ -252,10 +239,10 @@ unsigned.test.provider(
 );
 
 selected.test.provider(
-  "a loaded image comes from this computer's engine even when the environment selects another",
+  "an image is pulled into this computer's engine even when the environment selects another",
   (stack) =>
     Effect.gen(function* () {
-      const { guest, images } = yield* fixture;
+      const { guest } = yield* fixture;
       const directory = yield* Deferred.await(harness.dockerConfig);
       // In the fixture's Docker config, removed with it.
       yield* Process.run("docker", [
@@ -268,40 +255,16 @@ selected.test.provider(
         `host=ssh://root@${guest.address}`,
       ]);
       yield* stack.destroy();
-      const image = DockerSsh.LoadedImage("copy", { image: images.v1, context: "selected" });
+      const image = DockerSsh.LoadedImage("copy", { image: alpineImage, context: "selected" });
       const loaded = yield* stack.deploy(image);
-      expect(loaded.sourceId).toBe(images.v1);
+      expect(loaded.source).toBe(base);
       const there = yield* Dev.inGuest(guest, "docker images -a -q --no-trunc");
-      expect(there).toBe(images.v1);
+      expect(there).toBe(loaded.imageId);
       const again = yield* stack.plan(image);
       expect(actions(again)).toEqual({ copy: "noop" });
       yield* stack.destroy();
       const left = yield* Dev.inGuest(guest, "docker images -a -q --no-trunc");
       expect(left).toBe("");
-    }),
-  { timeout: 120_000 },
-);
-
-elsewhere.test.provider(
-  "a loaded image never comes from an engine the environment points the default context at",
-  (stack) =>
-    Effect.gen(function* () {
-      const { guest, images } = yield* fixture;
-      yield* stack.destroy();
-      const error: unknown = yield* Effect.flip(
-        stack.deploy(
-          Effect.gen(function* () {
-            const engine = yield* Docker.Context("engine", {
-              docker: `host=ssh://root@${guest.address}`,
-            });
-            return yield* DockerSsh.LoadedImage("copy", { image: images.v1, context: engine });
-          }),
-        ),
-      );
-      expect(error).toBeInstanceOf(DockerSsh.SourceNotLocal);
-      const there = yield* Dev.inGuest(guest, "docker images -a -q --no-trunc");
-      expect(there).toBe("");
-      yield* stack.destroy();
     }),
   { timeout: 120_000 },
 );

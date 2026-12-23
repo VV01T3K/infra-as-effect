@@ -115,7 +115,8 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
   doesn't exist doesn't compile; values that type-check but can't work (a name that is no DNS label, a port out of
   range) fail the plan with every problem listed, before anything is written.
 - Images: upstream ones pinned by tag and digest, pulled on this computer and loaded over SSH (`pinnedImage`); our own
-  built here (`images/<name>/`) and loaded the same way. No guest pulls from a registry.
+  built here (`images/<name>/`) and loaded the same way. No guest pulls from a registry. A plan compares digests and
+  file hashes only, never what this computer's Docker holds.
 - Files live in one directory per component on the target (`directory`); a file a container reads at start only is
   in that container's labels by hash, so a change replaces it; a file it watches (Traefik's routes) is written in one
   rename and restarts nothing. Secrets are the exception (`secretFiles`): each component's are in a folder of their
