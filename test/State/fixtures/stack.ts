@@ -1,5 +1,5 @@
-// The stack Bucket.test.ts deploys with the alchemy CLI: a note per name in FIXTURE_NOTES (the first holds
-// FIXTURE_SECRET) in the STATE_STORE store. FIXTURE_HOLD makes a deploy wait for `$FIXTURE_HOLD.go` mid-run.
+// The stack Database.test.ts deploys with the alchemy CLI: a note per name in FIXTURE_NOTES (the first holds
+// FIXTURE_SECRET), in the store the environment names. FIXTURE_HOLD makes a deploy wait for `$FIXTURE_HOLD.go` mid-run.
 import * as Alchemy from "alchemy";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
@@ -12,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Str from "effect/String";
-import * as State from "../../../../src/lib/State/index.ts";
+import { state } from "../../../src/Platform/Contract.ts";
 
 interface NoteProps {
   text: string;
@@ -56,7 +56,7 @@ const env = (name: string) => Bun.env[name] ?? "";
 
 export default Alchemy.Stack(
   env("FIXTURE_STACK"),
-  { providers, state: env("STATE_STORE") === "local" ? State.local : State.bucket },
+  { providers, state },
   Effect.gen(function* () {
     const names = Str.split(",")(env("FIXTURE_NOTES"));
     const secret = env("FIXTURE_SECRET");

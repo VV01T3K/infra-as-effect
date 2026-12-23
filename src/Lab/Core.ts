@@ -10,6 +10,7 @@ import * as Data from "../Backups/Data.ts";
 import * as Restic from "../Backups/Restic.ts";
 import * as Guests from "../Guests/index.ts";
 import * as Secrets from "../Secrets/index.ts";
+import { StateDatabase } from "../State/Database.ts";
 import type { Target } from "../Target.ts";
 import { MachineFirewallRule } from "./MachineFirewall.ts";
 
@@ -40,7 +41,8 @@ const writer = <Name extends string>(name: Name) =>
 /**
  * What comes up before anything reads a secret (docs/plan.md, "Recovery order"): the restic repository on the storage
  * machine, a client on each machine with data, and OpenBao alone, backed up by its machine's client. The two secrets it
- * takes come from the owner's password manager, so it needs nothing of OpenBao.
+ * takes come from the owner's password manager, so it needs nothing of OpenBao. Beside OpenBao, which every deploy needs
+ * too, the database of the deploys' state.
  */
 export const Core = <const Writer extends string>(props: CoreProps<Writer>) =>
   Effect.gen(function* () {
@@ -105,11 +107,12 @@ export const Core = <const Writer extends string>(props: CoreProps<Writer>) =>
       ...(props.openbao.publish === undefined ? {} : { publish: props.openbao.publish }),
       backup: first,
     });
+    const state = yield* StateDatabase("state", { host: first.target.host, backup: first });
     return {
       repository: first.repository,
       backups: Record.map(clients, (made) => ({ directory: made.directory, ready: made.ready })),
       openbao: { directory: openbao.directory, host: openbao.host, network: openbao.network },
-      jobs: { openbao: openbao.data.backup },
+      jobs: { openbao: openbao.data.backup, state: state.backup },
     };
   });
 

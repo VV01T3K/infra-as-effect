@@ -16,10 +16,6 @@ import { readSecret } from "./Secret.ts";
  * (docs/decisions.md, "Access and secrets"). */
 const deploySecretKeys = [
   "ALCHEMY_STATE_PASSPHRASE",
-  "STATE_BUCKET_ENDPOINT",
-  "STATE_BUCKET_NAME",
-  "STATE_BUCKET_ACCESS_KEY_ID",
-  "STATE_BUCKET_SECRET_ACCESS_KEY",
   "RESTIC_PASSWORD",
   "OPENBAO_SEAL_KEY",
 ] as const;
@@ -43,10 +39,6 @@ export const saveDeploySecrets = Effect.fn("Lab.saveDeploySecrets")(function* (
 export const readDeploySecrets = readSecret(deploySecretPath, deploySecretKeys).pipe(
   Effect.map((value): DeploySecrets => ({
     ALCHEMY_STATE_PASSPHRASE: value("ALCHEMY_STATE_PASSPHRASE"),
-    STATE_BUCKET_ENDPOINT: value("STATE_BUCKET_ENDPOINT"),
-    STATE_BUCKET_NAME: value("STATE_BUCKET_NAME"),
-    STATE_BUCKET_ACCESS_KEY_ID: value("STATE_BUCKET_ACCESS_KEY_ID"),
-    STATE_BUCKET_SECRET_ACCESS_KEY: value("STATE_BUCKET_SECRET_ACCESS_KEY"),
     RESTIC_PASSWORD: value("RESTIC_PASSWORD"),
     OPENBAO_SEAL_KEY: value("OPENBAO_SEAL_KEY"),
   })),

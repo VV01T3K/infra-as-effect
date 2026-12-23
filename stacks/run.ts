@@ -8,8 +8,13 @@ import type * as Redacted from "effect/Redacted";
 import * as Live from "../src/Lab/Live.ts";
 import { machineToken } from "../src/Lab/MachineToken.ts";
 import * as Process from "../src/lib/Process.ts";
+import * as State from "../src/State/index.ts";
+import { stateHost } from "./live.ts";
 
 const checkout = fileURLToPath(new URL("..", import.meta.url));
+
+/** The stage the lab is. */
+const stage = "live";
 
 /** What a stack takes from its environment. */
 export type Environment = Readonly<Record<string, string | Redacted.Redacted>>;
@@ -21,7 +26,7 @@ export const deploy = (file: string, environment: Environment, flags: ReadonlyAr
     yield* Console.log(`\n== ${file}`);
     const child = yield* ChildProcess.make(
       "bun",
-      ["--bun", "node_modules/.bin/alchemy", "deploy", "--yes", "--stage", "live", ...flags, file],
+      ["--bun", "node_modules/.bin/alchemy", "deploy", "--yes", "--stage", stage, ...flags, file],
       {
         cwd: checkout,
         env: environment,
@@ -46,19 +51,37 @@ export const deploy = (file: string, environment: Environment, flags: ReadonlyAr
 
 /** Deploys the guests of one Proxmox machine, with a token for its API made over SSH for this deploy only. */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- as `deploy`.
-export const deployMachine = (machine: Live.Machine, environment: Environment) =>
+export const deployMachine = (
+  machine: Live.Machine,
+  environment: Environment,
+  flags: ReadonlyArray<string> = [],
+) =>
   Effect.gen(function* () {
     const token = yield* machineToken(machine);
-    yield* deploy(`stacks/${machine}.ts`, {
-      ...environment,
-      PROXMOX_TOKEN_ID: token.id,
-      PROXMOX_TOKEN_SECRET: token.secret,
-    });
+    yield* deploy(
+      `stacks/${machine}.ts`,
+      { ...environment, PROXMOX_TOKEN_ID: token.id, PROXMOX_TOKEN_SECRET: token.secret },
+      flags,
+    );
   }).pipe(Effect.scoped);
 
 /** Deploys every machine's guests. */
-export const deployGuests = (environment: Environment) =>
-  Effect.forEach(Record.keys(Live.machines), (machine) => deployMachine(machine, environment), {
-    concurrency: 1,
-    discard: true,
-  });
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- as `deploy`.
+export const deployGuests = (environment: Environment, flags: ReadonlyArray<string> = []) =>
+  Effect.forEach(
+    Record.keys(Live.machines),
+    (machine) => deployMachine(machine, environment, flags),
+    { concurrency: 1, discard: true },
+  );
+
+/** Moves the lab's state from `.alchemy` here, where the bootstrap run's deploys keep it, to its database. */
+export const moveState = (passphrase: Redacted.Redacted) =>
+  Effect.gen(function* () {
+    const url = yield* State.connection(stateHost);
+    return yield* State.moveFromLocal({
+      dotAlchemy: `${checkout}/.alchemy`,
+      url,
+      passphrase,
+      stage,
+    });
+  }).pipe(Effect.scoped);

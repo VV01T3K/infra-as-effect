@@ -2,6 +2,8 @@
 // OpenBao with its data from the newest backup, OpenBao's SSH CAs, then DNS and the proxy, which OpenBao is reached
 // through. Then everyday deploys take over (stacks/deploy.ts).
 //   bun stacks/bootstrap.ts
+// The state's database is one of the things it builds, so its own state is in `.alchemy` here, sealed, until its last
+// step moves it there. What is there already is taken over (`--adopt`): the run needs no state from before.
 // It asks for the secrets it needs (the owner's password manager has them) and, once, for a YubiKey. The switch-over
 // from infra-as-script starts it with its own steps in between: migration/bootstrap.ts.
 import * as BunRuntime from "@effect/platform-bun/BunRuntime";
@@ -23,7 +25,7 @@ import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
 import { Credentials } from "../src/providers/OpenBao/Credentials.ts";
 import * as Secrets from "../src/Secrets/index.ts";
 import { openbao, reach } from "./live.ts";
-import { deploy, deployGuests } from "./run.ts";
+import { deploy, deployGuests, moveState } from "./run.ts";
 
 /** A secret from the owner's password manager. */
 const ask = (message: string) =>
@@ -34,6 +36,9 @@ const ask = (message: string) =>
         Str.isEmpty(Str.trim(value)) ? Effect.fail("needed") : Effect.succeed(Str.trim(value)),
     }),
   );
+
+/** What outlived the lab, or an earlier run of this, is in no state here. */
+const takeOver = ["--adopt"];
 
 type StepError =
   | PlatformError.PlatformError
@@ -53,10 +58,6 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
   Effect.gen(function* () {
     const secrets: Lab.DeploySecrets = {
       ALCHEMY_STATE_PASSPHRASE: yield* ask("The state's passphrase"),
-      STATE_BUCKET_ENDPOINT: yield* ask("The state bucket's endpoint (https://…)"),
-      STATE_BUCKET_NAME: yield* ask("The state bucket's name"),
-      STATE_BUCKET_ACCESS_KEY_ID: yield* ask("The state bucket's access key ID"),
-      STATE_BUCKET_SECRET_ACCESS_KEY: yield* ask("The state bucket's secret access key"),
       RESTIC_PASSWORD: yield* ask("restic's password"),
       OPENBAO_SEAL_KEY: yield* ask("OpenBao's seal key"),
     };
@@ -64,7 +65,7 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
     const machines = Record.values(Live.machines);
 
     const guests = (logins: Lab.Logins) =>
-      deployGuests({ ...secrets, ...logins.environment }).pipe(
+      deployGuests({ ...secrets, ...logins.environment }, takeOver).pipe(
         Effect.provideService(SshClient, logins.ssh),
       );
 
@@ -98,7 +99,7 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
           Effect.provideService(SshClient, logins.ssh),
           Effect.andThen(guests(logins)),
         ),
-      core: (logins) => deploy("stacks/core.ts", { ...secrets, ...logins.environment }),
+      core: (logins) => deploy("stacks/core.ts", { ...secrets, ...logins.environment }, takeOver),
       open: (logins) =>
         steps.beforeRestore.pipe(
           Effect.andThen(
@@ -107,13 +108,17 @@ export const bootstrapLive = <E>(steps: LiveSteps<E>) =>
           Effect.as(rootToken),
           Effect.provideService(SshClient, logins.ssh),
         ),
-      access: (logins) => deploy("stacks/access.ts", { ...secrets, ...logins.environment }),
+      access: (logins) =>
+        deploy("stacks/access.ts", { ...secrets, ...logins.environment }, takeOver),
     });
     // OpenBao's name and its address: every later deploy reads its secrets there.
     for (const file of ["stacks/dns.ts", "stacks/proxy.ts"]) {
-      // Adopted: Cloudflare's names and tunnel outlive the lab, whatever state it lost.
-      yield* deploy(file, { ...secrets, ...lab.environment }, ["--adopt"]);
+      yield* deploy(file, { ...secrets, ...lab.environment }, takeOver);
     }
+    const moved = yield* moveState(secrets.ALCHEMY_STATE_PASSPHRASE).pipe(
+      Effect.provideService(SshClient, lab.ssh),
+    );
+    yield* Console.log(`\nThe state is in its database now: ${Arr.join(moved, ", ")}`);
     // With these in OpenBao, everyday deploys (stacks/deploy.ts) need only a login there.
     yield* Lab.saveDeploySecrets(secrets).pipe(
       Effect.provideServiceEffect(OpenBaoClient, OpenBaoClient.make),

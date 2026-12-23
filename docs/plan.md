@@ -37,7 +37,7 @@ These exist only because of the current tools:
 
 | Today | Replaced by |
 |---|---|
-| `services/tofu-state` (PostgreSQL on zoltan), the states' passphrase | Alchemy's state in Cloudflare R2 ("Target architecture") |
+| `services/tofu-state` (PostgreSQL on zoltan), the states' passphrase | Alchemy's state, in PostgreSQL on zoltan too ("State") |
 | `require-main.sh`, "commit the encrypted files after the run" | Nothing in Git changes during a run |
 | `inventory/hosts.yml` + Jinja | Typed `src/Inventory.ts` |
 | Python in guests, Ansible's `pct exec` connection | Host provider over SSH |
@@ -56,7 +56,7 @@ classified as a real tool limit, self-inflicted, or gone with Alchemy; the owner
 
 | Area | Target | Why it changes |
 |---|---|---|
-| State | Alchemy's S3 bucket store on Cloudflare R2: a lease stops two deploys at once; secrets encrypted with a passphrase kept in OpenBao and the owner's password manager. A private bucket, a token for that bucket only, a test that a fake secret never lands unencrypted. Nightly copy in restic; in an outage, deploy from it and `alchemy state migrate` back | RustFS goes; state must survive losing the lab and lock against CI and agents. To verify first: R2's conditional writes and the custom endpoint |
+| State | Alchemy's Postgres store, in PostgreSQL on zoltan (owner, 2026-12-23): a lock stops two deploys at once; secrets sealed with a passphrase kept in OpenBao and the owner's password manager; a nightly dump in restic | It must lock against CI and agents, and not depend on Cloudflare. Replaces R2 (2026-12-03) |
 | DNS | Technitium cluster on zoltan and engi, role-agnostic: the code finds the current primary and applies there, promotes the secondary when the primary is lost, rebuilt nodes join as secondaries. DHCP hands out the two guests' own addresses | Keeps the single dashboard. The old "wipe engi's volume" came from always making zoltan primary. `.54/.55` and the `dns-address` script go |
 | Proxy | Traefik on zoltan, the only entry point. apps-proxy on mantis stays (`Proxy.AppsProxy`: routes by the apps' labels, keeps forwarded headers from zoltan only); zoltan lists each public app name (`*.wsiwiec.com` public, `*.lab.wsiwiec.com` private, so no wildcard) and forwards it over HTTPS, trusting only apps-proxy's CA (a backend's `tls`). Routes rendered and validated in the program, written atomically | One broken file in Traefik's folder stops all of them loading |
 | CrowdSec | Stays, on every route; fails open on LAN routes, closed on public ones | Today an outage of CrowdSec locks the owner out of Forgejo and OpenBao |
@@ -66,7 +66,7 @@ classified as a real tool limit, self-inflicted, or gone with Alchemy; the owner
 | Tailscale | interloper rebuildable: a tagged node, routes approved by `autoApprovers`, auth key in OpenBao. Own zone, /32 routes, grants | Today it must never be rebuilt |
 | Cloudflare, Forgejo setup | Tunnel routes, DNS records, WAF, Access, collaborators and tokens in code | Set by hand today |
 | Kept as is | OpenBao, Forgejo (main copy), PDM, Samba, ZFS + sanoid, disk alerts, two CI runners | Each earned its place |
-| Dropped | RustFS, Arcane, the OpenTofu state database and CI plan/apply logins, test fixtures (`ci-smoke`, `kv/staging/hello`), old names (`caddy`, `komodo`) | Only there for the old tools |
+| Dropped | RustFS, Arcane, OpenTofu's state and CI plan/apply logins, test fixtures (`ci-smoke`, `kv/staging/hello`), old names (`caddy`, `komodo`) | Only there for the old tools |
 
 Real limits carried over (from the audit): only root@pam makes bind mounts, devices or features beyond nesting (the
 provider sets the first two over the machine's root SSH, docs/decisions.md); a deeper Proxmox permission replaces
@@ -87,7 +87,7 @@ Layers, each using only the one below, laid out as Alchemy's `project-structure/
    (docs/decisions.md). The whole lab is composed in `test/Lab/` (`bun run lab:check`); `alchemy.run.ts` is a smoke stack against this computer's Docker.
 2. **Lab units** (`src/<Concern>/`): the platform services, grouped by what changes together: `Proxy` (Traefik,
    CrowdSec, cloudflared, the Cloudflare edge), `Git` (Forgejo, its runners, CI's OpenBao login), `Backups` (restic,
-   Samba, the `Data` declarations), `Secrets` (the OpenBao server and its backup's login), `Dns` (a Technitium
+   Samba, the `Data` declarations), `Secrets` (the OpenBao server and its backup's login), `State` (the deploys' database), `Dns` (a Technitium
    server, one node of the cluster). `src/Target.ts` is what they deploy onto; `src/Inventory.ts` the typed inventory.
 3. **Providers** (`src/providers/<Name>/`): one resource per file, a `providers()` function per provider, each
    resource with a live and a local implementation where the stage needs one (`ProviderLayer.dual`).
@@ -96,7 +96,7 @@ Layers, each using only the one below, laid out as Alchemy's `project-structure/
 5. **Effect**: layers, schema, config. Secrets come from OpenBao at run time (a build from nothing's: from the
    owner), never stored in state.
 
-Support code that is no provider (the SSH transport, the state store, `Owner`, `Process`) is in `src/lib/`. Test
+Support code that is no provider (the SSH transport, `Owner`, `Process`) is in `src/lib/`. Test
 environment builders (dev guests, Proxmox VE in QEMU, an OpenBao dev server) are in `test/fixtures/`; tests mirror
 `src/` under `test/`.
 
@@ -176,10 +176,10 @@ The owner's public apps deploy with Alchemy from their own repositories, which m
   secrets from environment variables of the same names, and never references the Platform. At any other stage it
   takes `yield* Platform`: the container goes to the Platform's endpoint, joins its network with route labels, and
   gets its secrets from OpenBao. A stage without a Platform fails the plan, since deploying there is a mistake.
-- **Access comes from where the deploy runs**, never from the app's repository: the state store (`STATE_BUCKET_*`,
+- **Access comes from where the deploy runs**, never from the app's repository: the state store (`STATE_DATABASE_URL`,
   `ALCHEMY_STATE_PASSPHRASE`; without them `.alchemy` on this computer), the OpenBao token that reads the secrets
   (`BAO_TOKEN`), and the SSH certificate and `@cert-authority` line the Docker CLI's `ssh` uses for the endpoint.
-- **The contract** (`src/Platform/Contract.ts`) imports nothing of the lab, only the state store
+- **The contract** (`src/Platform/Contract.ts`) imports nothing of the lab
   (`test/Platform/Contract.test.ts` checks it), so a public repository can use it as a package. How it is published
   (Forgejo's package registry, or a copy) is decided when the first app uses it.
 
@@ -198,11 +198,11 @@ What Alchemy 2.0.0-beta.88 does here, from its source:
 
 Not settled yet:
 
-- Reading the Platform's output takes the write lease of the Platform stack at that stage in Alchemy's bucket store,
-  for as long as the deploy's store is open (`alchemy/src/State/BucketState.ts`, `getOutput` is `guarded` like a
-  write). So with the bucket, two app deploys at one stage, or an app and the Platform, can't run at once: the
-  second fails at once with the lock error. Deploys of apps are serial until Alchemy reads outputs without the lease
-  (an upstream change); `.alchemy` has no lease, so local stages don't show it.
+- Reading the Platform's output takes the lock of the Platform stack at that stage in Alchemy's Postgres store,
+  for as long as the deploy's store is open (`@alchemy.run/sql`'s `PostgresState.ts`, `getOutput` is `guarded` like a
+  write). So there, two app deploys at one stage, or an app and the Platform, can't run at once: the
+  second fails at once with the lock error. Deploys of apps are serial until Alchemy reads outputs without the lock
+  (an upstream change); `.alchemy` has no lock, so local stages don't show it.
 - The state store has no access per stack: whatever deploys an app can read the lab's state (sealed with the same
   passphrase). App deploys therefore run only where the lab's do (the deploy runner, from `main`). A store of their
   own, with the Platform writing its output there too, is the way out if that is too wide.
@@ -304,33 +304,9 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
 
 ## State
 
-`src/lib/State/`: `State.bucket` is Alchemy's bucket store (`alchemy/State/BucketState`) over an S3-compatible bucket
-through `@distilled.cloud/s3`, every secret sealed with Alchemy's passphrase encryption (`ALCHEMY_STATE_PASSPHRASE`).
-The bucket comes from config: `STATE_BUCKET_ENDPOINT`, `STATE_BUCKET_NAME`, `STATE_BUCKET_ACCESS_KEY_ID`,
-`STATE_BUCKET_SECRET_ACCESS_KEY`, `STATE_BUCKET_REGION` (default `auto`), `STATE_BUCKET_PREFIX`. The store never
-creates or configures the bucket, so a token for objects in that one bucket is enough. Alchemy's AWS store is not
-used: it needs KMS, STS and bucket settings R2 doesn't have. Local stages keep `Alchemy.localState()`.
-
-Break glass: `alchemy state migrate --rollback [--stack <s>] [--stage <s>]` copies stages from the bucket to
-`.alchemy/state` (sealed the same way) and locks them in the bucket (their lease gets a token that never expires, so
-deploys from the bucket fail); deploy with `State.local` meanwhile. `alchemy state migrate --stage <s>` copies the
-stage back, removes the local copy and unlocks it. Forward needs `--stage`, since local state also holds the local
-stages. The lock records which copy is whole, so a run that stops part way is finished by running it again. Run one
-migration at a time, with no deploy of the stage running: Alchemy's lease does not stop a write already in flight.
-
-Rollback reads the bucket, so it is for when R2 still answers but Cloudflare is failing otherwise, or before planned
-work on the bucket. If R2 is down entirely, there is nothing to copy from: deploying with `State.local` then needs a
-copy of the stage taken earlier. Forward makes local state the truth: it overwrites the bucket's copy of the stage
-with it, whatever the bucket holds. `test/lib/State/Bucket.test.ts` runs all of this against RustFS in a container.
-
-**Owner checks on R2 (phase 4)**, before the live stage uses it; the fixture `test/lib/State/fixtures/stack.ts` (its
-header says how) deploys a stage of notes with the CLI:
-
-1. Conditional puts: PutObject with `If-None-Match: *` on an existing key answers 412; with `If-Match` at an old
-   ETag, 412; at the current one, a new ETag. Two deploys of one stage at once: the second fails with "another deploy
-   holds the S3 state lock".
-2. Conditional delete: DeleteObject with `If-Match` at an old ETag leaves the object; at the current one deletes it.
-   A deploy's lease is gone after it ends (`__lease__.json`), and `state migrate` unlocks a stage.
-3. The custom endpoint: `https://<account id>.r2.cloudflarestorage.com`, region `auto`, path-style keys, with a
-   token for that bucket only: ListObjectsV2 (with and without `Delimiter`), GetObject, PutObject, DeleteObject and
-   DeleteObjects all work, and a redeploy plans no changes.
+The live stacks keep Alchemy's state in PostgreSQL on zoltan (`State.StateDatabase`, part of `stacks/core.ts`), through
+Alchemy's own Postgres store. Why there, and what to do when it is lost: docs/decisions.md, "Deploys keep their state in
+PostgreSQL on zoltan". `stacks/deploy.ts` opens the connection; a stack takes it from `STATE_DATABASE_URL` and
+`ALCHEMY_STATE_PASSPHRASE`. Without the first, state is in `.alchemy` on this computer: local stages, the bootstrap run
+until its last step, and the router's first deploy before it. `test/State/Database.test.ts` runs all of this against a
+dev guest.

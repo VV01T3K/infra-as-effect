@@ -2,7 +2,8 @@
 //
 // Environment, for the logins: BAO_ADDR and BAO_TOKEN, OpenBao with a deploy token, whose CAs sign them; or, while there
 // is no OpenBao, SSH_CA_DIRECTORY, a directory with a CA of this computer's own (made there if empty: enough for a
-// plan that logs in nowhere). For the state: STATE_BUCKET_* and ALCHEMY_STATE_PASSPHRASE, or `.alchemy` here.
+// plan that logs in nowhere). For the state: STATE_DATABASE_URL and ALCHEMY_STATE_PASSPHRASE, or `.alchemy` here
+// (`state`).
 import { fileURLToPath } from "node:url";
 import { DockerEnvironment } from "@alchemy.run/docker/Docker";
 import { Stage } from "alchemy/Stage";
@@ -63,6 +64,9 @@ export const openbao = {
   /** Its directory on zoltan, `Secrets.OpenBaoServer`'s default. */
   directory: "/opt/openbao",
 } as const;
+
+/** The guest the state's database is on, beside OpenBao. */
+export const stateHost = guests.zoltan.address;
 
 /** A stack this one builds on isn't there, or an older one that returned something else. */
 class StackNotDeployed extends Schema.TaggedError<

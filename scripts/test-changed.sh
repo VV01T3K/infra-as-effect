@@ -6,7 +6,7 @@
 # runs `*.lab.test.ts` (`bun run lab:check`).
 set -eu
 base=${1:-origin/main}
-untraced="images patches package.json bun.lock bunfig.toml test/fixtures/hold-dev-guests.ts test/lib/State/fixtures test/Platform/app"
+untraced="images patches package.json bun.lock bunfig.toml test/fixtures/hold-dev-guests.ts test/State/fixtures test/Platform/app"
 # shellcheck disable=SC2086 # the paths are a fixed list without spaces
 changed=$(git diff --name-only "$base" -- $untraced)
 # shellcheck disable=SC2086

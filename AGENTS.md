@@ -19,9 +19,9 @@ Alchemy's shape (`vendor/alchemy/website/src/content/docs/project-structure/file
 
 - `src/providers/<Name>/`: reusable providers, shaped like Alchemy's packages: one resource per file, a
   `Providers.ts` exporting `providers()`, a namespaced `index.ts`, typed errors in `Errors.ts`.
-- `src/<Concern>/`: lab units, grouped by what changes together (`Proxy`, `Git`, `Backups`); `src/Target.ts` and the
+- `src/<Concern>/`: lab units, grouped by what changes together (`Proxy`, `Git`, `Backups`, `State`); `src/Target.ts` and the
   typed inventory `src/Inventory.ts` beside them.
-- `src/lib/`: support code that is no provider (SSH transport, state store, `Owner`, `Process`).
+- `src/lib/`: support code that is no provider (SSH transport, `Owner`, `Process`).
 - `test/` mirrors `src/`; `test/fixtures/` builds test environments (dev guests, Proxmox VE in QEMU, OpenBao).
 
 ## Comments

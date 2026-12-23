@@ -329,7 +329,9 @@ const fixture = beforeAll(
 type Fixture = Effect.Success<typeof fixture>;
 
 /** What restic's and OpenBao's stack returned. */
-type Deployed = CoreOutput & { readonly jobs: { readonly openbao: unknown } };
+type Deployed = CoreOutput & {
+  readonly jobs: { readonly openbao: unknown; readonly state: unknown };
+};
 
 /** OpenBao's API from this computer, through its forward. */
 const baoWith = (f: Fixture, token: Redacted.Redacted) =>
@@ -888,6 +890,7 @@ test.provider(
         );
         const jobs = [
           first.core.jobs.openbao,
+          first.core.jobs.state,
           first.services.jobs.forgejo,
           first.services.jobs.dnsZoltan,
           first.services.jobs.dnsEngi,

@@ -3,10 +3,12 @@
 // state store the deploy environment points at. At a local stage (`isLocal`), an app runs on this computer's Docker.
 // It imports no lab code (test/Platform/Contract.test.ts checks that), so a public repository can use it as is.
 import * as Docker from "@alchemy.run/docker";
+import { postgresState } from "@alchemy.run/sql/PostgresState";
 import * as Alchemy from "alchemy";
 import * as Output from "alchemy/Output";
 import { RemovalPolicy } from "alchemy/RemovalPolicy";
 import { Stage } from "alchemy/Stage";
+import { passphraseEncryption } from "alchemy/State/PassphraseEncryption";
 import * as Arr from "effect/Array";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -19,7 +21,6 @@ import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
-import * as BucketState from "../lib/State/Bucket.ts";
 
 /** Where an app's secrets are: a kv-v2 engine of OpenBao, read at deploy time with the deploy's own token. */
 export const SecretsLocation = Schema.Struct({
@@ -60,19 +61,22 @@ export class SecretUnreadable extends Schema.TaggedError<
 >()("SecretUnreadable", { message: Schema.String, cause: Schema.optional(Schema.Defect()) }) {}
 
 /**
- * The state store the deploy environment names: the S3 bucket of `STATE_BUCKET_*` (secrets sealed with
- * `ALCHEMY_STATE_PASSPHRASE`) when `STATE_BUCKET_NAME` is set, else `.alchemy` on this computer. `yield* Platform`
+ * The state store the deploy environment names: the PostgreSQL database of `STATE_DATABASE_URL`, its secrets sealed with
+ * `ALCHEMY_STATE_PASSPHRASE`; else `.alchemy` on this computer, sealed too if there is a passphrase. `yield* Platform`
  * reads the Platform's outputs from this same store.
  */
 export const state = Layer.unwrap(
-  Config.String("STATE_BUCKET_NAME").pipe(
-    Config.option,
-    Effect.map(
-      Option.match({ onNone: () => Alchemy.localState(), onSome: () => BucketState.bucket }),
-    ),
-    Effect.orDie,
-  ),
-);
+  Effect.gen(function* () {
+    const url = yield* Config.option(Config.Redacted("STATE_DATABASE_URL"));
+    const passphrase = yield* Config.option(Config.Redacted("ALCHEMY_STATE_PASSPHRASE"));
+    if (Option.isSome(url)) {
+      return postgresState({ url: url.value }).pipe(Layer.provide(passphraseEncryption()));
+    }
+    return Option.isSome(passphrase)
+      ? Alchemy.localState().pipe(Layer.provide(passphraseEncryption()))
+      : Alchemy.localState();
+  }),
+).pipe(Layer.orDie);
 
 /**
  * Whether `stage` runs on this computer's Docker without a Platform: `local`, `dev`, and `alchemy dev`'s default

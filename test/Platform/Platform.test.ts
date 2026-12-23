@@ -53,9 +53,7 @@ const locally =
           env: {
             ...Record.fromEntries(
               Arr.flatMap(Record.toEntries(Bun.env), ([key, value]) =>
-                value === undefined || Str.startsWith("STATE_BUCKET_")(key)
-                  ? []
-                  : [[key, value] as const],
+                value === undefined || key === "STATE_DATABASE_URL" ? [] : [[key, value] as const],
               ),
             ),
             ...values,

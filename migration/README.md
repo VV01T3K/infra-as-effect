@@ -22,9 +22,14 @@ is what `test/Lab/Router.test.ts` starts from. The logins are typed in, never on
 
 ```sh
 read -rp 'user: ' UNIFI_USERNAME; read -rsp 'password: ' UNIFI_PASSWORD; read -rsp 'API key: ' UNIFI_API_KEY
-export UNIFI_USERNAME UNIFI_PASSWORD UNIFI_API_KEY   # and the state's (stacks/live.ts)
+read -rsp "the state's passphrase: " ALCHEMY_STATE_PASSPHRASE
+export UNIFI_USERNAME UNIFI_PASSWORD UNIFI_API_KEY ALCHEMY_STATE_PASSPHRASE
 alchemy deploy --stage live stacks/router.ts
 ```
+
+The state's database isn't there yet, so this deploy's state is in `.alchemy` of this checkout, sealed. Run the bootstrap
+run from the same checkout: it moves the state to the database with its own. Later router deploys are
+`bun stacks/deploy.ts router`, with the three logins set the same way.
 
 The plan says 14 to create and 3 adopted, nothing to delete: what is in a network is looked up only once the network is
 taken over. The deploy then says what it really does: "changing network Personal", "changing network Infra", "changing

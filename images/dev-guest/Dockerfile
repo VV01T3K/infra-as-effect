@@ -18,13 +18,14 @@ RUN apk add --no-cache openrc tini openssh-server docker busybox-openrc mount \
  && sed -i 's/^root:\*:/root::/' /etc/shadow \
  && rm -f /etc/ssh/sshd_config.d/*
 
-# The packages the tests install (test/Host: lighttpd; test/Components: samba), kept in apk's cache with the index: the stage network is internal, so apk has no
+# The packages the tests install (test/providers/Host: lighttpd; test/Backups: samba; test/State: postgresql18), kept in apk's cache with the index: the stage network is internal, so apk has no
 # mirror to reach and installs from the cache. no-network tells apk so: with an index older than its cache age, it
 # would first try to refresh it from every repository and wait out a DNS timeout for each (10 s per install).
 RUN mkdir -p /var/cache/apk \
  && ln -s /var/cache/apk /etc/apk/cache \
  && apk update \
  && apk cache download lighttpd lighttpd-openrc samba samba-server-openrc \
+    postgresql18 postgresql18-openrc postgresql-common-openrc \
  && echo no-network >> /etc/apk/config
 
 COPY sshd_config /etc/ssh/sshd_config

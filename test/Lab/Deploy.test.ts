@@ -96,10 +96,6 @@ const as = (connection: OpenBao.Connection) =>
 
 const secrets: Lab.DeploySecrets = {
   ALCHEMY_STATE_PASSPHRASE: Redacted.make("passphrase"),
-  STATE_BUCKET_ENDPOINT: Redacted.make("https://bucket.example.test"),
-  STATE_BUCKET_NAME: Redacted.make("state"),
-  STATE_BUCKET_ACCESS_KEY_ID: Redacted.make("id"),
-  STATE_BUCKET_SECRET_ACCESS_KEY: Redacted.make("secret"),
   RESTIC_PASSWORD: Redacted.make("restic"),
   OPENBAO_SEAL_KEY: Redacted.make("seal"),
 };

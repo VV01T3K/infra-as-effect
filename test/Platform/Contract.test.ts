@@ -1,5 +1,5 @@
 // What a public repository gets from this one must not lead into the lab's code: the contract, and what it imports,
-// stay within src/Platform/Contract.ts and the state store (src/lib/State).
+// stay within src/Platform/Contract.ts.
 import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
@@ -45,15 +45,9 @@ const reachable = Effect.fnUntraced(function* (entry: string) {
   );
 });
 
-/** Files outside what a public repository may get: the contract, the state store, and `also`. */
+/** Files outside what a public repository may get: the contract, and `also`. */
 const outside = (files: ReadonlyArray<string>, also: ReadonlyArray<string> = []) =>
-  Arr.filter(
-    files,
-    (file) =>
-      file !== "src/Platform/Contract.ts" &&
-      !Str.startsWith("src/lib/State/")(file) &&
-      !Arr.contains(also, file),
-  );
+  Arr.filter(files, (file) => file !== "src/Platform/Contract.ts" && !Arr.contains(also, file));
 
 test(
   "the contract imports nothing of the lab",

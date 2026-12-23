@@ -16,12 +16,12 @@ record the new reason here.
 
 - **No sops: the bootstrap secrets are in the owner's password manager** (2026-12-22, owner). What a build from nothing
   needs before OpenBao answers: OpenBao's seal key, root token and recovery key, restic's password, the state's
-  passphrase and bucket keys, and the router's login. The owner gives them to that run; everything else is in OpenBao.
+  passphrase, and the router's login. The owner gives them to that run; everything else is in OpenBao.
   Losing the password manager and zoltan together loses the backups too, so a printed copy is advised.
 - **An everyday deploy needs only a login to OpenBao** (2026-12-23; `bun stacks/deploy.ts`). No YubiKey and nothing
   pasted in: CI logs in with its job's own token (role `ci-deploy`: this repository's `main`, on the deploy runner, one
   hour), and OpenBao signs the SSH logins. Each run makes its own token for a Proxmox machine's API over SSH and removes
-  it. The state's passphrase and bucket keys, restic's password and the seal key come from `kv/services/deploy`, where
+  it. The state's passphrase, restic's password and the seal key come from `kv/services/deploy`, where
   the bootstrap run saves them at its end. That gives a deploy nothing new: it is root on zoltan already, where the seal
   key and OpenBao's data are. It doesn't replace the password manager either: a build from nothing has no OpenBao to
   read them from. The router is not part of it: its login is the owner's (`docs/plan.md`, "Open questions").
@@ -56,7 +56,7 @@ record the new reason here.
   every guest again: each guest and machine then trusts only OpenBao's CA. After it, everyday deploys log in through
   OpenBao, with no YubiKey. The restore drill builds the lab with the same function (`bun run lab:check`), so the run
   is tested before it is needed.
-  It asks for these, all from the owner's password manager: the state's passphrase and bucket, restic's password,
+  It asks for these, all from the owner's password manager: the state's passphrase, restic's password,
   OpenBao's seal key and its root token. Everything else it makes for itself and removes: a token for each Proxmox
   machine's API (over SSH, three hours at most), and a deploy token of OpenBao, which it reaches through an SSH
   tunnel, as Traefik isn't up yet.
@@ -133,6 +133,25 @@ record the new reason here.
   data already. Its token reads snapshots only. No secret for the backup is kept anywhere. OpenBao is initialised
   outside the stacks (`initialize`, from its machine), as it comes up alone: its root token and recovery key are
   bootstrap secrets.
+
+- **Deploys keep their state in PostgreSQL on zoltan** (2026-12-23, owner: in the lab, not on Cloudflare; replaces
+  "Alchemy's S3 bucket store on Cloudflare R2", 2026-12-03). Alchemy's own Postgres store replaces our bucket store: a
+  lock per stack stops two deploys at once, and secrets are sealed with the passphrase before they leave the deploy.
+  - On zoltan, beside OpenBao: every deploy needs OpenBao already, so this adds no machine that must be up. While zoltan
+    is down, nothing deploys; the lab itself runs on.
+  - It has no port and no password. It listens on a socket for the guest's root alone, and a deploy forwards that socket
+    through the SSH login it has anyway (`State.connection`).
+  - Alpine's package, not a container like the other services: a deploy that replaced the container would cut off the
+    state it is writing. The guest updates it. A deploy that does lose it midway (its settings changed, or zoltan
+    restarted) fails, and is run again.
+  - The bootstrap run builds the database, so its own state is in `.alchemy` on the computer it runs on, sealed, and
+    moves at its end (`State.moveFromLocal`).
+  - Losing it is not losing the lab. Either restore the nightly dump (job `state-data` on zoltan) as root there,
+    `pg_restore --clean --if-exists --exit-on-error -d alchemy alchemy.pgdump`, or deploy with `--adopt`, which takes over
+    what is there and makes new keys where the state held the only copy. A rebuilt lab uses the second, as the restore
+    drill does: the dump describes guests that are gone.
+  - Rejected: the owner's VPS, outside the lab (owner: in the lab, at least for now); an S3 server in the lab, which
+    would keep our own store and its 600 lines.
 
 ## Providers
 
