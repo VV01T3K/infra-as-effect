@@ -5,6 +5,7 @@ import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
 import * as Test from "@alchemy.run/test/Bun";
 import { adopt } from "alchemy/AdoptPolicy";
+import { RemovalPolicy } from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -99,7 +100,8 @@ const forgejo = (f: Fixture) =>
       secrets: { mount: "secret", path: "services/forgejo" },
       admin,
       backup: Data.exempt("a test's Forgejo, removed with the test"),
-    });
+      // Its data and secrets are protected otherwise.
+    }).pipe(Effect.provideService(RemovalPolicy, "destroy"));
   });
 
 /** A value in curl's configuration (stdin), quoted: its backslashes and quotes escaped. */

@@ -45,8 +45,8 @@ export interface LxcAttributes {
  * needs a new guest (vmid, node, root disk storage, a smaller disk, unprivileged) fails the plan unless
  * `allowReplacement` is set.
  *
- * An existing guest is taken over only when adopted, or when it carries this resource's tag (a lost state). Removing
- * the resource keeps the guest (`retain`); `RemovalPolicy.destroy()` deletes it and its disks.
+ * An existing guest is taken over only when adopted, or when it carries this resource's tag (a lost state). A deploy
+ * that would remove it is refused (`protect`); `RemovalPolicy.destroy()` deletes it and its disks.
  */
 export interface LxcGuest extends Resource<
   "Proxmox.Lxc",
@@ -56,7 +56,7 @@ export interface LxcGuest extends Resource<
   Providers
 > {}
 
-export const LxcGuest = Resource<LxcGuest>("Proxmox.Lxc", { defaultRemovalPolicy: "retain" });
+export const LxcGuest = Resource<LxcGuest>("Proxmox.Lxc", { defaultRemovalPolicy: "protect" });
 
 const ownerTagOf = Effect.fnUntraced(function* (fqn: string) {
   const stack = yield* Stack;

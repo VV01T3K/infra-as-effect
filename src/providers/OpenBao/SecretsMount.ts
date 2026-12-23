@@ -17,7 +17,7 @@ export interface SecretsMountProps {
 
 /**
  * A secrets engine at a path. One of another type there fails the deploy: changing it would delete its secrets.
- * Removing the resource keeps the engine (`retain`); `RemovalPolicy.destroy()` disables it and deletes its secrets.
+ * A deploy that would remove it is refused (`protect`); `RemovalPolicy.destroy()` disables it and deletes its secrets.
  *
  * @example
  * ```typescript
@@ -33,7 +33,7 @@ export interface SecretsMount extends Resource<
 > {}
 
 export const SecretsMount = Resource<SecretsMount>("OpenBao.SecretsMount", {
-  defaultRemovalPolicy: "retain",
+  defaultRemovalPolicy: "protect",
 });
 
 export const SecretsMountProvider = Provider.effect(

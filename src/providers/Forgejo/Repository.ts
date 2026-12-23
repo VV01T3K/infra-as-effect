@@ -35,8 +35,9 @@ export interface RepositoryAttributes {
 }
 
 /**
- * A Git repository, owned by a user or an organization. A new one is empty. Removing the resource deletes the
- * repository with everything in it. One that exists before its first deploy is taken over only when adopted.
+ * A Git repository, owned by a user or an organization. A new one is empty. A deploy that would remove or replace it is
+ * refused (`protect`); `RemovalPolicy.destroy()` deletes it with everything in it. One that exists before its first
+ * deploy is taken over only when adopted.
  *
  * @example
  * ```typescript
@@ -51,7 +52,9 @@ export interface Repository extends Resource<
   Providers
 > {}
 
-export const Repository = Resource<Repository>("Forgejo.Repository");
+export const Repository = Resource<Repository>("Forgejo.Repository", {
+  defaultRemovalPolicy: "protect",
+});
 
 const resourceType = "Forgejo.Repository";
 

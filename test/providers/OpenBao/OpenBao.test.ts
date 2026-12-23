@@ -141,16 +141,22 @@ interface LabOptions {
   readonly userRole?: Partial<OpenBao.SshRoleProps>;
   /** Describes the AppRole method with a policy's name: unknown in the plan of the deploy that makes the policy. */
   readonly describeApprole?: boolean;
-  /** Whether removing the stack deletes the engines and CAs. @default true */
-  readonly destroyAll?: boolean;
+  /**
+   * What removing the stack does with the engines and CAs; `default`: as declared without a policy.
+   * @default "destroy"
+   */
+  readonly removal?: "destroy" | "retain" | "default";
 }
 
 /** Everything the provider manages: a kv engine, both SSH CAs and their roles, a policy, AppRole and JWT logins. */
 const lab = (options: LabOptions) =>
   Effect.gen(function* () {
     const p = options.prefix;
+    const removal = options.removal ?? "destroy";
     const kept = <A, R>(effect: Effect.Effect<A, never, R>) =>
-      options.destroyAll === false ? effect : effect.pipe(RemovalPolicy.destroy());
+      removal === "default"
+        ? effect
+        : effect.pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, removal));
     yield* kept(OpenBao.SecretsMount("kv", { path: `${p}-kv`, type: "kv-v2" }));
     const users = yield* kept(
       OpenBao.SecretsMount("ssh-user", { path: `${p}-ssh-user`, type: "ssh" }),
@@ -551,7 +557,7 @@ test.provider(
 );
 
 test.provider(
-  "a CA survives redeploys unchanged, is kept when its stack goes, and is taken over, never made again",
+  "a CA survives redeploys unchanged, no deploy removes it by itself, and one without state takes it over, never made again",
   (stack) =>
     Effect.gen(function* () {
       const { bao, issuer } = yield* fixture;
@@ -561,12 +567,17 @@ test.provider(
         { concurrency: 2 },
       );
       yield* stack.destroy();
-      const first = yield* stack.deploy(lab({ prefix: p, issuer, destroyAll: false }));
+      const first = yield* stack.deploy(lab({ prefix: p, issuer, removal: "default" }));
       const made = yield* issuers;
       expect(Arr.map(made, (keys) => keys.length)).toEqual([1, 1]);
 
       // Other changes, deployed twice: the CAs stay as they are.
-      const changed = { prefix: p, issuer, destroyAll: false, appRole: { tokenTtl: 120 } };
+      const changed = {
+        prefix: p,
+        issuer,
+        removal: "default",
+        appRole: { tokenTtl: 120 },
+      } as const;
       const second = yield* stack.deploy(lab(changed));
       const third = yield* stack.deploy(lab(changed));
       expect([second.userCa, second.hostCa, third.userCa, third.hostCa]).toEqual([
@@ -578,18 +589,23 @@ test.provider(
       const kept = yield* issuers;
       expect(kept).toEqual(made);
 
-      // The stack goes; its engines and CAs stay (removal policy retain), what trusts them keeps working.
+      // Removing the stack is refused, whole.
+      const refused: unknown = yield* Effect.flip(stack.destroy());
+      expect(refused).toBeInstanceOf(RemovalPolicy.ProtectedResource);
+
+      // The state is lost; the engines and CAs stay, what trusts them keeps working.
+      yield* stack.deploy(lab({ ...changed, removal: "retain" }));
       yield* stack.destroy();
       const after = yield* issuers;
       expect(after).toEqual(made);
 
       // A stack without state finds the CAs: someone else's until adopted, then the same keys.
       const unadopted: unknown = yield* Effect.flip(
-        stack.deploy(lab({ prefix: p, issuer, destroyAll: false })),
+        stack.deploy(lab({ prefix: p, issuer, removal: "default" })),
       );
       expect(unadopted).toBeInstanceOf(OwnedBySomeoneElse);
       const adopted = yield* stack.deploy(
-        lab({ prefix: p, issuer, destroyAll: false }).pipe(adopt(true)),
+        lab({ prefix: p, issuer, removal: "default" }).pipe(adopt(true)),
       );
       expect([adopted.userCa, adopted.hostCa]).toEqual([first.userCa, first.hostCa]);
       const still = yield* issuers;

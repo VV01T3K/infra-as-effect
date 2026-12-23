@@ -27,7 +27,7 @@ export interface SshCaAttributes {
 /**
  * The CA of an SSH engine: an ed25519 key OpenBao never lets out. Made only when the engine has none, never again: a
  * new key would become the default signer, which no machine trusts. An engine with several fails the deploy.
- * Removing the resource keeps the CA (`retain`): every machine trusts it. `RemovalPolicy.destroy()` deletes it.
+ * A deploy that would remove it is refused (`protect`): every machine trusts it. `RemovalPolicy.destroy()` deletes it.
  *
  * @example
  * ```typescript
@@ -44,7 +44,7 @@ export interface SshCa extends Resource<
   Providers
 > {}
 
-export const SshCa = Resource<SshCa>("OpenBao.SshCa", { defaultRemovalPolicy: "retain" });
+export const SshCa = Resource<SshCa>("OpenBao.SshCa", { defaultRemovalPolicy: "protect" });
 
 const Issuers = Schema.Struct({
   keys: Schema.Array(Schema.String),

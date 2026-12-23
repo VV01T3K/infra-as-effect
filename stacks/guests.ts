@@ -7,7 +7,6 @@
 import * as PveApi from "@distilled.cloud/proxmox";
 import * as Alchemy from "alchemy";
 import { adopt } from "alchemy/AdoptPolicy";
-import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -65,5 +64,5 @@ export const guestsStack = <const Name extends string>(
       // The machine outlives this stack's state, and so does a login made before: taken over, with a new token.
       const pdm = yield* PdmAccess("pdm-access").pipe(adopt(true));
       return { guests: made, pdm };
-    }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "retain")),
+    }),
   );

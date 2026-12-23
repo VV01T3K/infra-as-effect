@@ -5,6 +5,7 @@ import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as Plan from "alchemy/Plan";
+import { ProtectedResource } from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -206,9 +207,10 @@ test.provider(
         "noop",
       ]);
 
-      // However the stack goes, no network goes with it.
-      yield* stack.destroy();
-      expect(everything().networks).toEqual(after.networks);
+      // A deploy that would remove a network is refused, and changes nothing else either.
+      const refused: unknown = yield* Effect.flip(stack.destroy());
+      expect(refused).toBeInstanceOf(ProtectedResource);
+      expect(everything()).toEqual(after);
     }),
   { timeout: 30_000 },
 );

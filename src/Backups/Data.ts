@@ -62,9 +62,9 @@ export type Declared = Restic.Job | Exempt;
 const jobName = (id: string) =>
   Namespace.CurrentChain.pipe(Effect.map((chain) => Arr.join([...Arr.reverse(chain), id], "-")));
 
-/** The removal policy of data: the one the declaration runs under, `retain` when there is none. */
+/** The removal policy of data: the one the declaration runs under, `protect` when there is none. */
 export const dataPolicy = Effect.serviceOption(RemovalPolicy).pipe(
-  Effect.map(Option.getOrElse((): RemovalPolicy["Service"] => "retain")),
+  Effect.map(Option.getOrElse((): RemovalPolicy["Service"] => "protect")),
 );
 
 /** The backup job for data at `source` on `target`, or the exemption, checked. */
@@ -96,8 +96,8 @@ const declare = Effect.fnUntraced(function* (
 });
 
 /**
- * A Docker volume on `target`, with its backup or the reason it needs none. Removing it keeps the volume unless the
- * removal policy is `destroy`.
+ * A Docker volume on `target`, with its backup or the reason it needs none. A deploy that would remove or replace it is
+ * refused (`protect`), unless the removal policy says otherwise.
  *
  * @example
  * ```typescript
@@ -135,7 +135,8 @@ const statMode = Str.replace(/^0+(?=\d)/, "");
 
 /**
  * A host directory that holds data, with its owner and mode (of the directory itself), and its backup or the reason
- * it needs none. Removing it keeps the directory unless the removal policy is `destroy`.
+ * it needs none. A deploy that would remove or replace it is refused (`protect`), unless the removal policy says
+ * otherwise.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
 export const directory = (id: string, props: DirectoryProps) =>

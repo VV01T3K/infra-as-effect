@@ -4,7 +4,6 @@
 // Environment: BAO_ADDR and BAO_TOKEN (stacks/live.ts).
 import * as Alchemy from "alchemy";
 import { KeyPairProvider } from "alchemy/KeyPair";
-import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
@@ -53,6 +52,5 @@ export default Alchemy.Stack(
       },
       audience: Live.openBaoAddress,
     });
-    // The repository outlives the stack, with everything in it.
-  }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "retain"), Effect.orDie),
+  }).pipe(Effect.orDie),
 );

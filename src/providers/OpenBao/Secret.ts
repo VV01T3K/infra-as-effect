@@ -50,7 +50,8 @@ export interface GeneratedSecretAttributes {
 
 /**
  * Random values a service needs, in a kv-v2 engine. Missing values are made and written with check-and-set, so a
- * value written meanwhile is never overwritten; existing ones are kept. Removing the resource deletes every version.
+ * value written meanwhile is never overwritten; existing ones are kept. A deploy that would remove or replace it is
+ * refused (`protect`); `RemovalPolicy.destroy()` deletes every version.
  * A secret that exists before its first deploy is taken over only when adopted.
  *
  * @example
@@ -71,7 +72,9 @@ export interface GeneratedSecret extends Resource<
   Providers
 > {}
 
-export const GeneratedSecret = Resource<GeneratedSecret>("OpenBao.GeneratedSecret");
+export const GeneratedSecret = Resource<GeneratedSecret>("OpenBao.GeneratedSecret", {
+  defaultRemovalPolicy: "protect",
+});
 
 const resourceType = "OpenBao.GeneratedSecret";
 

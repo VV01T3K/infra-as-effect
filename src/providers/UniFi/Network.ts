@@ -52,7 +52,8 @@ export interface NetworkAttributes extends ObjectAttributes {
 /**
  * A network (VLAN) the router is the gateway of, with its DHCP server. One that exists before the first deploy (by
  * `name` or `id`) is taken over only when adopted. Settings the props have no field for stay as the router has them.
- * The default network is built in and never deleted.
+ * A deploy that would remove one is refused (`protect`): everything on it would be cut off. `RemovalPolicy.destroy()`
+ * deletes it; the default network is built in and never deleted.
  *
  * @example
  * ```typescript
@@ -73,7 +74,7 @@ export interface Network extends Resource<
   Providers
 > {}
 
-export const Network = Resource<Network>("UniFi.Network");
+export const Network = Resource<Network>("UniFi.Network", { defaultRemovalPolicy: "protect" });
 
 const invalid = (prop: string, reason: string) =>
   InvalidUniFiProps.make({ resourceType: "UniFi.Network", prop, reason });

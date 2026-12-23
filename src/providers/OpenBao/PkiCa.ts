@@ -30,8 +30,8 @@ export interface PkiCaAttributes {
 
 /**
  * The CA of a PKI engine: a root with a P-256 key OpenBao never lets out. Made only when the engine has none, never
- * again: nothing would trust a new one. An engine with several fails the deploy. Removing the resource keeps the CA
- * (`retain`); `RemovalPolicy.destroy()` deletes it.
+ * again: nothing would trust a new one. An engine with several fails the deploy. A deploy that would remove it is
+ * refused (`protect`); `RemovalPolicy.destroy()` deletes it.
  *
  * @example
  * ```typescript
@@ -47,7 +47,7 @@ export interface PkiCa extends Resource<
   Providers
 > {}
 
-export const PkiCa = Resource<PkiCa>("OpenBao.PkiCa", { defaultRemovalPolicy: "retain" });
+export const PkiCa = Resource<PkiCa>("OpenBao.PkiCa", { defaultRemovalPolicy: "protect" });
 
 const resourceType = "OpenBao.PkiCa";
 /** The name every CA is made under. */

@@ -88,6 +88,19 @@ record the new reason here.
   convention, from a folder on the target only root may enter (`secretFiles` in `src/Target.ts`), and the app is
   pointed at it by its `*_FILE` variable or file option. An env file doesn't count: Docker turns it into the same
   environment.
+- **Deploys run by themselves; only losing what can't be made again stops one** (2026-12-23, owner: no approval and no
+  YubiKey for each change). Alchemy's removal policy `protect` is the default of guests, OpenBao's engines, CAs and
+  made secrets, Git repositories, the router's networks, and data (`Data.volume`, `Data.directory`). A plan that would
+  delete or replace one is refused whole, before anything changes, also one started by hand. Everything else, which
+  the code makes again, is replaced and removed freely; so are restarts of guests and services.
+  - On purpose, it takes two merges: the first puts `RemovalPolicy.destroy()` (or `retain()`, to leave it where it is)
+    on it, the second makes the change.
+  - The live stacks set no policy of their own. A stack-wide `retain`, which three had, also keeps the old container
+    of every replaced one: running beside the new one, on the same data (found 2026-12-23,
+    `test/Backups/Protection.test.ts`).
+  - A new kind that holds what can't be made again sets `defaultRemovalPolicy: "protect"`.
+  - Rejected: a checker of our own between plan and apply, with a flag to allow a change (Alchemy has this, and holds
+    whoever starts the deploy to it).
 - **The deploy runner takes jobs from any branch of its repository** (2026-12-05, owner; as infra-as-script's of
   2026-11-18). Forgejo can't limit a runner to a branch. OpenBao enforces the split: the deploy role allows only
   `refs/heads/main` from the deploy runner's address, so a job on another branch is refused (400) and one on the

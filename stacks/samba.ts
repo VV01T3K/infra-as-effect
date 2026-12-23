@@ -4,7 +4,7 @@
 // Environment: BAO_ADDR and BAO_TOKEN (stacks/live.ts). In OpenBao's kv/services/samba, put there by the owner:
 // `wojtekPassword`.
 import * as Alchemy from "alchemy";
-import * as RemovalPolicy from "alchemy/RemovalPolicy";
+import { adopt } from "alchemy/AdoptPolicy";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Data from "../src/Backups/Data.ts";
@@ -30,6 +30,6 @@ export default Alchemy.Stack(
         "on tank, the pool that holds the backups: a copy there protects nothing; ZFS snapshots cover mistakes",
       ),
     });
-    // The folders are the owner's files: there before this stack, and after it.
-  }).pipe(Effect.provideService(RemovalPolicy.RemovalPolicy, "retain"), Effect.orDie),
+    // The share folders are the owner's files, there before this stack: taken over.
+  }).pipe(adopt(true), Effect.orDie),
 );

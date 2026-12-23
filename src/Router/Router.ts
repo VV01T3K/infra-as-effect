@@ -1,5 +1,4 @@
 import * as Namespace from "alchemy/Namespace";
-import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -77,8 +76,8 @@ export interface RouterProps<NetworkName extends string, ZoneName extends string
 /**
  * The router: its networks with DHCP, firewall zones and policies, switch ports and fixed addresses. Everything else
  * names a network or a zone by its key here, so a port on a network that isn't declared doesn't compile. Objects the
- * router already has are taken over only when adopted (the router is never built from nothing). A network no longer
- * declared stays on the router, with whatever is on it, until it is deleted there by hand; the rest goes.
+ * router already has are taken over only when adopted (the router is never built from nothing). A deploy that
+ * would remove a network is refused.
  *
  * @example
  * ```typescript
@@ -114,10 +113,7 @@ export const Router = <const NetworkName extends string, const ZoneName extends 
       const madeNetworks = yield* Effect.forEach(
         declaredNetworks,
         ([key, network]) =>
-          UniFi.Network(`network-${key}`, network).pipe(
-            RemovalPolicy.retain(),
-            Effect.map((made) => [key, made] as const),
-          ),
+          UniFi.Network(`network-${key}`, network).pipe(Effect.map((made) => [key, made] as const)),
         { concurrency: "unbounded" },
       );
       const networks = new Map(madeNetworks);

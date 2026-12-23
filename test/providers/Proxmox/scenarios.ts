@@ -466,7 +466,7 @@ export const scenarios = ({
 
   provider(
     "retain",
-    "removing a guest from the stack keeps it",
+    "a deploy that would remove a guest is refused, and leaves it running",
     (stack) =>
       Effect.gen(function* () {
         const env = yield* environment;
@@ -474,12 +474,15 @@ export const scenarios = ({
         yield* stack.destroy();
         yield* stack.deploy(Proxmox.Lxc("guest", props(env, vmid)));
         const before = yield* observed(env, vmid);
-        const removal = yield* stack.plan(Effect.void);
-        expect(actions(removal)).toEqual({ guest: "orphaned", "guest-restart": "delete" });
-        yield* stack.deploy(Effect.void).pipe(Effect.asVoid);
+        const refused: unknown = yield* Effect.flip(stack.deploy(Effect.void));
+        expect(refused).toBeInstanceOf(RemovalPolicy.ProtectedResource);
         const after = yield* observed(env, vmid);
         expect(after.pid).toBe(before.pid);
-        yield* destroyOutside(env, vmid);
+        // On purpose, it takes two deploys: one that lifts the protection, one that removes.
+        yield* stack.deploy(Proxmox.Lxc("guest", props(env, vmid)).pipe(RemovalPolicy.destroy()));
+        yield* stack.destroy();
+        const gone = yield* exists(env, vmid);
+        expect(gone).toBe(false);
       }),
     { timeout },
   );

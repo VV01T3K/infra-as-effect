@@ -28,7 +28,7 @@ its `docs/state.md` says what really runs, its `docs/decisions.md` why. Until cu
   IDs and take over the addresses; the old ones are backed up (vzdump) and stopped, not destroyed, so rolling back is
   stopping the new and starting the old. Old guests are destroyed one by one after the owner's yes (rule 7).
 - **CI and agents deploy** (owner, 2026-12-03): no step needs the owner's laptop or YubiKey. Agents get short-lived
-  OpenBao credentials; the guardrails (plan policy, approval for destructive or unusual changes) are what make that
+  OpenBao credentials; the guardrails (protected kinds, docs/decisions.md) are what make that
   safe.
 
 ## What goes away, and why
@@ -41,7 +41,7 @@ These exist only because of the current tools:
 | `require-main.sh`, "commit the encrypted files after the run" | Nothing in Git changes during a run |
 | `inventory/hosts.yml` + Jinja | Typed `src/Inventory.ts` |
 | Python in guests, Ansible's `pct exec` connection | Host provider over SSH |
-| `ops/scripts/ci-apply.sh` allow-list, typing `destroy <n>` | A typed plan policy: resource kinds that are never replaced or destroyed without an explicit flag |
+| `ops/scripts/ci-apply.sh` allow-list, typing `destroy <n>` | What can't be made again is protected by its kind: a deploy that would replace or destroy it is refused (docs/decisions.md) |
 | ansible-lint, OpenTofu formatting, rendering templates with fake secrets | `tsc` and tests against the dev stage |
 | Arcane | Each app's own stack, onto the Platform ("Public apps") |
 
@@ -123,8 +123,8 @@ Set by Traefik and CrowdSec (phase 3), for every later component:
 - Data (rule 7): a component makes a volume or a data directory only through `Data` (`src/Backups/Data.ts`), whose
   `backup` prop is required: `Data.backedUp` (a nightly restic job, with a dump first where the data isn't
   consistent while in use) or `Data.exempt(reason)`. Declaring data without deciding doesn't compile; oxlint forbids
-  `Docker.Volume` elsewhere in the lab units. Data is kept when its declaration goes, unless the removal policy says
-  `destroy`.
+  `Docker.Volume` elsewhere in the lab units. A deploy that would remove or replace data is refused, unless the removal
+  policy says otherwise.
 - Backups (`src/Backups/Restic.ts`): one restic repository on the storage machine, written over SFTP by an
   account jailed in it that takes only the writers' keys; each writer pins the storage machine's host key. A job is a
   script in `/etc/periodic/daily` that crond runs; retention 7 daily, 4 weekly, 6 monthly; a failure runs the client's

@@ -7,6 +7,7 @@ import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import { DestroyError } from "alchemy/Apply";
 import * as Output from "alchemy/Output";
 import * as Plan from "alchemy/Plan";
+import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import { renamedFrom } from "alchemy/Rename";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
@@ -62,10 +63,14 @@ const client = (mac: string, name: string): ClientSpec => ({
   networkId: undefined,
 });
 
+/** A network the scenarios may remove, which a deploy refuses by default. */
+const madeNetwork = (id: string, props: UniFi.NetworkProps) =>
+  UniFi.Network(id, props).pipe(RemovalPolicy.destroy());
+
 /** A network with DHCP in a zone of its own, two policies, and a fixed address. */
 const lab = (options: { readonly dhcpStop?: string } = {}) =>
   Effect.gen(function* () {
-    const infra = yield* UniFi.Network("infra", {
+    const infra = yield* madeNetwork("infra", {
       name: "Infra",
       vlan: 20,
       address: "10.20.0.1/24",
@@ -105,7 +110,7 @@ const lab = (options: { readonly dhcpStop?: string } = {}) =>
 
 /** A network the scenario deletes behind the stack's back. */
 const vanishing = (allowReplacement?: boolean) =>
-  UniFi.Network("lab", {
+  madeNetwork("lab", {
     name: "Vanishing",
     vlan: 63,
     address: "10.63.0.1/24",
@@ -114,7 +119,7 @@ const vanishing = (allowReplacement?: boolean) =>
 
 /** A network taken over by `id`. */
 const otherNetwork = (id: string) =>
-  UniFi.Network("other", {
+  madeNetwork("other", {
     id,
     name: "Other",
     vlan: 64,
@@ -125,7 +130,7 @@ const otherNetwork = (id: string) =>
 /** A network the router renames behind the stack's back, and a fixed address on it, found by its name. */
 const renamed = (name: string, mac = "aa:bb:cc:00:00:65", allowReplacement?: boolean) =>
   Effect.gen(function* () {
-    const net = yield* UniFi.Network("renamed", { name, vlan: 65, address: "10.65.0.1/24" });
+    const net = yield* madeNetwork("renamed", { name, vlan: 65, address: "10.65.0.1/24" });
     yield* UniFi.FixedClient("scanner", {
       mac,
       name: "scanner",
@@ -183,7 +188,7 @@ const switchPorts = (
   } = {},
 ) =>
   Effect.gen(function* () {
-    const net = yield* UniFi.Network("ports-net", {
+    const net = yield* madeNetwork("ports-net", {
       name: "Ports",
       vlan: 45,
       address: "10.45.0.1/24",
@@ -196,13 +201,12 @@ const switchPorts = (
     });
     const deskNetwork =
       options.deskOnNew === true
-        ? (yield* UniFi.Network("desk-net", { name: "Desk", vlan: 46, address: "10.46.0.1/24" }))
-            .name
+        ? (yield* madeNetwork("desk-net", { name: "Desk", vlan: 46, address: "10.46.0.1/24" })).name
         : "Default";
     const deskIndex =
       options.deskIndexFromVlan === undefined
         ? (options.missing?.index ?? options.deskIndex ?? 4)
-        : (yield* UniFi.Network("index-net", {
+        : (yield* madeNetwork("index-net", {
             name: "Index",
             vlan: options.deskIndexFromVlan,
             address: `10.${options.deskIndexFromVlan}.0.1/24`,
@@ -333,14 +337,14 @@ export const scenarios = ({
         const phone = value(router.clients.create(client("aa:bb:cc:00:00:40", "")));
 
         const declared = Effect.gen(function* () {
-          const net = yield* UniFi.Network("personal", {
+          const net = yield* madeNetwork("personal", {
             name: "Personal",
             vlan: 40,
             address: "10.40.0.1/24",
             dhcp: { start: "10.40.0.100", stop: "10.40.0.200" },
           });
           // Found by its id: the name it gets here is a rename.
-          yield* UniFi.Network("guests", {
+          yield* madeNetwork("guests", {
             id: legacy.id,
             name: "Guests",
             vlan: 41,
@@ -446,7 +450,7 @@ export const scenarios = ({
         // The object meant to be taken over is not there: nothing is made in its place.
         const missing: unknown = yield* Effect.flip(
           stack.plan(
-            UniFi.Network("adopted", {
+            madeNetwork("adopted", {
               id: "no-such-network",
               name: "Adopted",
               vlan: 62,
@@ -459,7 +463,7 @@ export const scenarios = ({
 
         // Taken over by its id, then deleted by hand: a new network can't be the one the id names.
         const existing = value(router.networks.create(network("Adopted", 62)));
-        const byId = UniFi.Network("adopted", {
+        const byId = madeNetwork("adopted", {
           id: existing.id,
           name: "Adopted",
           vlan: 62,
@@ -506,7 +510,7 @@ export const scenarios = ({
       Effect.gen(function* () {
         const router = yield* fake;
         yield* stack.destroy();
-        const declared = UniFi.Network("lab", { name: "Lab", vlan: 60, address: "10.60.0.1/24" });
+        const declared = madeNetwork("lab", { name: "Lab", vlan: 60, address: "10.60.0.1/24" });
         const deployed = yield* stack.deploy(declared);
 
         router.deny("networks");
@@ -546,7 +550,7 @@ export const scenarios = ({
       Effect.gen(function* () {
         const router = yield* fake;
         yield* stack.destroy();
-        const clash = UniFi.Network("clash", { name: "Clash", vlan: 1, address: "10.70.0.1/24" });
+        const clash = madeNetwork("clash", { name: "Clash", vlan: 1, address: "10.70.0.1/24" });
         const refused: unknown = yield* Effect.flip(stack.deploy(clash));
         expect(refused).toBeInstanceOf(UniFi.RouterConflict);
         expect(networkNamed(router, "Clash")).toBeUndefined();
