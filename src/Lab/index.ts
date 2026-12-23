@@ -6,6 +6,7 @@ export * from "./Dns.ts";
 export * from "./Forgejo.ts";
 export * from "./Guests.ts";
 export * from "./Logins.ts";
+export * from "./MachineFirewall.ts";
 export * from "./MachineToken.ts";
 export * from "./MachineTrust.ts";
 export * from "./Pdm.ts";

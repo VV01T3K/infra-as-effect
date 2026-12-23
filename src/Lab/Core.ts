@@ -1,3 +1,4 @@
+import * as Output from "alchemy/Output";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
@@ -10,11 +11,12 @@ import * as Restic from "../Backups/Restic.ts";
 import * as Guests from "../Guests/index.ts";
 import * as Secrets from "../Secrets/index.ts";
 import type { Target } from "../Target.ts";
+import { MachineFirewallRule } from "./MachineFirewall.ts";
 
 export interface CoreProps<Writer extends string> {
   /** The machine with `tank`, which holds the backups: its SSH name, address and host key. */
   readonly storage: { readonly host: string; readonly address: string; readonly hostKey: string };
-  /** The Docker guests with data, each with its SSH destination: each gets a restic client. */
+  /** The Docker guests with data, each by its address, which is also its SSH destination: each gets a restic client. */
   readonly writers: Readonly<Record<Writer, string>>;
   /** The guest OpenBao runs on, its address for clients, and a port to publish it on, where Traefik isn't in front. */
   readonly openbao: {
@@ -74,8 +76,20 @@ export const Core = <const Writer extends string>(props: CoreProps<Writer>) =>
         alert,
       });
     });
-    // OpenBao's client makes the repository; the others open it after.
-    const first = yield* client(own, repository);
+    const letIn = yield* MachineFirewallRule("backups-firewall", {
+      host: storage.host,
+      name: "backups",
+      sources: Arr.map(Arr.prepend(others, own), ({ name }) => props.writers[name]),
+      port: repository.port,
+    });
+    // OpenBao's client makes the repository, once the machine lets it in; the others open it after.
+    const first = yield* client(own, {
+      ...repository,
+      address: Output.map(
+        Output.all(letIn.host, Output.asOutput(repository.address)),
+        ([, address]) => address,
+      ),
+    });
     const rest = yield* Effect.forEach(
       others,
       (other) =>
