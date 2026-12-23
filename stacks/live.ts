@@ -6,6 +6,7 @@
 // (`state`).
 import { fileURLToPath } from "node:url";
 import { DockerEnvironment } from "@alchemy.run/docker/Docker";
+import { ProcessEnv } from "alchemy/Secrets";
 import { Stage } from "alchemy/Stage";
 import { State } from "alchemy/State";
 import * as Arr from "effect/Array";
@@ -18,7 +19,7 @@ import { AccessOutput } from "../src/Lab/Access.ts";
 import { CoreOutput } from "../src/Lab/Core.ts";
 import * as Live from "../src/Lab/Live.ts";
 import { logins, openBao, type Reach } from "../src/Lab/Logins.ts";
-import { readSecret } from "../src/Lab/Secret.ts";
+import { secretConfig } from "../src/Lab/Secret.ts";
 import { state } from "../src/Platform/Contract.ts";
 import { OpenBaoClient } from "../src/providers/OpenBao/Client.ts";
 import { providers } from "../src/providers/OpenBao/Providers.ts";
@@ -45,12 +46,16 @@ export const openBaoClient = OpenBaoClient.layer.pipe(
   Layer.provide([openBao, FetchHttpClient.layer]),
 );
 
-/** `readSecret` in a stack: read in the plan, so a missing one fails it. */
+/**
+ * A stack's `secrets`: its environment, and the values of `keys` in OpenBao's secret `path`, each read in the stack with
+ * `Config.Redacted("<key>")`.
+ */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- as `readSecret`.
-export const secret = <const Key extends string>(path: string, keys: ReadonlyArray<Key>) =>
-  // A stack's own effect: nothing above it has the client.
-  // oxlint-disable-next-line effecttsgo/strict-effect-provide
-  readSecret(path, keys).pipe(Effect.provide(openBaoClient));
+export const secrets = (path: string, keys: ReadonlyArray<string>) => [
+  // First, for the login to OpenBao; a variable that has a secret's name doesn't replace it.
+  ProcessEnv(),
+  secretConfig(path, keys).pipe(Layer.provide(openBaoClient)),
+];
 
 /** The Docker CLI's settings, apart from the owner's: the contexts the stacks make are in them. */
 export const dockerConfig = Layer.succeed(DockerEnvironment, {

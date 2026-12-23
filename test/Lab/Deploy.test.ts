@@ -4,9 +4,12 @@ import { expect } from "bun:test";
 import * as Test from "@alchemy.run/test/Bun";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import * as Stream from "effect/Stream";
 import * as Lab from "../../src/Lab/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import { makeIssuer } from "../fixtures/Issuer.ts";
@@ -129,4 +132,53 @@ test(
     const nothing = yield* login(stage.address, {}).pipe(Effect.flip);
     expect(nothing).toBeInstanceOf(Lab.NoDeployLogin);
   }).pipe(Effect.scoped),
+);
+
+test(
+  "a stack has its secrets from OpenBao, and doesn't deploy without one",
+  Effect.gen(function* () {
+    const { stage } = yield* fixture;
+    const fs = yield* FileSystem.FileSystem;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-secrets-test-" });
+    const root = `${import.meta.dir}/../..`;
+    const deploy = Effect.fnUntraced(function* (keys: string) {
+      const child = yield* ChildProcess.make(
+        process.execPath,
+        [
+          `${root}/node_modules/alchemy/bin/cli.js`,
+          "deploy",
+          `${import.meta.dir}/fixtures/stack.ts`,
+          "--yes",
+        ],
+        {
+          cwd: directory,
+          env: {
+            BAO_ADDR: stage.address,
+            BAO_TOKEN: Redacted.value(stage.deployToken),
+            FIXTURE_KEYS: keys,
+            // Not the one it gets.
+            key: "from the environment",
+            ALCHEMY_TELEMETRY_DISABLED: "1",
+          },
+          extendEnv: true,
+        },
+      );
+      const [output, exitCode] = yield* Effect.all(
+        [child.all.pipe(Stream.decodeText(), Stream.mkString), child.exitCode],
+        { concurrency: "unbounded" },
+      );
+      return { output, exitCode: Number(exitCode) };
+    }, Effect.scoped);
+
+    const deployed = yield* deploy("key");
+    expect(deployed.output).toContain("5 characters");
+    expect(deployed.exitCode).toBe(0);
+
+    const refused = yield* deploy("key,other");
+    expect(refused.output).toContain(
+      "OpenBao's kv/services/other has no other: put it there first",
+    );
+    expect(refused.exitCode).not.toBe(0);
+  }).pipe(Effect.scoped),
+  { timeout: 60_000 },
 );

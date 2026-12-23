@@ -4,6 +4,7 @@
 // `accountId`; `apiToken`, a token for Cloudflare Tunnel (edit) and wsiwiec.com's DNS (edit) and zone (read); and
 // `dnsToken`, a token for wsiwiec.com's DNS (edit) alone, which Traefik keeps on zoltan.
 import * as Alchemy from "alchemy";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Guests from "../src/Guests/index.ts";
@@ -19,7 +20,7 @@ import {
   liveLogins,
   openBaoClient,
   openBaoProviders,
-  secret,
+  secrets,
   state,
 } from "./live.ts";
 
@@ -35,17 +36,18 @@ export default Alchemy.Stack(
       ),
     ).pipe(Layer.provide([liveLogins, dockerConfig]), Layer.orDie),
     state,
+    secrets: secrets("services/cloudflare", ["dnsToken"]),
   },
   Effect.gen(function* () {
     const { core, access } = yield* base;
-    const cloudflare = yield* secret("services/cloudflare", ["dnsToken"]);
+    const dnsToken = yield* Config.Redacted("dnsToken");
     return yield* LabProxy("proxy", {
       target: yield* Guests.target("zoltan-engine", guests.zoltan.address),
       inventory: Live.inventory(access.certificates.ca),
       access,
       acme: {
         server: "https://acme-v02.api.letsencrypt.org/directory",
-        dns: { provider: "cloudflare", apiToken: cloudflare("dnsToken") },
+        dns: { provider: "cloudflare", apiToken: dnsToken },
       },
       networks: [core.openbao.network],
       edge: Live.edge,

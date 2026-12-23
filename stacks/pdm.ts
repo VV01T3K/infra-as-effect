@@ -4,13 +4,14 @@
 // Environment: BAO_ADDR and BAO_TOKEN (stacks/live.ts). In OpenBao's kv/services/pdm, put there by the owner:
 // `rootPasswordHash`, root's password for the web UI as `openssl passwd -6` prints it.
 import * as Alchemy from "alchemy";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Live from "../src/Lab/Live.ts";
 import { apiFingerprint, GuestsOutput, LabPdm } from "../src/Lab/Pdm.ts";
 import * as Host from "../src/providers/Host/index.ts";
 import * as PdmProvider from "../src/providers/Pdm/index.ts";
-import { base, guests, liveLogins, openBaoProviders, outputOf, secret, state } from "./live.ts";
+import { base, guests, liveLogins, openBaoProviders, outputOf, secrets, state } from "./live.ts";
 
 /** How PDM reaches `machine`: the certificate its API shows now, and the login its guests stack made. */
 const machine = (name: Live.Machine) =>
@@ -30,10 +31,11 @@ export default Alchemy.Stack(
       Layer.provide(liveLogins),
     ),
     state,
+    secrets: secrets("services/pdm", ["rootPasswordHash"]),
   },
   Effect.gen(function* () {
     const { access } = yield* base;
-    const pdm = yield* secret("services/pdm", ["rootPasswordHash"]);
+    const rootPasswordHash = yield* Config.Redacted("rootPasswordHash");
     const machines = yield* Effect.all(
       { torus: machine("torus"), kestrel: machine("kestrel") },
       { concurrency: 1 },
@@ -43,7 +45,7 @@ export default Alchemy.Stack(
       address: guests.pdm.address,
       serverName: Live.serviceNames.pdm,
       access,
-      rootPasswordHash: pdm("rootPasswordHash"),
+      rootPasswordHash,
       machines,
     });
   }).pipe(Effect.orDie),

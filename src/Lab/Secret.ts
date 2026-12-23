@@ -1,5 +1,7 @@
 import * as Arr from "effect/Array";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { OpenBaoClient } from "../providers/OpenBao/Client.ts";
@@ -30,3 +32,20 @@ export const readSecret = <const Key extends string>(path: string, keys: Readonl
     }
     return (key: Key) => Redacted.make(data[key] ?? "");
   });
+
+/**
+ * An entry of a stack's `secrets`: `readSecret`'s values as `Config`, each by its key, before what the entries above it
+ * have. Read before the plan, so a missing one fails it.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- as `readSecret`.
+export const secretConfig = (path: string, keys: ReadonlyArray<string>) =>
+  ConfigProvider.layerAdd(
+    readSecret(path, keys).pipe(
+      Effect.map((value) =>
+        ConfigProvider.fromEnv({
+          env: Record.fromIterableWith(keys, (key) => [key, Redacted.value(value(key))]),
+        }),
+      ),
+    ),
+    { asPrimary: true },
+  );
