@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test";
 import { DockerLive } from "@alchemy.run/docker/Docker";
 import * as Test from "@alchemy.run/test/Bun";
+import { noopSession } from "alchemy/Report";
 import { Stack } from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -119,6 +120,28 @@ fi`);
   );
 });
 
+/** The provider with `env` as its process environment. */
+const providerWith = (env: Readonly<Record<string, string>>) =>
+  LoadedImageProvider.pipe(
+    Layer.provide(DockerLive),
+    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
+    Layer.build,
+    Effect.flatMap((services) => Effect.provideContext(LoadedImage.Provider, services)),
+  );
+
+/** The stack a resource is named in. */
+const inStack = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.provideService(Stack, {
+      name: "loaded-image-test",
+      stage: "test",
+      resources: {},
+      bindings: {},
+      actions: {},
+    }),
+    Effect.provideService(Stage, "test"),
+  );
+
 describe("LoadedImageProvider", () => {
   test(
     "plans from digests and files, without asking this computer's Docker",
@@ -135,12 +158,7 @@ else
   echo "unexpected args: $*" >&2
   exit 9
 fi`);
-      const services = yield* LoadedImageProvider.pipe(
-        Layer.provide(DockerLive),
-        Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({ DOCKER_BIN: bin }))),
-        Layer.build,
-      );
-      const provider = yield* Effect.provideContext(LoadedImage.Provider, services);
+      const provider = yield* providerWith({ DOCKER_BIN: bin });
       const plan = (source: string, image: LoadedImageProps["image"]) =>
         Effect.fromNullishOr(
           provider.diff?.({
@@ -168,15 +186,55 @@ fi`);
         { concurrency: 1 },
       );
       expect(planned).toEqual({ same: "noop", newDigest: "replace", newFiles: "replace" });
-    }).pipe(
-      Effect.provideService(Stack, {
-        name: "loaded-image-test",
-        stage: "test",
-        resources: {},
-        bindings: {},
-        actions: {},
-      }),
-      Effect.provideService(Stage, "test"),
-    ),
+    }).pipe(inStack),
+  );
+
+  test(
+    "removes what it pulled into an engine DOCKER_HOST names, once every copy of it is made, and keeps it in its own",
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const ref = "docker.io/library/app:1@sha256:abc";
+      const runs = Effect.fnUntraced(function* (env: Readonly<Record<string, string>>) {
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-image-" });
+        const pulled = path.join(directory, "pulled");
+        const log = path.join(directory, "log");
+        const bin = yield* fakeDocker(`
+case "$*" in
+  "--context default image inspect ${ref}")
+    if [ -e ${pulled} ]; then echo '[{"Id":"sha256:abc"}]'; else echo "Error: No such image: ${ref}" >&2; exit 1; fi ;;
+  "--context default pull ${ref}" | "--context default image pull ${ref}") touch ${pulled}; echo pull >> ${log} ;;
+  "--context default save sha256:abc") [ -e ${pulled} ] && sleep 0.2 && echo archive ;;
+  "--context guest"*" load") cat > /dev/null; echo "Loaded image ID: sha256:abc"; echo load >> ${log} ;;
+  "--context default image rm ${ref}") rm ${pulled}; echo remove >> ${log} ;;
+  "--context guest"*" image inspect "*) echo "Error: No such image" >&2; exit 1 ;;
+  "--context guest"*" tag "*) ;;
+  *) echo "unexpected args: $*" >&2; exit 9 ;;
+esac`);
+        const provider = yield* providerWith({ DOCKER_BIN: bin, ...env });
+        yield* Effect.forEach(
+          ["guest1", "guest2"],
+          (context) =>
+            provider.reconcile({
+              id: context,
+              fqn: context,
+              instanceId: context,
+              news: { image: { name: "docker.io/library/app", tag: "1@sha256:abc" }, context },
+              olds: undefined,
+              output: undefined,
+              session: noopSession,
+              bindings: [],
+            }),
+          { concurrency: 2, discard: true },
+        );
+        const logged = yield* fs.readFileString(log);
+        return Str.split(Str.trim(logged), "\n");
+      }, Effect.scoped);
+
+      const borrowed = yield* runs({ DOCKER_HOST: "ssh://root@guest" });
+      expect(borrowed).toEqual(["pull", "load", "load", "remove"]);
+      const own = yield* runs({});
+      expect(own).toEqual(["pull", "load", "load"]);
+    }).pipe(inStack),
   );
 });

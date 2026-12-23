@@ -140,7 +140,7 @@ const target = (guest: Dev.Guest, id: string) =>
   );
 
 /** Forgejo, its setup, both runners and CI's login. */
-const lab = (f: Fixture) =>
+const lab = (f: Fixture, alerts = "https://chat.example.test/1") =>
   Effect.gen(function* () {
     const forgejoTarget = yield* target(f.forgejoGuest, "engine-forgejo");
     const checkTarget = yield* target(f.checkGuest, "engine-check");
@@ -180,6 +180,14 @@ const lab = (f: Fixture) =>
       username: bot.username,
       name: "push",
       scopes: ["write:repository", "read:user"],
+    });
+
+    const webhook = yield* Forgejo.Webhook("failed-runs", {
+      forgejo: connection,
+      owner: repository.owner,
+      repository: repository.name,
+      url: Redacted.make(alerts),
+      events: ["action_run_failure"],
     });
 
     const forgejoRef = { connection, url: forgejo.url, ca: forgejo.ca };
@@ -230,6 +238,7 @@ const lab = (f: Fixture) =>
       connection,
       password: connection.pipe(Output.map((c) => c.password)),
       token: token.token,
+      webhook: webhook.id,
       canary: deploySecret.values,
       forgejoSecrets: f.tls.key,
       checkRunner: check.registration.uuid,
@@ -314,6 +323,16 @@ const Run = Schema.Struct({
 });
 const Runs = Schema.Struct({ workflow_runs: Schema.Array(Run) });
 const Jobs = Schema.Array(Schema.Struct({ id: Schema.Int }));
+
+const Webhooks = Schema.Array(
+  Schema.Struct({
+    id: Schema.Int,
+    type: Schema.String,
+    active: Schema.Boolean,
+    url: Schema.String,
+    events: Schema.Array(Schema.String),
+  }),
+);
 
 /** What a job printed and its runner logged, without the step's script, which the log repeats. */
 const printed = (log: string) =>
@@ -574,6 +593,30 @@ test.provider(
       // Nothing changed: the second plan is empty.
       const again = yield* stack.plan(lab(f));
       expect(changes(again)).toEqual({});
+
+      // The webhook changes in place, and one changed by hand is put back.
+      const hooks = `repos/${owner}/${repositoryName}/hooks`;
+      const webhooks = api(f, asAdmin(password), hooks).pipe(
+        Effect.flatMap(parseJson),
+        Effect.flatMap(Schema.decodeUnknownEffect(Webhooks)),
+      );
+      const moved = "https://chat.example.test/2";
+      yield* stack.deploy(lab(f, moved));
+      const slack = { id: deployed.webhook, type: "slack", active: true, url: moved };
+      const changed = yield* webhooks;
+      expect(changed).toEqual([{ ...slack, events: ["action_run_failure"] }]);
+      yield* api(
+        f,
+        `${asAdmin(password)}\nrequest = "PATCH"\nheader = "Content-Type: application/json"\ndata = "{\\"events\\":[\\"push\\"],\\"active\\":true}"`,
+        `${hooks}/${deployed.webhook}`,
+      );
+      const byHandPlan = yield* stack.plan(lab(f, moved));
+      expect(changes(byHandPlan)).toEqual({ "failed-runs": "update" });
+      yield* stack.deploy(lab(f));
+      const putBack = yield* webhooks;
+      expect(putBack).toEqual([
+        { ...slack, url: "https://chat.example.test/1", events: ["action_run_failure"] },
+      ]);
 
       // The token works: as the bot over the API, and for Git, where the bot pushes as a collaborator.
       const me = yield* api(

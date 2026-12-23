@@ -9,6 +9,7 @@ import { Instance, InstanceProvider } from "./Instance.ts";
 import { Repository, RepositoryProvider } from "./Repository.ts";
 import { Runner, RunnerProvider } from "./Runner.ts";
 import { User, UserProvider } from "./User.ts";
+import { Webhook, WebhookProvider } from "./Webhook.ts";
 
 export class Providers extends Provider.ProviderCollection<Providers>()("Forgejo") {}
 
@@ -16,7 +17,7 @@ export class Providers extends Provider.ProviderCollection<Providers>()("Forgejo
 export const providers = () =>
   Layer.effect(
     Providers,
-    Provider.collection([Instance, User, Repository, Collaborator, AccessToken, Runner]),
+    Provider.collection([Instance, User, Repository, Collaborator, AccessToken, Runner, Webhook]),
   ).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -26,6 +27,7 @@ export const providers = () =>
         CollaboratorProvider,
         AccessTokenProvider,
         RunnerProvider,
+        WebhookProvider,
       ),
     ),
     Layer.provide(FetchHttpClient.layer),

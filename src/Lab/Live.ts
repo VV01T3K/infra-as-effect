@@ -493,17 +493,24 @@ export const ingress = {
   proxy: "172.31.255.3",
 } as const;
 
-/** Node, which most actions need, on Debian without build libraries. */
-const jobImage: PinnedImage = {
-  name: "docker.io/library/node",
-  tag: "24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6",
-};
+const jobImages = {
+  /** Node, which most actions need, on Debian without build libraries. */
+  checks: {
+    name: "docker.io/library/node",
+    tag: "24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6",
+  },
+  /** Bun on Alpine: a deploy job adds the few packages it needs. */
+  deploys: {
+    name: "docker.io/oven/bun",
+    tag: "1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645",
+  },
+} as const satisfies Record<string, PinnedImage>;
 
 /** Forgejo's administrator for the deploys, the lab's repository, and what CI's jobs run in. */
 export const forgejo = {
   admin: { username: "infra", email: `infra@${domains.lan}` },
   repository: { owner: "voitech", name: "infra-as-effect", description: "The lab's code" },
-  jobImage,
+  jobImages,
 } as const;
 
 /** interloper on the tailnet: its tag, and the networks it leads to (the personal one, the machines', the guests'). */

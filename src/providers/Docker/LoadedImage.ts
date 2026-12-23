@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as RcMap from "effect/RcMap";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
@@ -228,6 +229,23 @@ export const LoadedImageProvider = Provider.effect(
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
       );
 
+    // An engine `DOCKER_HOST` names is borrowed (CI's): what is pulled there for a copy goes again, or it would fill up.
+    const borrowed = yield* Config.String("DOCKER_HOST").pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+    /** The ids of upstream images here, each pulled unless it is here already. Shared, so none goes during a copy. */
+    const pulled = yield* RcMap.make({
+      lookup: Effect.fnUntraced(function* (ref: string) {
+        const here = yield* idOf(ref, local);
+        if (here !== undefined) return here;
+        yield* Effect.acquireRelease(docker.image.pull(ref, undefined, local), () =>
+          borrowed ? docker.image.remove(ref, false, local).pipe(Effect.orDie) : Effect.void,
+        );
+        return (yield* docker.image.inspect(ref, local)).Id;
+      }),
+    });
+
     /** Pulls or builds the image here, unless it is here already; its id, for the enclosing scope. */
     const fetch = Effect.fnUntraced(function* (image: LoadedImageProps["image"], imageRef: string) {
       if ("build" in image) {
@@ -248,11 +266,7 @@ export const LoadedImageProvider = Provider.effect(
         );
         return (yield* docker.image.inspect(tag, local)).Id;
       }
-      const ref = refOf(image);
-      const here = yield* idOf(ref, local);
-      if (here !== undefined) return here;
-      yield* docker.image.pull(ref, undefined, local);
-      return (yield* docker.image.inspect(ref, local)).Id;
+      return yield* RcMap.get(pulled, refOf(image));
     });
 
     /** Copies `image` into `context` and names it `imageRef` there; returns its id there. */

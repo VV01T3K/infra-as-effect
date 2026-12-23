@@ -19,8 +19,8 @@ record the new reason here.
   passphrase, and the router's login. The owner gives them to that run; everything else is in OpenBao.
   Losing the password manager and zoltan together loses the backups too, so a printed copy is advised.
 - **An everyday deploy needs only a login to OpenBao** (2026-12-23; `bun stacks/deploy.ts`). No YubiKey and nothing
-  pasted in: CI logs in with its job's own token (role `ci-deploy`: this repository's `main`, on the deploy runner, one
-  hour), and OpenBao signs the SSH logins. Each run makes its own token for a Proxmox machine's API over SSH and removes
+  pasted in: CI logs in with its job's own token (role `ci-deploy`: this repository's `main`, on the guest `deploy`,
+  one hour), and OpenBao signs the SSH logins. Each run makes its own token for a Proxmox machine's API over SSH and removes
   it. The state's passphrase, restic's password and the seal key come from `kv/services/deploy`, where
   the bootstrap run saves them at its end. That gives a deploy nothing new: it is root on zoltan already, where the seal
   key and OpenBao's data are. It doesn't replace the password manager either: a build from nothing has no OpenBao to
@@ -116,9 +116,22 @@ record the new reason here.
     sees those, as our own providers compare every setting with the real one.
   - The lab drill fails if a fresh build counts as changed, or a change by hand doesn't.
   - Neither sees what no stack makes: a container or a file added by hand.
+- **Every push to `main` deploys the lab from CI, and a second runner deploys the deploy runner** (2026-12-23; the
+  workflows `deploy` and `drift`). A deploy that replaces the runner it runs on stops itself. So the runner `deploy`
+  deploys every stack but its own (`stacks/runner.ts`), and then the runner `standby`, beside it on the same guest,
+  deploys that one. A runner version that doesn't work breaks the standby one first, while `deploy` can still put it
+  right.
+  - Runs wait for each other, none is cancelled, and each deploys all of `main` as it is when it starts.
+  - A deploy that restarts the guest `deploy`, zoltan, OpenBao or the state's database stops midway and fails: start
+    it again, by hand. While zoltan is down, nothing deploys from CI. The laptop deploys too (`bun stacks/deploy.ts`).
+  - Jobs have no Docker of their own. Images are pulled and built in the guest `deploy`'s, over SSH with the deploy's
+    certificate (`DOCKER_HOST`), and removed there after the copy. Rejected: the guest's Docker socket in the jobs,
+    which would give root on it to a job of any branch.
+  - Forgejo itself reports a failed run to Discord (`Forgejo.Webhook`), so there is none of our code that could fail
+    with the run. In Slack's format, which Discord takes: the API makes Forgejo's own Discord type unusable (17.0.4).
 - **The deploy runner takes jobs from any branch of its repository** (2026-12-05, owner; as infra-as-script's of
   2026-11-18). Forgejo can't limit a runner to a branch. OpenBao enforces the split: the deploy role allows only
-  `refs/heads/main` from the deploy runner's address, so a job on another branch is refused (400) and one on the
+  `refs/heads/main` from the address of the guest `deploy`, so a job on another branch is refused (400) and one on the
   check runner too (403).
 
 - **OpenBao opens itself with a static seal key on its machine** (2026-12-12, owner; as infra-as-script's of

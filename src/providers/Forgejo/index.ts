@@ -7,3 +7,4 @@ export * from "./Providers.ts";
 export * from "./Repository.ts";
 export * from "./Runner.ts";
 export * from "./User.ts";
+export * from "./Webhook.ts";

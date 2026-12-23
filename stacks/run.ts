@@ -39,6 +39,7 @@ export const order = [
   "dns",
   "proxy",
   "forgejo",
+  "runner",
   "platform",
   "alerts",
   "samba",

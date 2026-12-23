@@ -1,0 +1,29 @@
+# Every night: is the lab as main has it (stacks/drift.ts)? Only looks. A failed run, which a difference is, is reported
+# to Discord by Forgejo itself (`LabForgejo`); its log names what differs.
+name: drift
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+# With the deploys: never during one.
+concurrency:
+  group: lab
+  cancel-in-progress: false
+env:
+  DOCKER_HOST: ssh://root@10.20.0.31
+  REPOSITORY: https://git.lab.wsiwiec.com/voitech/infra-as-effect.git
+  TOKEN: ${{ github.token }}
+defaults:
+  run:
+    shell: sh
+jobs:
+  drift:
+    runs-on: deploy
+    enable-openid-connect: true
+    steps:
+      - run: |
+          apk add --no-cache --quiet docker-cli docker-cli-buildx git openssh-client-default openssl
+          git -c credential.helper='!f() { echo username=ci; echo "password=$TOKEN"; }; f' \
+            clone --quiet --depth 1 --branch main "$REPOSITORY" .
+          bun install --frozen-lockfile --production --ignore-scripts
+      - run: bun stacks/drift.ts

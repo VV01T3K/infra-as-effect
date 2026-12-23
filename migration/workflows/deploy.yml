@@ -1,0 +1,43 @@
+# Deploys the lab on every push to main, all of main as it is when the job starts: every stack but the router
+# (stacks/deploy.ts). One run after another, none cancelled. A failed run is reported to Discord by Forgejo itself
+# (`LabForgejo`). Start a run again when its deploy restarted what it runs on: the guest deploy, zoltan, OpenBao or the
+# state's database.
+name: deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: lab
+  cancel-in-progress: false
+env:
+  # Images are pulled and built in the guest deploy's Docker, over SSH: jobs have none of their own.
+  DOCKER_HOST: ssh://root@10.20.0.31
+  REPOSITORY: https://git.lab.wsiwiec.com/voitech/infra-as-effect.git
+  TOKEN: ${{ github.token }}
+defaults:
+  run:
+    shell: sh
+jobs:
+  deploy:
+    runs-on: deploy
+    enable-openid-connect: true
+    steps:
+      - run: |
+          apk add --no-cache --quiet docker-cli docker-cli-buildx git openssh-client-default openssl
+          git -c credential.helper='!f() { echo username=ci; echo "password=$TOKEN"; }; f' \
+            clone --quiet --depth 1 --branch main "$REPOSITORY" .
+          bun install --frozen-lockfile --production --ignore-scripts
+      - run: bun stacks/deploy.ts --except runner
+  # The deploy runner itself, from another: replacing it stops the job it runs.
+  runner:
+    needs: deploy
+    runs-on: standby
+    enable-openid-connect: true
+    steps:
+      - run: |
+          apk add --no-cache --quiet docker-cli docker-cli-buildx git openssh-client-default openssl
+          git -c credential.helper='!f() { echo username=ci; echo "password=$TOKEN"; }; f' \
+            clone --quiet --depth 1 --branch main "$REPOSITORY" .
+          bun install --frozen-lockfile --production --ignore-scripts
+      - run: bun stacks/deploy.ts runner

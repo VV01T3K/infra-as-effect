@@ -137,8 +137,19 @@ Each is run by the owner, against the live lab, in this order within the switch-
    written. Delete the folders afterwards (they hold secrets). Not imported: OpenTofu's state and Arcane (retired).
    Test: `test/migration/BackupImport.test.ts`.
 
-6. **The other stacks**, in any order: `forgejo` (before step 5), `platform`, `alerts`, `samba`, `tailscale` and `pdm`,
+6. **The other stacks**, in any order: `forgejo` (before step 5) and after it `runner`, `platform`, `alerts`, `samba`, `tailscale` and `pdm`,
    each `bun stacks/deploy.ts <name>` (its header says what it logs in with).
+
+7. **CI deploys**, last, once the new Forgejo has the repository and both runners are online: a pull request that moves
+   the workflows to where Forgejo starts them, with their path in `test/Lab/Workflows.test.ts` and in its first line.
+   Merging it is the first deploy from CI, which should change nothing.
+
+   ```sh
+   mkdir -p .forgejo && git mv migration/workflows .forgejo/workflows
+   ```
+
+   Then start `drift` by hand, which should be green. To see that a failure reaches Discord, first add a comment
+   line to `/etc/conf.d/postgresql` on zoltan; the next deploy of `core` takes it out again.
 
 ## Tests that go with it
 

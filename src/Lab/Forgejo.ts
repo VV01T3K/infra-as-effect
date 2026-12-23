@@ -1,11 +1,13 @@
 import { adopt } from "alchemy/AdoptPolicy";
+import type { Input } from "alchemy/Input";
 import * as Namespace from "alchemy/Namespace";
 import * as Output from "alchemy/Output";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
+import * as Redacted from "effect/Redacted";
 import type * as Restic from "../Backups/Restic.ts";
-import { CiLogin, Forgejo, ForgejoRunner } from "../Git/index.ts";
+import { CiLogin, Forgejo, ForgejoRunner, type ForgejoRunnerProps } from "../Git/index.ts";
 import * as ForgejoProvider from "../providers/Forgejo/index.ts";
 import * as OpenBao from "../providers/OpenBao/index.ts";
 import type { PinnedImage, Target } from "../Target.ts";
@@ -37,25 +39,28 @@ export interface LabForgejoProps {
       /** Jobs at once. */
       readonly capacity: number;
     };
-    /** Only the lab's repository's jobs, one at a time: those labelled `deploy`. Its address is the deploys' alone. */
+    /** The deploys' guest: `LabDeployRunner`'s and the standby one's. Its address is theirs alone. */
     readonly deploys: { readonly target: Target; readonly address: string };
   };
-  /** What jobs run in, on either runner. */
-  readonly jobImage: PinnedImage;
+  /** What jobs run in: the checks', and the deploys'. */
+  readonly jobImages: { readonly checks: PinnedImage; readonly deploys: PinnedImage };
+  /** Where Forgejo reports a failed run of the repository's workflows: a Discord webhook's URL. */
+  readonly alerts: Redacted.Redacted;
   /** What deploy jobs ask their token for: OpenBao's address. */
   readonly audience: string;
 }
 
 /**
- * Git and CI: Forgejo with its lab repository, a runner for checks and one for deploys, and the deploys' login to
- * OpenBao, which takes only a job of the repository's `main` on the deploy runner.
+ * Git and CI: Forgejo with its lab repository, which reports its failed runs, a runner for checks, a standby one that
+ * deploys the deploy runner (`LabDeployRunner`), and the deploys' login to OpenBao, which takes only a job of the repository's
+ * `main` on the deploys' guest.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
 export const LabForgejo = (id: string, props: LabForgejoProps) =>
   Namespace.push(
     id,
     Effect.gen(function* () {
-      const { access, address, name, runners, jobImage } = props;
+      const { access, address, name, runners, jobImages } = props;
       const tls = yield* serviceCertificate("certificate", {
         issuer: access.certificates,
         names: [name],
@@ -85,16 +90,24 @@ export const LabForgejo = (id: string, props: LabForgejoProps) =>
         scope: { kind: "instance" },
         name: "check",
         labels: Record.fromEntries(
-          Arr.map(runners.checks.labels, (label) => [label, jobImage] as const),
+          Arr.map(runners.checks.labels, (label) => [label, jobImages.checks] as const),
         ),
         capacity: runners.checks.capacity,
       });
-      yield* ForgejoRunner("deploy-runner", {
+      yield* ForgejoRunner("standby-runner", {
         target: runners.deploys.target,
         forgejo: at,
         scope: { kind: "repository", owner: repository.owner, repository: repository.name },
-        name: "deploy",
-        labels: { deploy: jobImage },
+        name: "standby",
+        labels: { standby: jobImages.deploys },
+        directory: "/opt/forgejo-runner-standby",
+      });
+      yield* ForgejoProvider.Webhook("failed-runs", {
+        forgejo: connection,
+        owner: repository.owner,
+        repository: repository.name,
+        url: Redacted.make(`${Redacted.value(props.alerts)}/slack`),
+        events: ["action_run_failure"],
       });
 
       const policy = yield* OpenBao.Policy("ci-deploy-policy", {
@@ -112,7 +125,7 @@ export const LabForgejo = (id: string, props: LabForgejoProps) =>
               id: repository.id,
             },
             ref: "refs/heads/main",
-            events: ["push", "workflow_dispatch"],
+            events: ["push", "workflow_dispatch", "schedule"],
             sourceAddresses: [`${runners.deploys.address}/32`],
             policies: [policy.name],
             // Longer than any deploy: a login can't be renewed.
@@ -123,8 +136,39 @@ export const LabForgejo = (id: string, props: LabForgejoProps) =>
       return {
         url: forgejo.url,
         issuer: forgejo.issuer,
-        repository: repository.id,
+        repository: { id: repository.id, owner: repository.owner, name: repository.name },
         job: forgejo.data.backup,
+        /** Forgejo as a runner takes it. */
+        runners: at,
       };
     }),
   );
+
+export interface LabDeployRunnerProps {
+  /** The deploys' guest. */
+  readonly target: Target;
+  /** As `ForgejoRunner` takes it. */
+  readonly forgejo: ForgejoRunnerProps["forgejo"];
+  /** The repository whose `main` deploys the lab. */
+  readonly repository: { readonly owner: Input<string>; readonly name: Input<string> };
+  readonly jobImage: PinnedImage;
+}
+
+/**
+ * The runner deploys run on: only the lab's repository's jobs labelled `deploy`, one at a time. Apart from `LabForgejo`,
+ * as a deploy that replaces the runner it runs on would stop itself: a job on `LabForgejo`'s standby runner deploys this
+ * one (docs/decisions.md).
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- declared like a resource: (id, props) only.
+export const LabDeployRunner = (id: string, props: LabDeployRunnerProps) =>
+  ForgejoRunner(id, {
+    target: props.target,
+    forgejo: props.forgejo,
+    scope: {
+      kind: "repository",
+      owner: props.repository.owner,
+      repository: props.repository.name,
+    },
+    name: "deploy",
+    labels: { deploy: props.jobImage },
+  });

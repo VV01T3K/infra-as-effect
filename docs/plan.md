@@ -82,7 +82,7 @@ Layers, each using only the one below, laid out as Alchemy's `project-structure/
    `alchemy dev` picks live or local providers. The live stacks are in `stacks/`, one file per stack, so a
    change to one service touches no other: each Proxmox machine's guests (`torus.ts`, `kestrel.ts`), restic and
    OpenBao (`core.ts`), OpenBao's CAs and engines (`access.ts`), then `dns.ts`, `proxy.ts`, `forgejo.ts`,
-   `platform.ts`, `alerts.ts`, `samba.ts`, `tailscale.ts` and `pdm.ts`; and the router
+   the deploys' runner (`runner.ts`), `platform.ts`, `alerts.ts`, `samba.ts`, `tailscale.ts` and `pdm.ts`; and the router
    (`router.ts`), which needs no other. `stacks/bootstrap.ts` runs the first six in order for a build from nothing
    (docs/decisions.md). The whole lab is composed in `test/Lab/` (`bun run lab:check`); `alchemy.run.ts` is a smoke stack against this computer's Docker.
 2. **Lab units** (`src/<Concern>/`): the platform services, grouped by what changes together: `Proxy` (Traefik,
@@ -143,7 +143,7 @@ Set by Forgejo and its runners (phase 3):
 - What waits for a service without calling it through a provider (OpenBao fetching Forgejo's keys) depends on a
   resource that waits until the service answers (`Forgejo.Instance`), not on its container.
 - The CI split is OpenBao's to enforce (docs/decisions.md): a job token names no runner, so the deploy role binds the
-  repository's ID, `refs/heads/main`, the events and the deploy runner's address (`token_bound_cidrs`).
+  repository's ID, `refs/heads/main`, the events and the address of the guest `deploy` (`token_bound_cidrs`).
 
 
 | Provider | Resources | Live | Local (dev stage) |
@@ -156,7 +156,7 @@ Set by Forgejo and its runners (phase 3):
 | UniFi | Network (with DHCP), FirewallZone, FirewallPolicy, FixedClient, DevicePort; the `Router` component (`src/Router/`) declares them all | Router API directly, its certificate pinned (no proxy in the path): Integration API with a key, fixed addresses and switch ports through the classic API's login (a port write reads its device and writes the whole list of overrides back, one at a time). Adopts existing objects by name, MAC or id; a change that needs a new object fails the plan without `allowReplacement`; a port is always there, so it is taken over only when adopted, and removing it leaves its settings | In-memory fake (`src/providers/UniFi/Fake.ts`), the same rules |
 | Cloudflare | Alchemy's Tunnel, Tunnel Configuration, DNS Record, Ruleset, Access Application, Zone (lookup), in the `Edge` component; cloudflared next to Traefik | Cloudflare API with a token (`src/providers/Cloudflare`). WAF rules and tunnel routes changed in the dashboard show in `alchemy drift`, not in a plan; `alchemy drift --repair` puts them back | None: tests use a fake of the API (`test/providers/Cloudflare/Fake.ts`) |
 | OpenBao | Mounts, policies, auth roles | OpenBao API | `bao server -dev` container |
-| Forgejo | Users, repos, collaborators, tokens, runner registrations | Forgejo API | Forgejo container |
+| Forgejo | Users, repos, collaborators, tokens, runner registrations, webhooks | Forgejo API | Forgejo container |
 
 ### Public apps
 
@@ -295,10 +295,8 @@ Four, as few as stay reviewable (owner, 2026-12-03). Each ends on a check anyone
       yes per guest (rule 7). Never destroyed: the `tank` pool's disks (the backups live there, and there is no
       off-site copy) and the router. Before trusting the NAS, torus's bad memory stick is replaced;
    4. the public apps deploy from their own repositories onto the Platform; Arcane removed;
-   5. CI deploys: a workflow that runs `bun stacks/deploy.ts` on every push to `main`, on the deploy runner. Not before,
-      as today's Forgejo would start it. Settle with it how a deploy changes what CI itself runs on (the `deploy`
-      guest, its runner, Forgejo) without stopping itself. With it, a nightly one that runs `bun stacks/drift.ts`,
-      its failure posted to Discord as a failed deploy's is;
+   5. CI deploys: the workflows in `migration/workflows` move to `.forgejo/workflows` (`migration/README.md`). Not
+      before, as today's Forgejo would start them;
    6. retire infra-as-script: move its still-true docs (state, decisions, recovery) here, then archive it, and delete
       the one-time steps of `migration/` (its README says what goes);
    7. post-quantum SSH logins: OpenSSH 10.6 from Debian's backports on the Proxmox machines, then a post-quantum CA in

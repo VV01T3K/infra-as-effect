@@ -7,7 +7,7 @@ import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
-import type * as Redacted from "effect/Redacted";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Data from "../../src/Backups/Data.ts";
 import * as Backups from "../../src/Backups/index.ts";
@@ -21,6 +21,7 @@ import {
   type CoreOutput,
   Dns,
   LabAlerts,
+  LabDeployRunner,
   LabForgejo,
   LabGuests,
   LabPdm,
@@ -400,8 +401,16 @@ export const labServices = (props: ServicesProps) =>
         checks: { target: ci, labels: ["check"], capacity: 1 },
         deploys: { target: deploy, address: guests.deploy.address },
       },
-      jobImage,
+      jobImages: { checks: jobImage, deploys: jobImage },
+      alerts: Redacted.make("https://discord.example.test/api/webhooks/1/test"),
       audience,
+    });
+    yield* LabDeployRunner("deploy-runner", {
+      target: deploy,
+      forgejo: forgejo.runners,
+      // The stack's own, so the runner waits for it; the live one's stack comes after Forgejo's.
+      repository: forgejo.repository,
+      jobImage,
     });
 
     // Storage: Samba on nas, its share in `tank`'s files dataset, which nas bind-mounts.
@@ -439,7 +448,7 @@ export const labServices = (props: ServicesProps) =>
       forgejoIssuer: forgejo.issuer,
       traefik: proxy.traefik,
       primary: dns.primary,
-      repository: forgejo.repository,
+      repository: forgejo.repository.id,
       jobs: {
         forgejo: forgejo.job,
         dnsZoltan: dns.jobs["zoltan"],

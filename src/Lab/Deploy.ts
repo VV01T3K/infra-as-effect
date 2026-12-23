@@ -81,7 +81,7 @@ const jobToken = Effect.fnUntraced(function* (audience: string) {
 
 /**
  * A deploy's login to OpenBao at `address`: the token in `BAO_TOKEN`, or in a CI job the one OpenBao gives for the job's
- * own token, which it takes only from the lab's repository, its `main` and the deploy runner.
+ * own token, which it takes only from the lab's repository, its `main` and the guest deploy.
  */
 export const deployLogin = Effect.fn("Lab.deployLogin")(function* (address: string) {
   const given = yield* Config.option(Config.Redacted("BAO_TOKEN"));
