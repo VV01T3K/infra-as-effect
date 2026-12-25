@@ -98,7 +98,7 @@ export const installHostCertificate = Effect.fn("Dev.installHostCertificate")(fu
           : DevStageError.make({ message: `${guest.name} does not present its new certificate` }),
       ),
     ),
-    { every: "250 millis" },
+    { every: "250 millis", container: guest.name },
   );
 });
 
@@ -226,6 +226,7 @@ export const make = Effect.fn("Dev.make")(
       // Booted: sshd has made its host key, dockerd answers.
       yield* eventually(
         docker(["exec", name, "sh", "-c", "rc-service --quiet sshd status && docker info"]),
+        { container: name },
       );
       yield* setupHostSsh(guest);
       return guest;

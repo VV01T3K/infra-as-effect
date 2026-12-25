@@ -3,10 +3,11 @@
 import * as Docker from "@alchemy.run/docker";
 import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
-import * as Str from "effect/String";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
+import * as Host from "../../src/providers/Host/index.ts";
 import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts";
+import * as FixtureStack from "./Stack.ts";
 
 export const pebble: PinnedImage = {
   name: "ghcr.io/letsencrypt/pebble",
@@ -21,28 +22,22 @@ const ref = (image: PinnedImage) => `${image.name}:${image.tag}`;
 
 /**
  * Pebble's test CA, which signs the certificate its ACME API serves: read from its image on this computer, through a
- * container that is created, copied from and removed in its own scope, not the caller's.
+ * container that never starts: a fixture stack's, so the next run removes a killed run's.
  */
 export const pebbleCa = Effect.gen(function* () {
-  yield* DockerImage.ensurePulled(ref(pebble));
-  const created = yield* Effect.acquireRelease(
-    Process.run("docker", [
-      "create",
-      "--label",
-      "infra-as-effect.test=pebble-ca",
-      ref(pebble),
-    ]).pipe(Effect.map(Str.trim)),
-    (id) => Process.run("docker", ["rm", "--volumes", id]).pipe(Effect.orDie),
-  );
-  return yield* Process.run("docker", ["cp", `${created}:/test/certs/pebble.minica.pem`, "-"]).pipe(
+  const image = yield* DockerImage.ensurePulled(ref(pebble));
+  const name = `iae-pebble-ca-${yield* FixtureStack.worktree}`;
+  const stack = yield* FixtureStack.make("pebble-ca", Docker.providers());
+  yield* stack.deploy(Docker.Container("pebble-ca", { name, image, start: false }));
+  return yield* Process.run("docker", ["cp", `${name}:/test/certs/pebble.minica.pem`, "-"]).pipe(
     Effect.flatMap((tar) => Process.run("tar", ["-xO"], { stdin: tar })),
   );
 }).pipe(Effect.scoped);
 
 /**
  * Pebble and its DNS server on `target`, on an internal network of their own (`network`): Traefik's `acme` for it
- * is `acme(ca)`. `network` is known only once both have started, so Traefik, which joins it, starts after them: its
- * ACME client tries once at start and not again until its routes change.
+ * is `acme(ca)`. `network` is known only once both answer, so Traefik, which joins it, starts after that: its ACME
+ * client tries once at start and not again until its routes change.
  */
 export const Pebble = (target: Target) =>
   Effect.gen(function* () {
@@ -66,8 +61,39 @@ export const Pebble = (target: Target) =>
       dnsSearch: ["."],
       start: true,
     });
+    // Asked from the target, for neither image has a shell. The mark names the container it waited for, so a new one is
+    // waited for again.
+    const answers = (id: string, container: Docker.Container, request: string) => {
+      const mark = `/run/infra-as-effect-test-${id}`;
+      return Host.Command(id, {
+        host: target.host,
+        run: Output.map(
+          container.id,
+          (
+            made,
+          ) => `address=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ${made})
+until wget -q -O /dev/null ${request}; do
+  [ "$(docker inspect --format '{{.State.Running}}' ${made})" = true ] || { docker logs ${made} >&2; exit 1; }
+  sleep 0.2
+done
+printf '%s' ${made} > ${mark}`,
+        ),
+        check: Output.map(container.id, (made) => `[ "$(cat ${mark} 2>/dev/null)" = ${made} ]`),
+        undo: `rm -f ${mark}`,
+      });
+    };
+    const dns = yield* answers(
+      "challtestsrv-answers",
+      testServer,
+      `--post-data '{"host":"nothing.invalid."}' "http://$address:8055/clear-txt"`,
+    );
+    const api = yield* answers(
+      "pebble-answers",
+      server,
+      '--no-check-certificate "https://$address:14000/dir"',
+    );
     return {
-      network: Output.all(network.name, testServer.name, server.name).pipe(
+      network: Output.all(network.name, dns.revision, api.revision).pipe(
         Output.map(([name]) => name),
       ),
       container: server.name,

@@ -68,8 +68,8 @@ bun install
 bun run check   # format, lint, types and tests
 ```
 
-The first run installs Proxmox VE into a Docker volume and takes minutes longer. While working, `bun run test:changed`
-runs only the tests a change affects. [AGENTS.md](AGENTS.md) has the layout, tooling and rules for contributors and
+The first run installs Proxmox VE into a Docker volume and takes minutes longer. Later ones run
+only the tests a change affects ([docs/verification.md](docs/verification.md)). [AGENTS.md](AGENTS.md) has the layout, tooling and rules for contributors and
 agents.
 
 ## License

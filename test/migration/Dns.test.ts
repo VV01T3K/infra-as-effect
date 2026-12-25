@@ -1,7 +1,6 @@
 // The switch-over's comparison of the old DNS with the new (migration/Dns.ts; deleted with it), on a server set up as
 // infra-as-script sets its own up: the cluster's domain is the lab's, so its nodes' records are in the lab's zone.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -12,6 +11,7 @@ import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import { compareDns, newDns, retired } from "../../migration/Dns.ts";
 import { Credentials } from "../../src/providers/Technitium/index.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as Nodes from "../providers/Technitium/nodes.ts";
 
 const password = `test-${SecureRandom.uuidV4Unsafe()}`;
@@ -48,7 +48,6 @@ const fixture = beforeAll(
     yield* api("settings/set", { blockListUrls: `${list},http://192.0.2.1/old.txt` });
     return { nodes, node };
   }),
-  { timeout: 120_000 },
 );
 
 test(
@@ -83,7 +82,6 @@ test(
       "shop.example.test CNAME elsewhere.test",
     ]);
   }),
-  { timeout: 60_000 },
 );
 
 test(

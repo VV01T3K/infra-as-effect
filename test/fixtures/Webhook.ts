@@ -7,9 +7,15 @@ export const hooks = "/tmp/webhook-requests";
 export const webhookAt = (address: string) => `http://${address}:8099/api/webhooks/1/test-token`;
 export const webhook = webhookAt("127.0.0.1");
 
-/** Answers 204 to every request and appends `<path> <body>` to `hooks`, one line each. */
-export const fakeWebhook = `use IO::Socket::INET;
+/**
+ * Answers 204 to every request and appends `<path> <body>` to `hooks`, one line each. The command ends once it listens,
+ * and a process of its own goes on answering.
+ */
+const fakeWebhook = `use IO::Socket::INET;
 my $server = IO::Socket::INET->new(LocalAddr => "0.0.0.0:8099", Listen => 5, ReuseAddr => 1) or die $!;
+defined(my $child = fork) or die $!;
+exit 0 if $child;
+open(STDIN, "<", "/dev/null"); open(STDOUT, ">", "/dev/null"); open(STDERR, ">", "/dev/null");
 while (my $client = $server->accept) {
   my ($path, $length) = ("", 0);
   while (my $line = <$client>) {
@@ -26,11 +32,9 @@ while (my $client = $server->accept) {
 }
 `;
 
-/** Starts the stand-in on `host` over `ssh`, in the background, and returns once it listens. */
-export const start = <E>(run: (script: string) => Effect.Effect<string, E>) =>
-  run(
-    `cat > /root/webhook.pl <<'PERL'\n${fakeWebhook}PERL\nnohup perl /root/webhook.pl >/dev/null 2>&1 &\nfor i in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/8099) 2>/dev/null && exit 0; sleep 0.2; done; exit 1`,
-  );
+/** Starts the stand-in where `run` runs a script; it listens when this returns. */
+export const start = <E, R>(run: (script: string) => Effect.Effect<string, E, R>) =>
+  run(`cat > /root/webhook.pl <<'PERL'\n${fakeWebhook}PERL\nperl /root/webhook.pl`);
 
 /**
  * Lifts the condition that keeps smartd off in a virtual machine or container, as every stage is one: a runtime

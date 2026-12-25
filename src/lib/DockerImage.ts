@@ -57,11 +57,11 @@ export const layers = (image: string) =>
     Str.trim,
   );
 
-/** Where builds take their locks. */
-const lockDirectory = Effect.gen(function* () {
+/** Where builds, and what else runs share on this engine, take their locks: one place for every checkout of this user. */
+export const lockDirectory = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const directory = path.join(os.tmpdir(), "iae-build-locks");
+  const directory = path.join(os.homedir(), ".cache", "infra-as-effect", "locks");
   yield* fs.makeDirectory(directory, { recursive: true });
   return directory;
 });
@@ -338,7 +338,12 @@ const afterBuild = Effect.fnUntraced(function* (
   derived: Derived | undefined,
 ) {
   const [id, built] = Str.split(Str.trim(output), "\n");
-  if (built === "built") yield* prune(name, tag, derived);
+  // What could not be pruned now is by a later build: the image asked for is there all the same.
+  if (built === "built") {
+    yield* prune(name, tag, derived).pipe(
+      Effect.catch((error) => Effect.logWarning(`pruning old ${name} images: ${error.message}`)),
+    );
+  }
   return id;
 });
 

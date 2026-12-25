@@ -1,7 +1,6 @@
 // A deploy's login and secrets, against a dev server of OpenBao. The CI job's side is a server here that hands out the
 // job's token as Forgejo does; Forgejo's own is tested in test/Git/Forgejo.test.ts.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,15 +8,22 @@ import * as Layer from "effect/Layer";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Lab from "../../src/Lab/index.ts";
+import * as Process from "../../src/lib/Process.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
+import { docker } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import { makeIssuer } from "../fixtures/Issuer.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
+import * as FixtureStack from "../fixtures/Stack.ts";
 
 const { test, beforeAll } = Test.make({ providers: Layer.empty });
 
 const requestToken = "the job's own";
+const repository = { id: 7, owner: "someone", name: "lab" };
+type Claims = Readonly<Record<string, unknown>>;
 
 const fixture = beforeAll(
   Effect.gen(function* () {
@@ -31,27 +37,63 @@ const fixture = beforeAll(
         Effect.succeed({ address: stage.address, token: stage.deployToken }),
       ),
     );
+    // The lab's own role, for a job from this computer: the server sees it at its network's gateway. Forgejo's keys are
+    // the test's: OpenBao publishes none of its own, and gets the test's once the login is there.
+    const gateway = yield* docker([
+      "network",
+      "inspect",
+      "--format",
+      "{{(index .IPAM.Config 0).Gateway}}",
+      stage.network,
+    ]);
     const issuer = yield* makeIssuer;
-    const { mount, role } = Lab.ciLogin;
-    // What `LabForgejo` makes, with a key given instead of Forgejo's address.
-    yield* bao.write(`sys/policies/acl/${role}`, "test", { policy: OpenBao.deployPolicy });
-    yield* bao.write(`sys/auth/${mount}`, "test", { type: "jwt" });
-    yield* bao.write(`auth/${mount}/config`, "test", {
-      bound_issuer: issuer.url,
+    const stack = yield* FixtureStack.make(
+      "deploy-login-role",
+      OpenBao.providers().pipe(
+        Layer.provide(
+          Layer.succeed(
+            OpenBao.Credentials,
+            Effect.succeed({ address: stage.address, token: stage.deployToken }),
+          ),
+        ),
+      ),
+    );
+    yield* stack.deploy(
+      Lab.deployJobs({
+        forgejo: {
+          issuer: issuer.url,
+          jwksUrl: "http://127.0.0.1:8200/v1/identity/oidc/.well-known/keys",
+          ca: "",
+        },
+        repository,
+        audience: stage.address,
+        address: gateway,
+      }),
+    );
+    const config = `auth/${Lab.ciLogin.mount}/config`;
+    const deployed = yield* bao.read(
+      config,
+      "test",
+      Schema.Struct({ bound_issuer: Schema.String }),
+    );
+    yield* bao.write(config, "test", {
+      ...deployed,
       jwt_validation_pubkeys: [issuer.publicKeyPem],
       jwt_supported_algs: ["ES256"],
     });
-    yield* bao.write(`auth/${mount}/role/${role}`, "test", {
-      role_type: "jwt",
-      user_claim: "sub",
-      bound_audiences: [stage.address],
-      bound_claims: { ref: "refs/heads/main" },
-      token_policies: [role],
-      token_type: "batch",
-      token_ttl: 300,
-    });
-    /** A CI job on `ref`: the environment it runs with. */
-    const job = Effect.fnUntraced(function* (ref: string) {
+    /** The token Forgejo gives a push to the repository's `main`, but for `claims`. */
+    const sign = (claims: Claims = {}) =>
+      issuer.sign({
+        aud: stage.address,
+        sub: "job",
+        repository: `${repository.owner}/${repository.name}`,
+        repository_id: `${repository.id}`,
+        ref: "refs/heads/main",
+        event_name: "push",
+        ...claims,
+      });
+    /** A CI job whose token differs in `claims`: the environment it runs with. */
+    const job = Effect.fnUntraced(function* (claims: Claims = {}) {
       const context = yield* Effect.context();
       const run = Effect.runPromiseWith(context);
       const server = yield* Effect.acquireRelease(
@@ -64,7 +106,7 @@ const fixture = beforeAll(
                 return new Response("no", { status: 401 });
               }
               const aud = new URL(request.url).searchParams.get("audience");
-              return issuer.sign({ aud, sub: "job", ref }).pipe(
+              return sign({ aud, ...claims }).pipe(
                 Effect.map((value) => Response.json({ value })),
                 run,
               );
@@ -78,9 +120,8 @@ const fixture = beforeAll(
         ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken,
       };
     });
-    return { stage, job };
+    return { stage, bao, sign, job };
   }),
-  { timeout: 120_000 },
 );
 
 const login = (address: string, env: Readonly<Record<string, string>>) =>
@@ -107,7 +148,7 @@ test(
   "a job on main logs in with its own token and has what the bootstrap run saved",
   Effect.gen(function* () {
     const { stage, job } = yield* fixture;
-    const env = yield* job("refs/heads/main");
+    const env = yield* job();
     const connection = yield* login(stage.address, env);
 
     const missing = yield* Lab.readDeploySecrets.pipe(as(connection), Effect.flip);
@@ -123,12 +164,67 @@ test(
 );
 
 test(
-  "a job on another branch is refused, and without a token there is no login",
+  "a job's login is for an hour, can't be renewed, has the deploys' policy alone, and works only on the deploys' guest",
+  Effect.gen(function* () {
+    const { stage, bao, sign } = yield* fixture;
+    const jwt = yield* sign();
+    const { mount, role } = Lab.ciLogin;
+    const answer = yield* bao.request({
+      method: "POST",
+      path: `auth/${mount}/login`,
+      operation: "test",
+      body: { role, jwt },
+    });
+    expect(answer?.["auth"]).toMatchObject({
+      policies: [role],
+      token_type: "batch",
+      lease_duration: 60 * 60,
+      renewable: false,
+    });
+    // The same token from another address, the server's own container.
+    const refused = yield* Process.exec(
+      "docker",
+      [
+        "exec",
+        "--interactive",
+        stage.name,
+        "bao",
+        "write",
+        "-address=http://127.0.0.1:8200",
+        `auth/${mount}/login`,
+        `role=${role}`,
+        "jwt=-",
+      ],
+      { stdin: jwt },
+    );
+    expect(refused.stderr).toContain("permission denied");
+    expect(refused.exitCode).not.toBe(0);
+  }),
+);
+
+test(
+  "a job whose token differs in one claim is refused for that claim, and without a token there is no login",
   Effect.gen(function* () {
     const { stage, job } = yield* fixture;
-    const env = yield* job("refs/heads/other");
-    const refused = yield* login(stage.address, env).pipe(Effect.flip);
-    expect(refused).toBeInstanceOf(OpenBao.OpenBaoRequestFailed);
+    const other = {
+      repository: "someone/other",
+      repository_id: "8",
+      ref: "refs/heads/other",
+      event_name: "pull_request_target",
+    };
+    const refusal = Effect.fnUntraced(function* (claims: Claims) {
+      const env = yield* job(claims);
+      const error = yield* login(stage.address, env).pipe(Effect.flip);
+      return error.message;
+    });
+    for (const [claim, value] of Record.toEntries(other)) {
+      const refused = yield* refusal({ [claim]: value });
+      expect(refused).toContain(`claim "${claim}" does not match`);
+    }
+    const audience = yield* refusal({ aud: "https://bao.example.test" });
+    expect(audience).toContain("invalid audience (aud) claim");
+    const issuer = yield* refusal({ iss: "https://other.example.test" });
+    expect(issuer).toContain("invalid issuer (iss) claim");
     const nothing = yield* login(stage.address, {}).pipe(Effect.flip);
     expect(nothing).toBeInstanceOf(Lab.NoDeployLogin);
   }).pipe(Effect.scoped),
@@ -152,7 +248,10 @@ test(
         ],
         {
           cwd: directory,
+          // Nothing else of this computer's: its BAO_* would name a real server.
           env: {
+            PATH: Bun.env["PATH"],
+            HOME: Bun.env["HOME"],
             BAO_ADDR: stage.address,
             BAO_TOKEN: Redacted.value(stage.deployToken),
             FIXTURE_KEYS: keys,
@@ -160,7 +259,7 @@ test(
             key: "from the environment",
             ALCHEMY_TELEMETRY_DISABLED: "1",
           },
-          extendEnv: true,
+          extendEnv: false,
         },
       );
       const [output, exitCode] = yield* Effect.all(
@@ -180,5 +279,4 @@ test(
     );
     expect(refused.exitCode).not.toBe(0);
   }).pipe(Effect.scoped),
-  { timeout: 60_000 },
 );

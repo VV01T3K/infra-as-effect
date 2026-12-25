@@ -90,6 +90,24 @@ export default defineConfig({
   },
   overrides: [
     {
+      // One time limit for every test and hook, long enough for a loaded computer.
+      files: ["test/**"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: [
+              {
+                name: "@alchemy.run/test/Bun",
+                message:
+                  "Use test/fixtures/Harness.ts: it is this harness, with the tests' time limit.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
       // Alchemy's packages export `providers()` as a function, which this rule calls needless indirection. tsconfig.json
       // turns its type-checker suggestion off; lint keeps the rule everywhere else.
       files: ["src/**/Providers.ts"],

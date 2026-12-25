@@ -55,15 +55,18 @@ for working inside them (`.agents/`, PR and release rules) are for those repos.
 
 mise pins Bun, the only runtime: no Node. The package CLIs (alchemy, tsrs, oxlint, oxfmt) say `node` in their
 shebangs; `bunfig.toml` (`[run] bun = true`) and `bun --bun` in install scripts run them on Bun. `bun run check`
-before every PR and merge: format, lint, typecheck, tests. While working, `bun run test:changed` runs only the tests a
-change affects (all of them when `images/`, `patches/` or dependencies changed).
+before every PR and merge: format, lint, typecheck, tests. `bun run verify [names]` runs only the tests whose inputs
+changed since they passed. Read [docs/verification.md](docs/verification.md) when a test fails, when one is flaky, and
+before writing one.
 
-The full check and the drill go through potluck (the `potluck` skill), never straight to `bun`: it runs one at a time
-on this computer, as they need (docs/decisions.md), and tests the commits that wait merged together onto `origin/main`.
-Commit first, then in the background:
+While writing, run the one test file you work on. Everything more (several files, repeats, the full check, the faults, the
+drill) goes through potluck (the `potluck` skill), never straight to `bun`: it runs one at a time on this computer
+(docs/decisions.md), and tests the commits that wait merged together onto `origin/main`. Commit first, then in the
+background, with exactly this command, as only commits that wait with the same one share a run:
 
 ```sh
 cook potluck -- 'bun install --frozen-lockfile && bun run check'
+cook potluck -- 'bun install --frozen-lockfile && bun run mutants'     # what a fault in test/mutants/ or its test changed
 cook potluck -- 'bun install --frozen-lockfile && bun run lab:check'   # what test/Lab builds changed
 ```
 
@@ -76,6 +79,7 @@ cook potluck -- 'bun install --frozen-lockfile && bun run lab:check'   # what te
 - `@effect/tsgo` supports only certain oxlint and tsrs versions: upgrade the three together; the patch output
   lists the supported versions.
 - `bun test` runs only `test/` (`bunfig.toml`): `vendor/` holds tests that deploy to real clouds.
+- A guard for security or data gets a fault in `test/mutants/`, and `bun run mutants` shows its test catches it.
 - The check stage (`test/fixtures/ProxmoxVe.ts`) needs `/dev/kvm` and Docker. The first run on a computer installs Proxmox
   VE into a Docker volume (minutes); later runs resume its snapshot in seconds. A changed `images/check-pve` installs
   again into a new volume, and a changed `images/check-pkg-mirror` starts a new shared Squid mirror container, network

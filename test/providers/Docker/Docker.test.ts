@@ -1,20 +1,19 @@
 /* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Schedule from "effect/Schedule";
 import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
 import { type Options, SshClient } from "../../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../../src/providers/Docker/index.ts";
 import * as Dev from "../../fixtures/DevGuests.ts";
-import { alpineImage, imageRef } from "../../fixtures/Docker.ts";
+import { alpineImage, eventually, imageRef } from "../../fixtures/Docker.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import { actions } from "../../fixtures/Plan.ts";
 
 // The stage starts in `beforeAll`, after the providers are declared: they wait for its login and Docker config.
@@ -79,16 +78,11 @@ const fixture = beforeAll(
     );
     return { guest, images };
   }),
-  { timeout: 300_000 },
 );
 
 /** What the server answers on the guest's port 8080, from inside the guest; retried while it starts. */
 const answer = (guest: Dev.Guest) =>
-  Dev.inGuest(guest, "wget -q -O - -T 2 http://127.0.0.1:8080/").pipe(
-    Effect.retry({
-      schedule: Schedule.spaced("250 millis").pipe(Schedule.upTo({ duration: "20 seconds" })),
-    }),
-  );
+  Dev.inGuest(guest, "wget -q -O - -T 2 http://127.0.0.1:8080/").pipe(eventually());
 
 /** The server in the guest: its engine, a network, its image loaded from this computer, and its container. */
 const server = (guest: Dev.Guest, options: { readonly image: string; readonly message: string }) =>
@@ -206,36 +200,29 @@ test.provider(
       ]);
       expect(Str.trim(contexts)).toBe("default");
     }),
-  { timeout: 300_000 },
 );
 
-unsigned.test.provider(
-  "without a certificate the Docker context cannot reach the guest",
-  (stack) =>
-    Effect.gen(function* () {
-      const { guest } = yield* fixture;
-      const error: unknown = yield* Effect.flip(
-        stack.deploy(
-          Effect.gen(function* () {
-            const engine = yield* Docker.Context("engine", {
-              docker: `host=ssh://root@${guest.address}`,
-            });
-            return yield* Docker.Network("network", { context: engine });
-          }),
-        ),
-      );
-      // sshd refuses the CLI's login: the key has no certificate.
-      expect(String(error)).toContain(
-        `command [ssh -l root -o ConnectTimeout=30 -T -- ${guest.address} docker system dial-stdio] has exited with exit status 255`,
-      );
-      expect(String(error)).toContain("Permission denied (publickey)");
-      const networks = yield* Dev.inGuest(
-        guest,
-        "docker network ls --filter type=custom --format '{{.Name}}'",
-      );
-      expect(networks).toBe("");
-    }),
-  { timeout: 120_000 },
+unsigned.test.provider("without a certificate the Docker context cannot reach the guest", (stack) =>
+  Effect.gen(function* () {
+    const { guest } = yield* fixture;
+    const error: unknown = yield* Effect.flip(
+      stack.deploy(
+        Effect.gen(function* () {
+          const engine = yield* Docker.Context("engine", {
+            docker: `host=ssh://root@${guest.address}`,
+          });
+          return yield* Docker.Network("network", { context: engine });
+        }),
+      ),
+    );
+    // sshd refuses the CLI's login: the key has no certificate.
+    expect(String(error)).toContain(`root@${guest.address}: Permission denied (publickey)`);
+    const networks = yield* Dev.inGuest(
+      guest,
+      "docker network ls --filter type=custom --format '{{.Name}}'",
+    );
+    expect(networks).toBe("");
+  }),
 );
 
 selected.test.provider(
@@ -266,5 +253,4 @@ selected.test.provider(
       const left = yield* Dev.inGuest(guest, "docker images -a -q --no-trunc");
       expect(left).toBe("");
     }),
-  { timeout: 120_000 },
 );

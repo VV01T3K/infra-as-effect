@@ -1,6 +1,5 @@
 // CI's deploys of the lab (migration/workflows, `.forgejo/workflows` once the lab runs from here): what they name exists.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -10,6 +9,7 @@ import * as Schema from "effect/Schema";
 import * as Live from "../../src/Lab/Live.ts";
 import { selected } from "../../stacks/deploy.ts";
 import { order } from "../../stacks/run.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
 

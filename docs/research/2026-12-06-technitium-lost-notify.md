@@ -128,16 +128,15 @@ serve old records for up to 15 minutes while reporting itself in sync.
 
 ## Decision
 
-The owner picked the test wait (2026-12-06), and no upstream report. In the rebuilt step,
-`test/providers/Technitium/Cluster.test.ts` waits 10 s before `nodes.remove(returned)`: Technitium's 5 s NOTIFY delay
-plus an answer from a node that is still up. It is a timing workaround for the Technitium bug: it gives the first
-NOTIFY time to complete while the old node is still up, and production keeps the bug (see "Who is exposed"). It can
-expire before a NOTIFY that is late, for instance on a loaded machine. Before it was committed, the cluster test
-passed in 6 of 6 full `bun run test` runs with it.
+The owner picked a wait in the test (2026-12-06), and no upstream report. Since 2026-12-25 the rebuilt step of
+`test/providers/Technitium/Cluster.test.ts` needs no wait: the rebuilt node comes back at an address no server had.
+Technitium keeps the hosts it is notifying by address (`ApexZone.cs`, `_notifyList`), so a NOTIFY in flight to the old
+address can't hold up one to the new node. Production keeps the bug for a node replaced at its address (see "Who is
+exposed").
 
-Drop the wait when, on a pinned Technitium, the script below converges in a run whose log shows the interleaving above:
-the first NOTIFY unanswered, and the second write's NOTIFY due before the resend. A converged run without it proves
-nothing, since 15.6.2 converges then too. The fix would be in `ApexZone.NotifyNameServerAsync`: when a NOTIFY to a
+The rebuilt node can have its old address again when, on a pinned Technitium, the script below converges in a run whose
+log shows the interleaving above: the first NOTIFY unanswered, and the second write's NOTIFY due before the resend. A
+converged run without it proves nothing, since 15.6.2 converges then too. The fix would be in `ApexZone.NotifyNameServerAsync`: when a NOTIFY to a
 host ends and the zone's serial changed since its datagram was built, notify that host again. Building each try's
 datagram with the current SOA isn't enough: a write after the last try goes out is still lost.
 

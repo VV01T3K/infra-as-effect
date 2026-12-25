@@ -4,7 +4,6 @@
 import { expect } from "bun:test";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- effect/crypto reads no X.509 certificates.
 import { createPrivateKey, X509Certificate } from "node:crypto";
-import * as Test from "@alchemy.run/test/Bun";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -15,6 +14,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Process from "../../../src/lib/Process.ts";
 import * as OpenBao from "../../../src/providers/OpenBao/index.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import * as OpenBaoStage from "../../fixtures/OpenBaoServer.ts";
 import { actions } from "../../fixtures/Plan.ts";
 
@@ -37,7 +37,6 @@ const fixture = beforeAll(
       Effect.provideService(HttpClient.HttpClient, http),
     );
   }),
-  { timeout: 120_000 },
 );
 
 const day = 24 * 60 * 60;
@@ -120,17 +119,34 @@ test.provider(
       const again = yield* stack.plan(lab("create-pki"));
       expect(actions(again)).toEqual(noop);
 
-      // Not for any other name.
-      const refused = yield* Effect.flip(
-        bao.write("create-pki/issue/services", "test", { common_name: "bank.example.test" }),
+      // For servers only, for none but the role's names, and no longer than it says.
+      expect(certificate.keyUsage).toEqual(["1.3.6.1.5.5.7.3.1"]);
+      const issue = (request: Readonly<Record<string, string>>) =>
+        bao.write("create-pki/issue/services", "test", request);
+      for (const name of [
+        "bank.example.test",
+        "*.lab.example.test",
+        "*.git.lab.example.test",
+        "x.git.lab.example.test",
+        "localhost",
+      ]) {
+        const refused = yield* Effect.flip(issue({ common_name: name }));
+        expect(refused.message).toContain("not allowed");
+      }
+      const long = yield* issue({
+        common_name: "git.lab.example.test",
+        ttl: `${3650 * day}s`,
+      }).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.Struct({ certificate: Schema.String }))),
       );
-      expect(String(refused)).toContain("not allowed");
+      const { validFromDate, validToDate } = new X509Certificate(long.certificate);
+      // The thirty seconds before now are OpenBao's own.
+      expect(validToDate.getTime() - validFromDate.getTime()).toBe((364 * day + 30) * 1000);
 
       yield* stack.destroy();
       const engine = yield* bao.read("sys/mounts/create-pki", "test", Schema.Unknown);
       expect(engine).toBeUndefined();
     }),
-  { timeout: 120_000 },
 );
 
 test.provider(
@@ -179,5 +195,4 @@ test.provider(
       expect(actions(last)).toEqual(noop);
       yield* stack.destroy();
     }),
-  { timeout: 120_000 },
 );

@@ -130,6 +130,7 @@ export const make = Effect.fn("OpenBao.make")(
           path: "auth/token/lookup-self",
           operation: "waiting for the server",
         }),
+        { container: name },
       );
       yield* bao.write(
         "sys/policies/acl/deploy",
@@ -159,9 +160,13 @@ export const make = Effect.fn("OpenBao.make")(
         yield* Effect.forEach(
           secrets,
           ([secret, values]) =>
-            bao.write(`kv/data/${secret}`, `writing secret ${secret}`, {
-              data: Record.map(values, Redacted.value),
-            }),
+            // For a moment after it is enabled, the engine answers that it is setting up its versioned storage.
+            eventually(
+              bao.write(`kv/data/${secret}`, `writing secret ${secret}`, {
+                data: Record.map(values, Redacted.value),
+              }),
+              { every: "100 millis", container: name },
+            ),
           { concurrency: 1 },
         );
       }

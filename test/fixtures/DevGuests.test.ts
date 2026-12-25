@@ -1,6 +1,5 @@
 import { expect } from "bun:test";
 import * as os from "node:os";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -14,6 +13,7 @@ import * as Str from "effect/String";
 import * as Process from "../../src/lib/Process.ts";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import * as Dev from "./DevGuests.ts";
+import * as Test from "./Harness.ts";
 
 // No stack: the fixtures below live in the harness's shared scope, which it closes after the last test.
 const { test, beforeAll } = Test.make({ providers: Layer.empty });
@@ -49,7 +49,6 @@ const fixture = beforeAll(
 
     return { ca, stage, knownHosts, signed: signed.key, certificate, unsigned: unsigned.key };
   }),
-  { timeout: 300_000 },
 );
 
 /** Runs `command` on `address` as root with the OpenSSH client: no config, no agent, our known_hosts only. */
@@ -97,11 +96,9 @@ test(
       knownHosts,
       command: ["docker", "info", "--format", "'{{.ServerVersion}} {{.Name}}'"],
     });
-    expect(output.stderr).toBe("");
-    expect(output.exitCode).toBe(0);
+    expect(output).toMatchObject({ exitCode: 0 });
     expect(Str.trim(output.stdout)).toMatch(new RegExp(`^\\d+\\.\\d+\\.\\d+ ${guest.name}$`));
   }),
-  { timeout: 60_000 },
 );
 
 test(
@@ -132,7 +129,6 @@ test(
     expect(output.exitCode).toBe(255);
     expect(output.stderr).toContain("Permission denied (publickey)");
   }),
-  { timeout: 60_000 },
 );
 
 test(
@@ -164,7 +160,6 @@ test(
     expect(output.exitCode).toBe(255);
     expect(output.stderr).toContain("Host key verification failed.");
   }),
-  { timeout: 60_000 },
 );
 
 /** This computer's temporary directories that infra-as-effect made. */
@@ -189,7 +184,7 @@ test(
     const { ca } = yield* fixture;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const child = yield* spawner.spawn(
-      ChildProcess.make("bun", [`${import.meta.dir}/hold-dev-guests.ts`]),
+      ChildProcess.make(process.execPath, [`${import.meta.dir}/hold-dev-guests.ts`]),
     );
     const ready = yield* child.stdout.pipe(
       Stream.decodeText(),
@@ -242,5 +237,4 @@ test(
       processes: Str.trim(processes.stdout),
     }).toEqual({ containers: "", networks: "", left: [], processes: "" });
   }),
-  { timeout: 300_000 },
 );

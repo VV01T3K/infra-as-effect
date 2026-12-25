@@ -2,7 +2,6 @@
 // The live router's settings (`Live.routerSettings`) on an in-memory router set as infra-as-script leaves the real one:
 // the first deploy takes over what is there, and changes what it should and nothing else.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as Plan from "alchemy/Plan";
 import { ProtectedResource } from "alchemy/RemovalPolicy";
@@ -13,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Live from "../../src/Lab/Live.ts";
 import * as UniFi from "../../src/providers/UniFi/index.ts";
 import { Router } from "../../src/Router/index.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const value = <A>(outcome: UniFi.Fake.Outcome<A>) => {
   if (!outcome.ok) throw new Error(outcome.refusal.message);
@@ -212,5 +212,4 @@ test.provider(
       expect(refused).toBeInstanceOf(ProtectedResource);
       expect(everything()).toEqual(after);
     }),
-  { timeout: 30_000 },
 );

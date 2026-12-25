@@ -53,7 +53,8 @@ export const connection = Effect.fn("State.connection")(function* (host: string)
       (there) => there,
       () => StateUnreachable.make({ host }),
     ),
-    Effect.retry({ schedule: Schedule.spaced("100 millis"), times: 300 }),
+    // No limit of its own: ssh ends when the host doesn't answer or refuses (`ConnectTimeout`, `ExitOnForwardFailure`).
+    Effect.retry({ schedule: Schedule.spaced("100 millis") }),
     Effect.raceFirst(
       forward.exitCode.pipe(Effect.andThen(Effect.fail(StateUnreachable.make({ host })))),
     ),

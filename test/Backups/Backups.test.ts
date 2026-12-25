@@ -3,9 +3,7 @@
 // mount ID-mapped as for an unprivileged guest), the second runs an app backed up there over SFTP.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Namespace from "alchemy/Namespace";
-import * as Plan from "alchemy/Plan";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -14,7 +12,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
@@ -28,7 +25,10 @@ import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import { pinnedImage, type Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { alpineImage, docker, smbclientImage } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
+import { leaks } from "../fixtures/Secrets.ts";
+import { changes } from "../fixtures/Stack.ts";
 
 const { Data, Restic } = Backups;
 
@@ -46,6 +46,9 @@ const { test, beforeAll } = Test.make({
     Layer.orDie,
   ),
 });
+
+/** The day of the backups retention is tried on: long past, so that no run crosses its midnight. */
+const pastDay = "2026-01-05";
 
 /** A host key in OpenSSH's format, without its comment. */
 const keyOf = (line: string) => Arr.join(Arr.take(Str.split(Str.trim(line), " "), 2), " ");
@@ -109,6 +112,7 @@ const fixture = beforeAll(
     const smbclient = yield* smbclientImage;
     const ssh = yield* SshClient.make(options);
     return {
+      directory,
       stage,
       storage,
       app,
@@ -121,7 +125,6 @@ const fixture = beforeAll(
       resticIdentity,
     };
   }),
-  { timeout: 600_000 },
 );
 
 /** The job a declaration made: these declare backups, never exemptions. */
@@ -223,7 +226,11 @@ const lab = (props: Lab) =>
       node: props.storage.address,
       idOffset: 100_000,
       dataset: { node: "/tank/files", guest: "/srv/files" },
-      users: { wojtek: { uid: sambaUid, password: props.sambaPassword } },
+      users: {
+        wojtek: { uid: sambaUid, password: props.sambaPassword },
+        // Another user of the same server, with no share of its own.
+        ada: { uid: sambaUid + 1, password: props.sambaPassword },
+      },
       shares: { files: { folder: "wojtek", user: "wojtek" } },
       backup: Data.exempt(
         "on tank, the pool that holds the backups: a copy there protects nothing; ZFS snapshots cover mistakes",
@@ -254,12 +261,12 @@ const leftovers = (guest: Dev.Guest) =>
     { concurrency: 1 },
   );
 
-/** The resources a plan changes, with what it does to each. */
-const changes = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.flatMap(Plan.describePlan(plan).resources, (row) =>
-      row.action === "noop" ? [] : [[row.logicalId, row.action] as const],
-    ),
+/** The files that hold `secret`, with their modes, of those a component writes. */
+const filesWith = (guest: Dev.Guest, secret: Redacted.Redacted) =>
+  Dev.inGuest(
+    guest,
+    "grep -rlF -f - /etc /opt /root /srv /tank /tmp /var/lib/samba /var/log /var/tmp | sort | xargs -r stat -c '%n %a'",
+    `${Redacted.value(secret)}\n`,
   );
 
 const sha256 = (guest: Dev.Guest, file: string) =>
@@ -270,6 +277,7 @@ test.provider(
   (stack) =>
     Effect.gen(function* () {
       const {
+        directory,
         storage,
         app,
         hostKey,
@@ -324,6 +332,69 @@ test.provider(
         Effect.flip,
       );
       expect(String(certified)).toContain("Permission denied");
+
+      // A writer's own key, with which a stolen one would be tried: files in the jail, no command, no forwarding.
+      const writer = `${directory}/writer`;
+      yield* docker(["cp", `${app.name}:/etc/infra-backup/ssh/.`, writer]);
+      const asWriter = (program: string, args: ReadonlyArray<string>, stdin?: string) =>
+        Process.exec(
+          program,
+          [
+            "-F",
+            "/dev/null",
+            "-i",
+            `${writer}/id_ed25519`,
+            "-o",
+            `UserKnownHostsFile=${writer}/known_hosts`,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            ...args,
+          ],
+          stdin === undefined ? undefined : { stdin },
+        );
+      const account = `restic@${storage.address}`;
+      const listed = yield* asWriter("sftp", ["-b", "-", account], "ls -1 /\n");
+      expect(listed.stdout).toBe("sftp> ls -1 /\n/repository\n");
+      const command = yield* asWriter("ssh", [account, "true"]);
+      expect(command.stdout + command.stderr).toContain("sftp connections only");
+      const forwarded = yield* asWriter("ssh", ["-W", "127.0.0.1:22", account]);
+      expect(forwarded.stderr).toContain("administratively prohibited");
+      // The key's own limits and sshd's each hold without the other.
+      const keys = yield* Dev.inGuest(
+        storage,
+        "cut -d' ' -f1,2 /etc/ssh/infra-as-effect-restic.keys",
+      );
+      expect(keys).toBe("restrict ssh-ed25519\nrestrict ssh-ed25519");
+      const limits = yield* Dev.inGuest(
+        storage,
+        "sshd -T -C user=restic,host=app,addr=192.0.2.1 | grep -E '^(chroot|force|allow(tcp|agent)|x11forwarding|permittty)' | sort",
+      );
+      expect(Str.split(limits, "\n")).toEqual([
+        "allowagentforwarding no",
+        "allowtcpforwarding no",
+        "chrootdirectory /tank/backups/restic",
+        "forcecommand internal-sftp",
+        "permittty no",
+        "x11forwarding no",
+      ]);
+
+      // The passwords: each in its own file on the guests, and nowhere else.
+      const secrets = { restic: resticPassword, samba: sambaPassword };
+      const leaked = yield* Effect.forEach(
+        [storage, app],
+        (guest) => leaks({ guest, stack, secrets }),
+        { concurrency: 1 },
+      );
+      expect(leaked).toEqual([[], []]);
+      const resticFiles = yield* filesWith(app, resticPassword);
+      expect(resticFiles).toBe("/etc/infra-backup/password 600");
+      const sambaFiles = yield* filesWith(storage, sambaPassword);
+      expect(Str.split(sambaFiles, "\n")).toEqual([
+        "/var/lib/samba/private/infra-as-effect-ada 600",
+        "/var/lib/samba/private/infra-as-effect-wojtek 600",
+      ]);
 
       // Two backups of the notes, the second after a change; one of the files.
       yield* Dev.inGuest(app, `docker exec notes-app sh -c 'echo first > /data/notes.txt'`);
@@ -384,7 +455,7 @@ test.provider(
 
       // Nothing changed: the second plan is empty.
       const again = yield* stack.plan(lab(props));
-      expect(changes(again)).toEqual({});
+      expect(changes(again)).toEqual([]);
 
       // A job that meets another host key refuses it and alerts. Put back, it backs up again.
       const knownHosts = "/etc/infra-backup/ssh/known_hosts";
@@ -413,21 +484,27 @@ test.provider(
       yield* Dev.inGuest(app, `mv /srv/notes-files.away /srv/notes-files && rm ${alertLog}`);
       const filesKept = yield* Restic.snapshots(files).pipe(Effect.provideService(SshClient, ssh));
       expect(filesKept).toHaveLength(1);
+      // Three more of one past day: retention, which the next backup runs, keeps that day's newest, and the oldest of
+      // all while its buckets aren't full.
+      yield* Dev.inGuest(
+        app,
+        `set -e; for hour in 10 11 12; do /etc/infra-backup/restic --mount type=bind,source=/srv/notes-files,target=/backup/${notes.name},readonly -- backup --quiet --tag ${notes.name} --time "${pastDay} $hour:00:00" /backup/${notes.name}; done`,
+      );
       yield* Dev.inGuest(app, Restic.jobScriptPath(notes.name));
-      // Retention ran too: of one day's snapshots, restic keeps the newest, and the oldest while its buckets aren't
-      // full.
       const after = yield* Restic.snapshots(notes).pipe(Effect.provideService(SshClient, ssh));
-      const newest = yield* Effect.fromOption(Arr.last(taken));
-      const kept = Arr.map(after, (snapshot) => snapshot.id);
-      expect(kept).toHaveLength(2);
-      expect(kept[0]).toBe(oldest.id);
-      expect(kept[1]).not.toBe(newest.id);
+      const times = Arr.map(after, (snapshot) => Str.slice(0, 13)(snapshot.time));
+      expect(Arr.filter(times, Str.startsWith(pastDay))).toEqual([
+        `${pastDay}T10`,
+        `${pastDay}T12`,
+      ]);
+      const newest = yield* Effect.fromOption(Arr.last(after));
+      expect(Arr.map(taken, (snapshot) => snapshot.id)).not.toContain(newest.id);
 
       // Samba: the share's folder on the machine is the guest user's through the ID mapping (101000 is 1000).
       const folder = yield* Dev.inGuest(storage, "stat -c '%u:%g %a' /tank/files/wojtek");
       expect(folder).toBe("101000:101000 770");
-      const smb = (command: string) =>
-        docker([
+      const smbclientAs = (login: string, args: ReadonlyArray<string>) =>
+        Process.exec("docker", [
           "run",
           "--rm",
           "--network",
@@ -437,14 +514,17 @@ test.provider(
           smbclient,
           "smbclient",
           `//${storage.address}/files`,
-          // A password made for this run only.
           "--user",
-          `wojtek%${Redacted.value(sambaPassword)}`,
-          "--max-protocol",
-          "SMB3",
-          "--command",
-          command,
+          login,
+          ...args,
         ]);
+      // A password made for this run only.
+      const own = `wojtek%${Redacted.value(sambaPassword)}`;
+      const smb = (script: string) =>
+        smbclientAs(own, ["--max-protocol", "SMB3", "--command", script]).pipe(
+          Effect.filterOrFail(({ exitCode }) => exitCode === 0),
+          Effect.map(({ stdout }) => stdout),
+        );
       yield* smb("put /etc/os-release hello.txt");
       const uploaded = yield* Dev.inGuest(storage, "stat -c '%u:%g' /tank/files/wojtek/hello.txt");
       expect(uploaded).toBe("101000:101000");
@@ -456,6 +536,28 @@ test.provider(
       const served = yield* smb("get hello.txt -");
       expect(served).toContain("Alpine Linux");
       yield* Dev.inGuest(storage, "rm /tank/files/wojtek/hello.txt");
+      // Nobody else: not with another password, not a user Samba doesn't know (no guest), not one whose share it isn't.
+      // And not over an older protocol.
+      const list = ["--command", "ls"];
+      const refusals = yield* Effect.forEach(
+        [
+          smbclientAs("wojtek%wrong", list),
+          smbclientAs(`nobody-here${Str.slice("wojtek".length)(own)}`, list),
+          smbclientAs(`ada${Str.slice("wojtek".length)(own)}`, list),
+          smbclientAs(own, ["--max-protocol", "SMB2", ...list]),
+        ],
+        Effect.map(({ exitCode, stdout, stderr }) => ({
+          exitCode,
+          status: /NT_STATUS_\w+/.exec(stdout + stderr)?.[0],
+        })),
+        { concurrency: 1 },
+      );
+      expect(refusals).toEqual([
+        { exitCode: 1, status: "NT_STATUS_LOGON_FAILURE" },
+        { exitCode: 1, status: "NT_STATUS_LOGON_FAILURE" },
+        { exitCode: 1, status: "NT_STATUS_ACCESS_DENIED" },
+        { exitCode: 1, status: "NT_STATUS_NOT_SUPPORTED" },
+      ]);
 
       yield* stack.destroy();
       const afterDestroy = yield* Effect.all([leftovers(storage), leftovers(app)], {
@@ -466,5 +568,4 @@ test.provider(
       // A failed run removes what it deployed too, while the guests are still there.
       Effect.onError(() => stack.destroy().pipe(Effect.ignore)),
     ),
-  { timeout: 900_000 },
 );

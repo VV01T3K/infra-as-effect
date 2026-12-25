@@ -1,6 +1,5 @@
 import { describe, expect } from "bun:test";
 import { DockerLive } from "@alchemy.run/docker/Docker";
-import * as Test from "@alchemy.run/test/Bun";
 import { noopSession } from "alchemy/Report";
 import { Stack } from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
@@ -11,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import * as Process from "../../../src/lib/Process.ts";
 import {
   ImageTransferFailed,
   LoadedImage,
@@ -18,6 +18,7 @@ import {
   type LoadedImageProps,
   streamImageTransfer,
 } from "../../../src/providers/Docker/LoadedImage.ts";
+import * as Test from "../../fixtures/Harness.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
 
@@ -91,15 +92,19 @@ fi`);
   test(
     "preserves late save failure after stream EOF even when load exits zero",
     Effect.gen(function* () {
+      // "ended" is open for writing until load has exited: save fails only after that.
       const bin = yield* fakeDocker(`
+ended="$(dirname "$0")/ended"
 if [ "$3" = "save" ]; then
+  mkfifo "$ended"
   printf 'archive-bytes'
   exec 1>&-
-  sleep 0.1
+  read -r _ < "$ended" || true
   echo "disk read error" >&2
   exit 3
 elif [ "$3" = "load" ]; then
   cat >/dev/null
+  exec 9>"$ended"
   echo "Loaded image ID: sha256:abc"
 fi`);
 
@@ -199,18 +204,25 @@ fi`);
         const directory = yield* fs.makeTempDirectoryScoped({ prefix: "iae-image-" });
         const pulled = path.join(directory, "pulled");
         const log = path.join(directory, "log");
+        const first = path.join(directory, "first");
+        const both = path.join(directory, "both");
+        // The first save waits for the second, so both copies are under way at once.
         const bin = yield* fakeDocker(`
 case "$*" in
   "--context default image inspect ${ref}")
     if [ -e ${pulled} ]; then echo '[{"Id":"sha256:abc"}]'; else echo "Error: No such image: ${ref}" >&2; exit 1; fi ;;
   "--context default pull ${ref}" | "--context default image pull ${ref}") touch ${pulled}; echo pull >> ${log} ;;
-  "--context default save sha256:abc") [ -e ${pulled} ] && sleep 0.2 && echo archive ;;
+  "--context default save sha256:abc") 
+    [ -e ${pulled} ]
+    if mkdir ${first} 2>/dev/null; then cat ${both}; else : > ${both}; fi
+    echo archive ;;
   "--context guest"*" load") cat > /dev/null; echo "Loaded image ID: sha256:abc"; echo load >> ${log} ;;
   "--context default image rm ${ref}") rm ${pulled}; echo remove >> ${log} ;;
   "--context guest"*" image inspect "*) echo "Error: No such image" >&2; exit 1 ;;
   "--context guest"*" tag "*) ;;
   *) echo "unexpected args: $*" >&2; exit 9 ;;
 esac`);
+        yield* Process.run("mkfifo", [both]);
         const provider = yield* providerWith({ DOCKER_BIN: bin, ...env });
         yield* Effect.forEach(
           ["guest1", "guest2"],

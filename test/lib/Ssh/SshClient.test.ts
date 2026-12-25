@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
@@ -13,6 +13,9 @@ import {
   SshConnectionError,
 } from "../../../src/lib/Ssh/SshClient.ts";
 import * as Dev from "../../fixtures/DevGuests.ts";
+import { eventually } from "../../fixtures/Docker.ts";
+import * as Test from "../../fixtures/Harness.ts";
+import { describe } from "./certificate.ts";
 
 // No stack: the fixtures below live in the harness's shared scope, which it closes after the last test.
 const { test, beforeAll } = Test.make({ providers: Layer.empty });
@@ -29,7 +32,6 @@ const fixture = beforeAll(
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
     return { ca, stage, guest, identity };
   }),
-  { timeout: 300_000 },
 );
 
 /** SSH connections the guest's sshd holds open, counted from inside the guest. */
@@ -42,6 +44,49 @@ const openConnections = (guest: Dev.Guest) =>
     `netstat -tn | awk '$4 ~ /:22$/ && $6 == "ESTABLISHED"' | wc -l`,
   ]).pipe(Effect.map((output) => Number(Str.trim(output))));
 
+/** Waits until the guest's sshd holds no connection: it ends one a moment after the client does. */
+const disconnected = (guest: Dev.Guest) =>
+  openConnections(guest).pipe(
+    Effect.filterOrFail(
+      (count) => count === 0,
+      (count) => `${count} connections open`,
+    ),
+    eventually({ container: guest.name }),
+  );
+
+/**
+ * Runs `commands` commands at once, each printing its number, and returns what they print and how many connections
+ * were open while `atOnce` of them ran: they all wait in the guest until that is counted.
+ */
+const connectionsDuring = Effect.fnUntraced(function* (options: {
+  readonly ssh: SshClient["Service"];
+  readonly guest: Dev.Guest;
+  readonly commands: number;
+  readonly atOnce: number;
+}) {
+  const { ssh, guest, commands, atOnce } = options;
+  const directory = yield* Dev.inGuest(guest, "mktemp -d");
+  return yield* Effect.all(
+    [
+      Effect.forEach(
+        Arr.makeBy(commands, (index) => index),
+        (index) =>
+          ssh.run(
+            guest.address,
+            `touch ${directory}/started-${index}; until [ -e ${directory}/go ]; do sleep 0.1; done; echo "$(hostname) ${index}"`,
+          ),
+        { concurrency: "unbounded" },
+      ),
+      Dev.inGuest(guest, `[ "$(ls ${directory} | grep -c started)" = ${atOnce} ]`).pipe(
+        eventually({ container: guest.name }),
+        Effect.andThen(openConnections(guest)),
+        Effect.tap(() => Dev.inGuest(guest, `touch ${directory}/go`)),
+      ),
+    ],
+    { concurrency: "unbounded" },
+  );
+});
+
 test(
   "every command of a client goes over one connection, which closing the client ends",
   Effect.gen(function* () {
@@ -49,26 +94,14 @@ test(
     yield* Effect.gen(function* () {
       const ssh = yield* SshClient.make({ identity, knownHosts: stage.knownHosts, user: "root" });
       // More commands at once than one connection carries sessions: the rest wait for a free one.
-      const [results, during] = yield* Effect.all(
-        [
-          Effect.forEach(
-            Arr.makeBy(16, (index) => index),
-            (index) => ssh.run(guest.address, `sleep 1; echo "$(hostname) ${index}"`),
-            { concurrency: "unbounded" },
-          ),
-          Effect.sleep("500 millis").pipe(Effect.andThen(openConnections(guest))),
-        ],
-        { concurrency: "unbounded" },
-      );
+      const [results, during] = yield* connectionsDuring({ ssh, guest, commands: 16, atOnce: 10 });
       expect(Arr.map(results, Str.trim)).toEqual(
         Arr.makeBy(16, (index) => `${guest.name} ${index}`),
       );
       expect(during).toBe(1);
     }).pipe(Effect.scoped);
-    const after = yield* openConnections(guest);
-    expect(after).toBe(0);
+    yield* disconnected(guest);
   }),
-  { timeout: 60_000 },
 );
 
 test(
@@ -88,7 +121,6 @@ test(
       expect(error).toBeInstanceOf(RemoteCommandError);
     }).pipe(Effect.scoped);
   }),
-  { timeout: 60_000 },
 );
 
 test(
@@ -118,7 +150,37 @@ test(
       expect(error.message).toContain("Permission denied (publickey)");
     }
   }),
-  { timeout: 60_000 },
+);
+
+test(
+  "a login's certificate is for its user and time only, and valid on a machine whose clock runs behind",
+  Effect.gen(function* () {
+    const { identity } = yield* fixture;
+    const fs = yield* FileSystem.FileSystem;
+    const certificate = yield* fs.readFileString(identity.certificate);
+    const { principals, seconds } = yield* describe(certificate);
+    expect(principals).toEqual(["root"]);
+    // Its ten minutes from now, and five before.
+    expect(seconds).toBe(15 * 60);
+  }),
+);
+
+test(
+  "a machine whose host key no trusted CA signed is refused",
+  Effect.gen(function* () {
+    const { guest, identity } = yield* fixture;
+    const other = yield* CertificateAuthority.makeLocal;
+    const error = yield* Effect.gen(function* () {
+      const ssh = yield* SshClient.make({
+        identity,
+        knownHosts: `@cert-authority * ${other.hostCaPublicKey}`,
+        user: "root",
+      });
+      return yield* ssh.run(guest.address, "true");
+    }).pipe(Effect.scoped, Effect.flip);
+    expect(error).toBeInstanceOf(SshConnectionError);
+    expect(error.message).toContain("Host key verification failed");
+  }),
 );
 
 test(
@@ -130,32 +192,15 @@ test(
       yield* ssh.run(guest.address, "true");
       // The connection ends, as when the guest restarts.
       yield* Process.run("ssh", ["-F", ssh.config, "-O", "exit", guest.address]);
-      const ended = yield* openConnections(guest).pipe(
-        Effect.repeat({ until: (count) => count === 0, times: 20 }),
-      );
-      expect(ended).toBe(0);
+      yield* disconnected(guest);
 
       const exit255 = yield* ssh.exec(guest.address, "exit 255");
       expect(exit255.exitCode).toBe(255);
-      const [, during] = yield* Effect.all(
-        [
-          Effect.forEach(
-            [1, 2, 3, 4],
-            (index) => ssh.run(guest.address, `sleep 1; echo ${index}`),
-            {
-              concurrency: "unbounded",
-            },
-          ),
-          Effect.sleep("500 millis").pipe(Effect.andThen(openConnections(guest))),
-        ],
-        { concurrency: "unbounded" },
-      );
+      const [, during] = yield* connectionsDuring({ ssh, guest, commands: 4, atOnce: 4 });
       expect(during).toBe(1);
     }).pipe(Effect.scoped);
-    const after = yield* openConnections(guest);
-    expect(after).toBe(0);
+    yield* disconnected(guest);
   }),
-  { timeout: 60_000 },
 );
 
 test(
@@ -179,5 +224,4 @@ test(
     expect(error).toBeInstanceOf(SshConnectionError);
     expect(error.message).toContain("no matching key exchange method");
   }),
-  { timeout: 60_000 },
 );

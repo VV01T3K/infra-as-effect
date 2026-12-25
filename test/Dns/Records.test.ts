@@ -1,10 +1,10 @@
 // The lab's DNS records from an inventory, without servers: what Dns.LabDns writes.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { labRecords } from "../../src/Dns/Records.ts";
 import * as Inventory from "../../src/Inventory.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
 

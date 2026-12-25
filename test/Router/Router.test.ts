@@ -2,7 +2,6 @@
 // The router component on the in-memory router (the UniFi providers' local mode): a router that has its default
 // network, its own zones and two devices, taken over the way the live one is, by adoption.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
@@ -13,6 +12,7 @@ import * as Order from "effect/Order";
 import * as Record from "effect/Record";
 import * as UniFi from "../../src/providers/UniFi/index.ts";
 import { Router, type RouterProps } from "../../src/Router/index.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const fake = UniFi.Fake.make();
 const switchMac = "aa:bb:cc:00:10:00";
@@ -146,7 +146,6 @@ test.provider(
       ]);
       expect(Record.keys(deployed.networks)).toEqual(["management", "personal", "infra"]);
     }),
-  { timeout: 30_000 },
 );
 
 test(

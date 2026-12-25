@@ -4,7 +4,6 @@
 // the test lifts that condition with a runtime drop-in (/run), which a real machine never has. ZED needs the ZFS
 // module, which this computer lacks: its daemon isn't run, its notification is, with the settings the component writes.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -17,6 +16,7 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import { actions } from "../fixtures/Plan.ts";
 import * as Webhook from "../fixtures/Webhook.ts";
 
@@ -26,26 +26,16 @@ const { test, beforeAll } = Test.make({
   providers: Host.providers().pipe(Layer.provide(harness.ssh)),
 });
 
-const { hooks, webhook, fakeWebhook } = Webhook;
+const { hooks, webhook } = Webhook;
 
 const fixture = beforeAll(
   Effect.gen(function* () {
     const { stage } = yield* harness.start(Debian.make({ name: "alerts", guests: 1 }));
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    yield* docker(["exec", "-i", guest.name, "sh", "-c", "cat > /root/webhook.pl"], {
-      stdin: fakeWebhook,
-    });
-    yield* docker(["exec", "-d", guest.name, "perl", "/root/webhook.pl"]);
-    yield* docker([
-      "exec",
-      guest.name,
-      "sh",
-      "-ec",
-      "mkdir -p /run/systemd/system/smartmontools.service.d && printf '[Unit]\\nConditionVirtualization=\\n' > /run/systemd/system/smartmontools.service.d/stage.conf && systemctl daemon-reload",
-    ]);
+    yield* Webhook.start((script) => Dev.inGuest(guest, script));
+    yield* Dev.inGuest(guest, Webhook.smartdInStage);
     return { guest };
   }),
-  { timeout: 300_000 },
 );
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
@@ -131,7 +121,7 @@ test.provider(
       const before = yield* Dev.inGuest(guest, pid);
       yield* Dev.inGuest(guest, `echo /dev/disk/by-id/wwn-0xgone >> ${Alerts.smartdConf}`);
       const swapped = yield* scratch.plan(stack(guest.address));
-      expect(actions(swapped)).toMatchObject({ "smartd-disks": "update" });
+      expect(actions(swapped)).toMatchObject({ "disks/smartd-disks": "update" });
       yield* scratch.deploy(stack(guest.address));
       const relisted = yield* Dev.inGuest(
         guest,
@@ -185,7 +175,6 @@ test.provider(
         smartmontools: false,
       });
     }),
-  { timeout: 300_000 },
 );
 
 test.provider(
@@ -216,5 +205,4 @@ test.provider(
         },
       ]);
     }),
-  { timeout: 120_000 },
 );

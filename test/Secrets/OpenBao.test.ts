@@ -3,7 +3,6 @@
 // snapshot its backup's dump took brings its data back into a new one after the old is lost.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
@@ -24,6 +23,8 @@ import * as Secrets from "../../src/Secrets/index.ts";
 import type { Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { eventually } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
+import { leaks } from "../fixtures/Secrets.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
 
 const port = 8200;
@@ -74,7 +75,6 @@ const fixture = beforeAll(
     const http = yield* HttpClient.HttpClient;
     return { guest, client, content, http };
   }),
-  { timeout: 300_000 },
 );
 
 type Fixture = Effect.Success<typeof fixture>;
@@ -142,7 +142,7 @@ const healthIs = (f: Fixture, status: string) =>
       (found) => found === status,
       (found) => Unexpected.make({ message: `sys/health answered ${found}, not ${status}` }),
     ),
-    eventually({ within: "90 seconds" }),
+    eventually(),
   );
 
 /** A client of the server with `token`. */
@@ -221,7 +221,39 @@ test.provider(
         yield* healthIs(f, "200");
         const afterRestart = yield* bao.read("kv/data/seeded", "reading the seeded secret", Kv);
         expect(afterRestart?.data["value"]).toBe(seeded);
-        // Its seal key only in its secret file, in a folder only root may enter.
+        // The backup's login works in the container alone: its role ID opens nothing from here, nor does a token taken
+        // with it there, which reads no secret there either.
+        const roleId = yield* Dev.inGuest(f.guest, "cat /opt/openbao/backup-role-id");
+        const login = yield* Effect.flip(
+          bao.write("auth/approle/login", "logging in from here", { role_id: roleId }),
+        );
+        expect(String(login)).toContain("unauthorized by CIDR restrictions");
+        const inside = `docker exec -e BAO_ADDR=http://127.0.0.1:${port}`;
+        const backupToken = yield* Dev.inGuest(
+          f.guest,
+          `${inside} openbao bao write -field=token auth/approle/login role_id=${roleId}`,
+        );
+        const secret = yield* Dev.execInGuest(
+          f.guest,
+          `${inside} -e BAO_TOKEN=${backupToken} openbao bao read kv/data/seeded`,
+        );
+        expect(secret.stderr).toContain("permission denied");
+        const elsewhere = yield* baoWith(f, Redacted.make(backupToken)).pipe(
+          Effect.flatMap((client) =>
+            client.read(
+              "sys/storage/raft/snapshot",
+              "reading a snapshot from here",
+              Schema.Unknown,
+            ),
+          ),
+          Effect.flip,
+        );
+        expect(elsewhere).toBeInstanceOf(OpenBao.OpenBaoForbidden);
+
+        // Its seal key only in its secret file, in a folder only root may enter; the root token nowhere.
+        const secrets = { "seal key": sealKey, "root token": firstInit.rootToken };
+        const leaked = yield* leaks({ guest: f.guest, stack, secrets });
+        expect(leaked).toEqual([]);
         const keyFiles = yield* Dev.inGuest(
           f.guest,
           "stat -c '%n %a %u:%g' /opt/openbao-secrets /opt/openbao-secrets/*",
@@ -248,7 +280,7 @@ test.provider(
         yield* healthIs(f, "200");
         const restored = yield* bao
           .read("kv/data/seeded", "reading the seeded secret", Kv)
-          .pipe(eventually({ within: "30 seconds" }));
+          .pipe(eventually());
         expect(restored?.data["value"]).toBe(seeded);
         const later = yield* bao.read("kv/data/later", "reading the later secret", Kv);
         expect(later).toBeUndefined();
@@ -278,5 +310,4 @@ test.provider(
         ),
       );
     }),
-  { timeout: 900_000 },
 );

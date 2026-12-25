@@ -40,6 +40,11 @@ export const StateDatabase = (id: string, props: StateDatabaseProps) =>
         path: "/etc/conf.d/postgresql",
         content: `# Managed by infra-as-effect (src/State/Database.ts): no TCP port, only the socket.
 pg_opts="-c listen_addresses="
+# Stopping ends clients at once instead of waiting for them, and then writes everything to the disk: on a busy one that
+# takes longer than the package's 10 seconds, after which a restart failed and left it stopping.
+stop_smart_timeout=0
+stop_fast_timeout=300
+start_timeout=300
 `,
       });
       const data = yield* Data.directory("data", {

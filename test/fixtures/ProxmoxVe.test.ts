@@ -1,5 +1,4 @@
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Proxmox from "@distilled.cloud/proxmox";
 import * as Nodes from "@distilled.cloud/proxmox/nodes";
 import * as NodesStorage from "@distilled.cloud/proxmox/nodes_storage";
@@ -11,13 +10,14 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts";
 import { makeIdentity, SshClient } from "../../src/lib/Ssh/SshClient.ts";
+import * as Test from "./Harness.ts";
 import * as Check from "./ProxmoxVe.ts";
 
 const { test, beforeAll } = Test.make({ providers: Layer.empty });
 
 // The first run on a computer installs Proxmox VE into the shared cache, which takes minutes; later runs resume it
 // in seconds. The stage is removed when the file's scope closes, after its tests.
-const stage = beforeAll(Check.stage("check-stage-test"), { timeout: 60 * 60_000 });
+const stage = beforeAll(Check.stage("check-stage-test"), Test.installs);
 
 test(
   "the stage's token lists its node and finds the Alpine template in local storage",
@@ -49,7 +49,6 @@ test(
     expect(pve.template).toStartWith("local:vztmpl/alpine-");
     expect(Array.map(templates, (template) => template.volid)).toContain(pve.template);
   }),
-  { timeout: 60_000 },
 );
 
 test(
@@ -69,7 +68,6 @@ test(
     // No token was sent: answered, and refused.
     expect(Array.dedupe(statuses)).toEqual([401]);
   }),
-  { timeout: 60_000 },
 );
 
 test(
@@ -97,5 +95,4 @@ test(
     expect(alpine).toStartWith("HTTP/1.1 200 ");
     expect(alpine).toContain("Via: 1.1 ");
   }),
-  { timeout: 120_000 },
 );

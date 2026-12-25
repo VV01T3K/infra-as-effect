@@ -297,9 +297,9 @@ record the new reason here.
   worktrees. Rejected: a hand-written caching proxy, pre-installed packages (weakens what `Host.Package` proves),
   failing unreachable sources fast (misses the node and uncached packages), and general outbound access.
 - **At most a quarter of the computer's CPUs' worth of check stages run at once** (2026-12-17, owner). Each VM has 4
-  CPUs; `Check.stage` takes one of nproc/4 flock slots in `os.tmpdir()/iae-build-locks`, counting every checkout,
-  and holds it while the stage runs. A VM starved of CPU held Proxmox VE's local-lvm lock for 1–1.5 s per volume (0.1 s
-  unstarved), and a guest create waiting on it gives up after a fixed 10 s (`Lxc.check.mounts`). A full check
+  CPUs; `bun run verify` takes one of nproc/4 flock slots before it starts a file that uses the stage, counting every
+  checkout, and holds it while the file runs (since 2026-12-25; before, the fixture took it inside the test's
+  time limit). A VM starved of CPU held Proxmox VE's local-lvm lock for 1–1.5 s per volume (0.1 s unstarved), and a guest create waiting on it gives up after a fixed 10 s (`Lxc.check.mounts`). A full check
   overlaps 3 stages, so on this 16-CPU computer the cap never made one wait (tests 146–166 s, main 154–172 s); it
   binds when checkouts' runs overlap. The check-pve snapshot also has the thin pool's tpool device made, so no stage's
   first volume runs `thin_check` under that lock. Measured and not taken: 2 CPUs per VM with no cap (162 and 166 s). It
@@ -312,28 +312,34 @@ record the new reason here.
   thrashed swap and timed out. The first boot's RAM is saved to `/cache/ram` (with `x-ignore-shared`, device state
   alone in `/cache/state`), and each resume maps it `share=off,readonly=on`: clean pages stay shared once in the host
   page cache and each VM allocates only what it writes. On a cold page cache a resume faults in ~1.6 GiB; since
-  Docker's data moved off VDO onto the SSD it answers in about 2 s (2026-12-17), so `Check.stage`'s limits stay as
-  upper bounds: it waits for the node's SSH (60 s connect, 90 s in all) before it samples host UTC and steps the
-  clock, then gives `/api2/json/version` 60 s. Rejected: pre-reading `/cache/ram` on the host (19 s, and it
+  Docker's data moved off VDO onto the SSD it answers in about 2 s (2026-12-17). `Check.stage` waits for the
+  node's SSH before it samples host UTC and steps the clock, then for `/api2/json/version`, with no limit of its own. Rejected: pre-reading `/cache/ram` on the host (19 s, and it
   slowed Docker 10× under memory pressure), one Proxmox VE VM shared across test files (couples tests through tokens,
   the SSH CA and leftover guests), and `free-page-reporting` (fails on a read-only backing file).
-- **Test concurrency is capped with longest-first scheduling; fixture images build once and dev guests are capped**
-  (2026-12-12). `bun test --parallel=8 --timings=test/timings.json` avoids spawning 20+ workers and 28 concurrent
-  `docker build` processes at once (8 since 2026-12-17, when five full checks in a row passed at 8);
-  `src/lib/DockerImage.ts` caches local image builds by content hash with a file lock so parallel workers build once; Alpine and Debian dev guests default to 2 CPUs / 1024 MB instead of claiming all host
-  threads and RAM.
-  A known small win, not urgent (owner, 2026-12-17; a full check takes about 150 s): Bun (1.4.5, and 1.5.0 the same) splits the files, in
-  path order, into one range per worker of about equal total time, and runs each range longest-first. So
-  `Lxc.check.mounts` and `Lxc.check`, next to each other by path, share a range and run one after the other (about
-  161 s) and set the wall time; one shared longest-first queue would take about 143 s. That fix belongs in Bun;
-  renaming files to split the range only works around it.
+- **A test file runs alone in a process and a sandbox, and only when its inputs changed** (2026-12-25, owner: predictable,
+  no false reds, trusted, less compute; replaces `bun test --parallel=8` with recorded times and `test:changed`).
+  - A third of 309 recorded failures were false: limits too short under load, "started" taken for "ready", shared
+    names, and Bun killing a worker's other processes when one test timed out. A process per file ends the last.
+  - A file's inputs are traced from its imports. The sandbox shows only those, so a missed one fails loudly instead of
+    leaving an old pass standing. Of the last 45 commits, the average one touched 41% of the tests' time.
+  - A failure stays red. It runs once more, alone, only to tell a broken change from a test that isn't deterministic.
+    Rejected: retries that turn a run green, which hide exactly the failures worth finding.
+  - Files run longest first, eight at a time over all checkouts of the computer.
+  - A pass stands 7 days, for what no input shows: the internet's packages and the computer.
+  - Rejected: Bazel or Nix for the same (a second build system and its files for one command), and passes shared
+    between computers (anyone who can write them can make a red check green).
+- **Faults in `test/mutants/` prove that the tests of guards catch something** (2026-12-25). An audit found 25 guards
+  that could be removed with every test still green. Chosen by hand; rejected: generated mutants (Stryker), thousands
+  of runs at seconds to minutes each here.
+- **Images build once per content** (2026-12-12): `src/lib/DockerImage.ts` caches local builds by content hash with a file
+  lock (`~/.cache/infra-as-effect/locks`). Alpine and Debian dev guests get 2 CPUs and 1024 MB instead of all of them.
 - **One full check per Docker engine at a time** (2026-12-07, owner). A full `bun run check` takes about 6.6 GB and
   a load of 25 on the development laptop. Two at once passed (2026-12-17), at about 258 s each with 5 GB free;
   three is too many. Agents sharing a computer run at most one focused test file each while another check runs.
   Potluck keeps to it (2026-12-23, owner; `AGENTS.md`): one round at a time on the computer, the drill's included, and
   commits that wait share the next. A check started straight with `bun` is not in its queue.
 - **The whole lab is built in the check stage by its own command** (phase 3 step 9). `bun run lab:check` builds it
-  from nothing (`test/Lab/`, files named `*.lab.test.ts`); `bun run test` skips those. The VM takes 8 GiB and every
+  from nothing (`test/Lab/`, files named `*.lab.test.ts`); `bun run verify` runs those only by name. The VM takes 8 GiB and every
   guest runs at once, too much beside the rest of the suite on the development laptop (it ran out of memory on
   2026-12-12 with two check-stage runs at once). Providers on this computer reach the guests' APIs through the
   stage's forwards: `FetchHttpClient.Fetch` sends a request for a guest's address there and checks the certificate
@@ -372,13 +378,13 @@ record the new reason here.
   forwarded ports (another process per port).
 - **Fixture networks take a /27 of 172.16.0.0/16** (2026-12-06). Docker's default pools hold about 30 networks on an
   engine, in /16 and /20 blocks, and two runs' fixtures on one engine need more at once. 172.16.0.0/16 is outside
-  those pools and unused by the lab. A stack starts at a slot hashed from the checkout's id and its name and takes
+  those pools and unused by the lab. A stack starts at a slot hashed from the run's id and its name and takes
   the next one while Docker answers that another network holds it (`test/fixtures/Stack.ts`).
 - **Fixtures' containers and networks are owned by Alchemy state** (2026-12-06, owner). Each fixture is a
-  named stack in the worktree's `.alchemy` (`test/fixtures/Stack.ts`); the next run of the same name destroys what a
-  killed run left, as Alchemy's own durable scratch stacks do. No label sweep and no lock: fixtures that may run at
-  once take names of their own. Docker names carry an id drawn once per checkout, so checkouts at one path that share
-  a Docker engine (CI jobs) differ. Only temporary directories still name their process (`src/lib/Owner.ts`).
+  named stack in its run's lane (`test/fixtures/Stack.ts`), an id drawn for each file's run that every Docker name
+  carries (since 2026-12-25; before, one per checkout). Whatever still carries it after a passing test fails that test. The
+  next run removes what a killed run's lane left; a lock the run holds tells which lanes are alive. Only temporary
+  directories still name their process (`src/lib/Owner.ts`).
   Provider tests keep `test.provider`'s in-memory state: what they make is the subject, not a fixture. The local
   Proxmox suite empties its own node, which no other run uses, before and after it runs.
 - **Tests inject faults from test code** (2026-12-06, owner): a refusing wrapper around the local Proxmox

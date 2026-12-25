@@ -1,20 +1,19 @@
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Random from "effect/Random";
 import * as Str from "effect/String";
 import * as Process from "../../src/lib/Process.ts";
 import { addressOn } from "./Docker.ts";
+import * as Test from "./Harness.ts";
 import * as Check from "./ProxmoxVe.ts";
+import * as FixtureStack from "./Stack.ts";
 
 const { test, beforeAll } = Test.make({ providers: Layer.empty });
 
-const mirror = beforeAll(Check.ensureMirror(), { timeout: 120_000 });
+const mirror = beforeAll(Check.ensureMirror());
 
 const curl = (args: ReadonlyArray<string>) =>
   Process.run("curl", ["--fail", "--silent", "--show-error", "--max-time", "15", ...args]);
@@ -54,11 +53,10 @@ test(
     const apk = yield* fetchTwice([`${alpine}/${apkFile}`]);
     expect(apk).toContain(";hit");
   }),
-  { timeout: 60_000 },
 );
 
 test(
-  "a just-started mirror is ready only once it serves Alpine requests, and logs them",
+  "a just-started mirror is ready only once it serves Alpine requests, and serves a burst of them without losing its origin",
   Effect.gen(function* () {
     const shared = yield* mirror;
     const image = yield* Process.run("docker", [
@@ -67,10 +65,10 @@ test(
       "{{.Config.Image}}",
       shared.name,
     ]).pipe(Effect.map(Str.trim));
-    const suffix = yield* Random.nextIntBetween(0, 0xffff_ffff);
-    const name = `infra-as-effect-test-pkg-mirror-${suffix.toString(16)}`;
-    // Started like the shared mirror, with an empty cache of its own. Squid answers 502 for a moment after it listens,
-    // until it has reached the Alpine origin: how long depends on DNS and the network, often too short to land in.
+    const name = `infra-as-effect-test-pkg-mirror-${yield* FixtureStack.worktree}`;
+    // Started like the shared mirror, with an empty cache and a log of its own: other runs use the shared one meanwhile.
+    // Squid answers 502 for a moment after it listens, until it has reached the Alpine origin: how long depends on DNS
+    // and the network, often too short to land in.
     yield* Effect.acquireRelease(
       Process.run("docker", [
         "run",
@@ -94,49 +92,27 @@ test(
       () => Process.run("docker", ["rm", "--force", "--volumes", name]).pipe(Effect.orDie),
     );
     const address = yield* addressOn(name, shared.network);
+    const indexUrl = `http://${address}:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz`;
+    const fetchIndex = Effect.gen(function* () {
+      const response = yield* HttpClient.get(indexUrl);
+      yield* response.arrayBuffer;
+      return response.status;
+    });
 
     yield* Check.waitForMirror(name, address);
-    const index = yield* HttpClient.get(
-      `http://${address}:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz`,
-    );
-    yield* index.arrayBuffer;
-    expect(index.status).toBe(200);
+    const first = yield* fetchIndex;
+    expect(first).toBe(200);
+    const ready = yield* Process.exec("docker", ["logs", name]);
+    expect(ready.stderr).not.toContain("Cannot open cache_log");
+    expect(ready.stdout).toMatch(/TCP_MISS\/200 .* GET \S+\/APKINDEX\.tar\.gz .* FIRSTUP_PARENT\//);
 
-    const logs = yield* Process.exec("docker", ["logs", name]);
-    expect(logs.exitCode).toBe(0);
-    expect(logs.stderr).not.toContain("Cannot open cache_log");
-    expect(logs.stdout).toMatch(/TCP_MISS\/200 .* GET \S+\/APKINDEX\.tar\.gz .* FIRSTUP_PARENT\//);
-  }),
-  { timeout: 60_000 },
-);
-
-test(
-  "Squid Alpine accelerator handles concurrent bursts over IPv4 without marking alpine_origin dead",
-  Effect.gen(function* () {
-    const { address, name } = yield* mirror;
-    const indexUrl = `http://${address}:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz`;
-    const startedAt = yield* DateTime.now;
-    const since = DateTime.formatIso(startedAt);
-
-    const statuses = yield* Effect.forEach(
-      Arr.range(1, 12),
-      () =>
-        Effect.gen(function* () {
-          const response = yield* HttpClient.get(indexUrl);
-          yield* response.arrayBuffer;
-          return response.status;
-        }),
-      { concurrency: "unbounded" },
-    );
+    const statuses = yield* Effect.replicateEffect(fetchIndex, 12, { concurrency: "unbounded" });
     expect(statuses).toEqual(Arr.replicate(200, 12));
-
-    // Failure assertions scoped to this burst's window, with the burst's own access lines as their positive control.
-    const burst = yield* Process.exec("docker", ["logs", "--since", since, name]);
-    expect(burst.exitCode).toBe(0);
-    const burstLogs = `${burst.stdout}\n${burst.stderr}`;
-    expect(burstLogs).toContain("TCP_MISS/200");
-    expect(burstLogs).not.toContain("Connection to alpine_origin failed");
-    expect(burstLogs).not.toContain("Detected DEAD Parent");
+    // The burst's own lines, which show that its failures would be there too.
+    const all = yield* Process.exec("docker", ["logs", name]);
+    const burst = `${Str.slice(ready.stdout.length)(all.stdout)}\n${Str.slice(ready.stderr.length)(all.stderr)}`;
+    expect(burst).toContain("TCP_MISS/200");
+    expect(burst).not.toContain("Connection to alpine_origin failed");
+    expect(burst).not.toContain("Detected DEAD Parent");
   }),
-  { timeout: 60_000 },
 );

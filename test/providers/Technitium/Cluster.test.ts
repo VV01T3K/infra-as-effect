@@ -1,13 +1,11 @@
 /* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
 // Technitium.Cluster and the settings it serves, on two servers in containers.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Record from "effect/Record";
@@ -15,6 +13,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Technitium from "../../../src/providers/Technitium/index.ts";
 import { eventually } from "../../fixtures/Docker.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import { actions } from "../../fixtures/Plan.ts";
 import * as Nodes from "./nodes.ts";
 
@@ -27,16 +26,16 @@ const { test, beforeAll } = Test.make({
       Layer.mergeAll(
         Layer.succeed(
           Technitium.Credentials,
-          Effect.succeed({ username: Nodes.username, password: Redacted.make(password) }),
+          ca.pipe(
+            Deferred.await,
+            Effect.map((pem) => ({
+              username: Nodes.username,
+              password: Redacted.make(password),
+              ca: pem,
+            })),
+          ),
         ),
-        ca.pipe(
-          Deferred.await,
-          Effect.map(Nodes.requestInit),
-          Layer.effect(FetchHttpClient.RequestInit),
-        ),
-        // Every node here answers once it has started; only the stopped primary never does, so short call/ready
-        // timeouts avoid waiting on Linux ARP/SYN timeouts for a stopped container.
-        Layer.succeed(Technitium.ClientOptions, { callTimeout: Duration.seconds(2) }),
+        // Only a node that refuses calls is waited for, and here that is always the stopped one.
         Layer.succeed(Technitium.ClusterOptions, {
           readyTimeout: Duration.seconds(1),
           readyPoll: Duration.millis(250),
@@ -52,7 +51,6 @@ const fixture = beforeAll(
     yield* Deferred.succeed(ca, nodes.ca);
     return nodes;
   }),
-  { timeout: 120_000 },
 );
 
 const domain = "c.test.invalid";
@@ -214,7 +212,6 @@ test.provider(
               }),
           ),
         ),
-        { within: "180 seconds" },
       );
 
       /** Whether the node allows the domain. */
@@ -229,7 +226,6 @@ test.provider(
             Mismatch.make({ message: "ns2 doesn't allow the domain" }),
           ),
         ),
-        { within: "180 seconds" },
       );
 
       // Nothing changed: nothing to do.
@@ -287,9 +283,8 @@ test.provider(
       yield* hasRoles([returned, ns2], ["Secondary", "Primary"]);
       yield* answers(returned, "www.app.test.invalid", ["192.0.2.11"]);
 
-      // Rebuilt from nothing, it joins as a secondary with no other step.
-      // Technitium loses later NOTIFYs to a node replaced while one is in flight: docs/research/2026-12-06-technitium-lost-notify.md
-      yield* Effect.sleep("10 seconds");
+      // Rebuilt from nothing, it joins as a secondary with no other step. At a new address: at the old one Technitium
+      // can lose the NOTIFY of a change (docs/research/2026-12-06-technitium-lost-notify.md).
       yield* nodes.remove(returned);
       const rebuilt = yield* nodes.start("ns1");
       yield* hasRoles([rebuilt], ["none"]);
@@ -314,5 +309,4 @@ test.provider(
       const stillAllowed = yield* allows(ns2);
       expect(stillAllowed).toBe(false);
     }),
-  { timeout: 900_000 },
 );

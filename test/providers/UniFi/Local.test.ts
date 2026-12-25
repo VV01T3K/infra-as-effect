@@ -1,8 +1,8 @@
-// The UniFi resources local, on the in-memory router: what `alchemy dev` runs. Nothing here reaches a router.
-import * as Test from "@alchemy.run/test/Bun";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as UniFi from "../../../src/providers/UniFi/index.ts";
+// The UniFi resources local, on the in-memory router: what `alchemy dev` runs. Nothing here reaches a router.
+import * as Test from "../../fixtures/Harness.ts";
 import * as Refusing from "./Refusing.ts";
 import { scenarios } from "./scenarios.ts";
 
@@ -21,4 +21,4 @@ const { test } = Test.make({
   sidecar: false,
 });
 
-scenarios({ test, fake: Effect.succeed(router), timeout: 30_000 });
+scenarios({ test, fake: Effect.succeed(router) });

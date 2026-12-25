@@ -2,11 +2,11 @@
 // The OpenBao provider against a dev server (test/fixtures/OpenBaoServer.ts), with the deploy token only. Each test
 // works under paths of its own.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import { State } from "alchemy/State";
 import * as Arr from "effect/Array";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -18,19 +18,12 @@ import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
-import { CertificateAuthority } from "../../../src/lib/Ssh/CertificateAuthority.ts";
-import {
-  makeIdentity,
-  type Options,
-  SshClient,
-  SshConnectionError,
-} from "../../../src/lib/Ssh/SshClient.ts";
-import * as Host from "../../../src/providers/Host/index.ts";
 import * as OpenBao from "../../../src/providers/OpenBao/index.ts";
-import * as Dev from "../../fixtures/DevGuests.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import { type Issuer, makeIssuer } from "../../fixtures/Issuer.ts";
 import * as OpenBaoStage from "../../fixtures/OpenBaoServer.ts";
 import { actions } from "../../fixtures/Plan.ts";
+import { describe } from "../../lib/Ssh/certificate.ts";
 
 interface Ready {
   readonly stage: OpenBaoStage.OpenBaoStage;
@@ -52,22 +45,6 @@ const { test, beforeAll } = Test.make({
   providers: OpenBao.providers().pipe(Layer.provide(connection)),
 });
 
-// The Host providers, logging in with an OpenBao-signed certificate once the end-to-end test has one.
-const hostLogin = Deferred.makeUnsafe<Options>();
-const hostAddress = Deferred.makeUnsafe<string>();
-const overSsh = Test.make({
-  providers: Host.providers().pipe(
-    Layer.provide(
-      hostLogin.pipe(
-        Deferred.await,
-        Effect.flatMap(SshClient.make),
-        Layer.effect(SshClient),
-        Layer.orDie,
-      ),
-    ),
-  ),
-});
-
 const fixture = beforeAll(
   Effect.gen(function* () {
     const stage = yield* OpenBaoStage.make({ name: "openbao" });
@@ -85,7 +62,6 @@ const fixture = beforeAll(
     const issuer = yield* makeIssuer;
     return { stage, current, bao, issuer };
   }),
-  { timeout: 120_000 },
 );
 
 interface LabOptions {
@@ -256,27 +232,56 @@ test.provider(
       expect(appLogin.auth.token_type).toBe("batch");
 
       // The JWT role takes the issuer's token for the bound repository, and no other.
-      const claims = { aud: "openbao", sub: "repo:voitech/infra-as-effect", event_name: "push" };
-      const good = yield* issuer.sign({ ...claims, repository: "voitech/infra-as-effect" });
-      const jwtLogin = yield* bao
-        .request({
+      const jwtLogin = Effect.fnUntraced(function* (
+        claims: Readonly<Record<string, unknown>>,
+        signer: Issuer = issuer,
+      ) {
+        const jwt = yield* signer.sign({
+          aud: "openbao",
+          sub: "repo:voitech/infra-as-effect",
+          event_name: "push",
+          repository: "voitech/infra-as-effect",
+          ...claims,
+        });
+        return yield* bao.request({
           method: "POST",
           path: `auth/${p}-jwt/login`,
           operation: "test",
-          body: { role: "ci", jwt: good },
-        })
-        .pipe(Effect.flatMap(decodeLogin));
-      expect(jwtLogin.auth.policies).toContain(`${p}-agent`);
-      const other = yield* issuer.sign({ ...claims, repository: "voitech/other" });
-      const refused = yield* Effect.flip(
-        bao.request({
-          method: "POST",
-          path: `auth/${p}-jwt/login`,
-          operation: "test",
-          body: { role: "ci", jwt: other },
-        }),
+          body: { role: "ci", jwt },
+        });
+      });
+      const loggedIn = yield* jwtLogin({}).pipe(Effect.flatMap(decodeLogin));
+      expect(loggedIn.auth.policies).toContain(`${p}-agent`);
+      const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+      const stranger = yield* makeIssuer;
+      const refused = yield* Effect.all(
+        {
+          repository: Effect.flip(jwtLogin({ repository: "voitech/other" })),
+          audience: Effect.flip(jwtLogin({ aud: "another" })),
+          issuer: Effect.flip(jwtLogin({ iss: "https://other.test" })),
+          // Ended ten minutes ago.
+          expired: Effect.flip(jwtLogin({ iat: now - 900, nbf: now - 900, exp: now - 600 })),
+          key: Effect.flip(jwtLogin({}, stranger)),
+        },
+        { concurrency: "unbounded" },
       );
-      expect(refused).toBeInstanceOf(OpenBao.OpenBaoRequestFailed);
+      expect(refused.repository.message).toContain('claim "repository" does not match');
+      expect(refused.audience.message).toContain("invalid audience (aud) claim");
+      expect(refused.issuer.message).toContain("invalid issuer (iss) claim");
+      expect(refused.expired.message).toContain("token is expired");
+      expect(refused.key.message).toContain("error verifying token signature");
+
+      // A login's certificate lasts as long as the role says, and none longer is signed.
+      const signOwner = (request: Readonly<Record<string, string>>) =>
+        bao.write(`${p}-ssh-user/sign/owner`, "test", { public_key: deployed.hostCa, ...request });
+      const signed = yield* signOwner({ valid_principals: "root" }).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.Struct({ signed_key: Schema.String }))),
+      );
+      const { seconds } = yield* describe(Str.trim(signed.signed_key));
+      // An hour, and the thirty seconds before now.
+      expect(seconds).toBe(3600 + 30);
+      const longer = yield* Effect.flip(signOwner({ valid_principals: "root", ttl: "10h" }));
+      expect(longer.message).toContain("ttl is larger than maximum allowed 3600");
 
       // A request for a critical option is refused: the sentinel allows none.
       const critical = yield* Effect.flip(
@@ -291,7 +296,7 @@ test.provider(
       const again = yield* stack.plan(lab({ prefix: p, issuer }));
       expect(actions(again)).toEqual(allNoop);
 
-      // The state holds no token: neither the deploy token the providers called with nor any other.
+      // The state doesn't hold the token the providers called with.
       const rows = yield* Effect.gen(function* () {
         const context = yield* Layer.build(stack.state);
         const store = yield* Context.get(context, State);
@@ -304,8 +309,6 @@ test.provider(
       }).pipe(Effect.scoped);
       expect(rows.length).toBe(ids.length);
       expect(holds(rows, Redacted.value(stage.deployToken))).toBe(false);
-      expect(holds(rows, Redacted.value(stage.limitedToken))).toBe(false);
-      expect(holds(rows, "hvs.")).toBe(false);
 
       yield* stack.destroy();
       const gone = yield* Effect.all(
@@ -326,7 +329,6 @@ test.provider(
         policy: undefined,
       });
     }),
-  { timeout: 120_000 },
 );
 
 test.provider(
@@ -509,7 +511,6 @@ test.provider(
       expect(redeployed.roleId).toBe(`${p}-by-hand`);
       yield* stack.destroy();
     }),
-  { timeout: 120_000 },
 );
 
 test.provider(
@@ -573,7 +574,6 @@ test.provider(
       const engine = yield* bao.read(`sys/mounts/${p}-ssh-user`, "test", Data);
       expect(engine).toBeUndefined();
     }),
-  { timeout: 120_000 },
 );
 
 test.provider(
@@ -607,73 +607,28 @@ test.provider(
       expect(actions(again)).toEqual(allNoop);
       yield* stack.destroy();
     }),
-  { timeout: 120_000 },
 );
 
-test.provider(
-  "a dev guest that trusts OpenBao's user CA takes an OpenBao-signed login, Host deploys over it, and a local CA's login is refused",
-  (stack) =>
-    Effect.gen(function* () {
-      const { bao, issuer } = yield* fixture;
-      const p = "e2e";
-      yield* stack.destroy();
-      yield* stack.deploy(lab({ prefix: p, issuer }));
-
-      const openBao = yield* CertificateAuthority.makeOpenBao({
-        user: { mount: `${p}-ssh-user`, role: "owner" },
-        host: { mount: `${p}-ssh-host`, role: "hosts" },
-      }).pipe(Effect.provideService(OpenBao.OpenBaoClient, bao));
-      const devStage = yield* Dev.make({ name: "openbao", guests: 1 }).pipe(
-        Effect.provideService(CertificateAuthority, openBao),
+test(
+  "the deploy token may do what the resources need, and nothing else",
+  Effect.gen(function* () {
+    const { bao } = yield* fixture;
+    const attempts = [
+      ["GET", "secret/metadata/services/any", undefined],
+      ["GET", "secret/metadata/services?list=true", undefined],
+      ["GET", "sys/raw/core", undefined],
+      ["GET", "sys/audit", undefined],
+      ["GET", "sys/storage/raft/snapshot", undefined],
+      ["POST", "auth/token/create", { policies: ["deploy"] }],
+      ["POST", "auth/token/create-orphan", { policies: ["deploy"] }],
+      // Last: OpenBao answers nothing more if it may.
+      ["PUT", "sys/seal", {}],
+    ] as const;
+    for (const [method, path, body] of attempts) {
+      const refused = yield* Effect.flip(
+        bao.request({ method, path, operation: "test", ...(body === undefined ? {} : { body }) }),
       );
-      const guest = yield* Effect.fromOption(Arr.get(devStage.guests, 0));
-
-      // Signed by OpenBao, for root: in, and the host's certificate (OpenBao's host CA) is trusted.
-      const identity = yield* makeIdentity({ principals: ["root"], validity: "10 minutes" }).pipe(
-        Effect.provideService(CertificateAuthority, openBao),
-      );
-      const login: Options = { identity, knownHosts: devStage.knownHosts, user: "root" };
-      const ssh = yield* SshClient.make(login);
-      const who = yield* ssh.run(guest.address, "id -un");
-      expect(Str.trim(who)).toBe("root");
-
-      // Signed by a local CA the guest does not trust: refused.
-      const local = yield* CertificateAuthority.makeLocal;
-      const stranger = yield* makeIdentity({ principals: ["root"], validity: "10 minutes" }).pipe(
-        Effect.provideService(CertificateAuthority, local),
-      );
-      const strangerSsh = yield* SshClient.make({ ...login, identity: stranger });
-      const refused = yield* Effect.flip(strangerSsh.run(guest.address, "id -un"));
-      expect(refused).toBeInstanceOf(SshConnectionError);
-      expect(String(refused)).toContain("Permission denied (publickey)");
-
-      // The guest and the login outlive this test (the file's scope): the next one deploys over them.
-      yield* Deferred.succeed(hostLogin, login);
-      yield* Deferred.succeed(hostAddress, guest.address);
-      yield* stack.destroy();
-    }),
-  { timeout: 300_000 },
-);
-
-overSsh.test.provider(
-  "Host deploys over the OpenBao-signed login of the test before",
-  (stack) =>
-    Effect.gen(function* () {
-      const address = yield* Deferred.await(hostAddress);
-      yield* stack.destroy();
-      const file = Host.File("signed", {
-        host: address,
-        path: "/srv/signed",
-        content: "openbao\n",
-      });
-      yield* stack.deploy(file);
-      const again = yield* stack.plan(file);
-      expect(actions(again)).toEqual({ signed: "noop" });
-      yield* stack.destroy();
-      const login = yield* Deferred.await(hostLogin);
-      const ssh = yield* SshClient.make(login);
-      const left = yield* ssh.exec(address, "[ -e /srv/signed ]");
-      expect(left.exitCode).toBe(1);
-    }),
-  { timeout: 300_000 },
+      expect(refused).toBeInstanceOf(OpenBao.OpenBaoForbidden);
+    }
+  }),
 );

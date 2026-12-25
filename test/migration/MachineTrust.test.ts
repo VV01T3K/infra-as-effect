@@ -1,7 +1,6 @@
 // The owner's one-time script (`Lab.trustScript`) on a machine infra-as-script set up: its sshd already trusts the old
 // OpenBao's CA for CI, with a list of the principals root takes. Both labs' logins must work until the old one is gone.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -11,6 +10,7 @@ import { CertificateAuthority } from "../../src/lib/Ssh/CertificateAuthority.ts"
 import { makeIdentity, SshClient, SshConnectionError } from "../../src/lib/Ssh/SshClient.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
 
@@ -59,5 +59,4 @@ test(
     const other = yield* Effect.flip(login(newCa, "someone"));
     expect(other).toBeInstanceOf(SshConnectionError);
   }),
-  { timeout: 300_000 },
 );

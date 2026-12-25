@@ -3,14 +3,12 @@
 // answer DNS for a zone set up on the primary, over the web service's certificate from a CA made for the run.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -27,6 +25,7 @@ import * as Technitium from "../../src/providers/Technitium/index.ts";
 import type { Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as Tls from "../fixtures/Tls.ts";
 import * as Nodes from "../providers/Technitium/nodes.ts";
 
@@ -41,15 +40,15 @@ const { test, beforeAll } = Test.make({
     Host.providers(),
     Technitium.providers().pipe(
       Layer.provide(
-        Layer.mergeAll(
-          Layer.succeed(
-            Technitium.Credentials,
-            Effect.succeed({ username: Nodes.username, password }),
-          ),
+        Layer.succeed(
+          Technitium.Credentials,
           ca.pipe(
             Deferred.await,
-            Effect.map(Nodes.requestInit),
-            Layer.effect(FetchHttpClient.RequestInit),
+            Effect.map((pem) => ({
+              username: Nodes.username,
+              password,
+              ca: pem,
+            })),
           ),
         ),
       ),
@@ -102,7 +101,6 @@ const fixture = beforeAll(
     yield* fs.remove(path.join(directory, "ca.key"));
     return { guests, drifted };
   }),
-  { timeout: 300_000 },
 );
 
 type Fixture = Effect.Success<typeof fixture>;
@@ -217,7 +215,7 @@ test.provider(
         for (const guest of guests) {
           const answer = yield* Nodes.resolve4(guest.address, "www.app.test.invalid").pipe(
             Effect.filterOrFail(Arr.isReadonlyArrayNonEmpty),
-            eventually({ within: "60 seconds" }),
+            eventually(),
           );
           expect(answer).toEqual(["10.9.8.7"]);
           // The lab's names: a host, a host at a name (CNAME), and the routes at the proxy, the public one too.
@@ -231,7 +229,7 @@ test.provider(
             (name) =>
               Nodes.resolve4(guest.address, name).pipe(
                 Effect.filterOrFail(Arr.isReadonlyArrayNonEmpty),
-                eventually({ within: "60 seconds" }),
+                eventually(),
               ),
             { concurrency: 1 },
           );
@@ -262,7 +260,7 @@ test.provider(
             Effect.filterOrFail(Str.startsWith(`subject=CN=${name}.`), (subject) =>
               Unexpected.make({ message: `the web service serves ${subject}, not ${name}'s` }),
             ),
-            eventually({ within: "2 minutes" }),
+            eventually(),
           );
         yield* serving("ns1");
         // The certificate (with its key) on standard input, never in a command line an error could print.
@@ -283,7 +281,7 @@ test.provider(
         yield* serving("ns1");
         const gone = yield* Nodes.resolve4(first.address, "shop.pub.test.invalid").pipe(
           Effect.filterOrFail(Arr.isReadonlyArrayEmpty),
-          eventually({ within: "60 seconds" }),
+          eventually(),
         );
         expect(gone).toEqual([]);
 
@@ -295,5 +293,4 @@ test.provider(
         Effect.onError(() => stack.destroy().pipe(Effect.ignore)),
       );
     }),
-  { timeout: 900_000 },
 );

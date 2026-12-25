@@ -2,11 +2,10 @@
 // The UniFi resources live: the scenarios of Local.test.ts through an HTTPS stub of the router's APIs (Stub.ts), and
 // the certificate pin.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
+import * as Tls from "node:tls";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -17,6 +16,7 @@ import * as Str from "effect/String";
 import * as UniFi from "../../../src/providers/UniFi/index.ts";
 import { LiveRouter } from "../../../src/providers/UniFi/Live.ts";
 import { type PortSettings, Router } from "../../../src/providers/UniFi/Router.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import { actions } from "../../fixtures/Plan.ts";
 import * as Refusing from "./Refusing.ts";
 import { scenarios } from "./scenarios.ts";
@@ -53,7 +53,38 @@ const fixture = beforeAll(
   }),
 );
 
-scenarios({ test, fake: fixture.pipe(Effect.as(router)), timeout: 60_000 });
+scenarios({ test, fake: fixture.pipe(Effect.as(router)) });
+
+/** A TLS server with `certificate` that only counts: the connections made to it, and what came over them. */
+const impostorWith = (certificate: Stub.Certificate) =>
+  Effect.gen(function* () {
+    const seen = { connections: 0, bytes: 0 };
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<Tls.Server>((resume) => {
+        const made = Tls.createServer({ cert: certificate.certificate, key: certificate.key });
+        made.on("connection", () => {
+          seen.connections += 1;
+        });
+        made.on("secureConnection", (socket) => {
+          socket.on("data", (data) => {
+            seen.bytes += data.length;
+          });
+        });
+        made.listen(0, "127.0.0.1", () => {
+          resume(Effect.succeed(made));
+        });
+      }),
+      (running) =>
+        Effect.callback<void>((resume) => {
+          running.close(() => {
+            resume(Effect.void);
+          });
+        }),
+    );
+    const address = server.address();
+    const port = typeof address === "object" ? address?.port : undefined;
+    return { url: `https://127.0.0.1:${port}`, seen };
+  });
 
 /** The live router over `connection`, for one call. */
 const withRouter = <A, E>(
@@ -81,20 +112,14 @@ test(
     // Another server at another address, with a certificate for the same name and another key.
     const impostorCertificate = yield* Stub.makeCertificate();
     yield* Effect.gen(function* () {
-      const impostor = yield* Stub.serve(UniFi.Fake.make(), impostorCertificate);
-      const [took, refused] = yield* withRouter(
-        connectionTo(impostor, certificate.certificate),
-        (live) => live.networks.list,
-      ).pipe(Effect.flip, Effect.timed);
+      const impostor = yield* impostorWith(impostorCertificate);
+      const toImpostor = { ...connectionTo(stub, certificate.certificate), url: impostor.url };
+      const refused = yield* Effect.flip(withRouter(toImpostor, (live) => live.networks.list));
       expect(refused).toBeInstanceOf(UniFi.RouterCertificateRefused);
-      // Not retried: Alchemy's policy would back off for some 20 seconds first.
-      expect(took.pipe(Duration.toSeconds)).toBeLessThan(5);
-      const login = yield* Effect.flip(
-        withRouter(connectionTo(impostor, certificate.certificate), (live) => live.clients.list),
-      );
+      const login = yield* Effect.flip(withRouter(toImpostor, (live) => live.clients.list));
       expect(login).toBeInstanceOf(UniFi.RouterCertificateRefused);
-      // Neither the API key nor the login reached it.
-      expect(impostor.requests).toEqual([]);
+      // One connection each, as a refusal isn't tried again; neither the API key nor the login came over one.
+      expect(impostor.seen).toEqual({ connections: 2, bytes: 0 });
     }).pipe(Effect.scoped);
 
     // Pinned to the impostor's certificate, the real router is refused the same way.
@@ -229,7 +254,6 @@ test(
     expect(reads).toHaveLength(3);
     expect(sent).toContain(`PUT /proxy/network/api/s/default/rest/device/${device.id}`);
   }),
-  { timeout: 30_000 },
 );
 
 test(
@@ -266,7 +290,6 @@ test(
       : [];
     expect(Arr.sort(names, Order.String)).toEqual(["port 1", "port 2", "port 3"]);
   }),
-  { timeout: 30_000 },
 );
 
 test(
@@ -298,5 +321,4 @@ test(
     expect(failed).toBeInstanceOf(UniFi.RouterRequestFailed);
     expect(String(failed)).toContain("does not have the settings written");
   }),
-  { timeout: 30_000 },
 );

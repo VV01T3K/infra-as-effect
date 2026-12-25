@@ -382,7 +382,14 @@ export const openFromBackup = Effect.fn("OpenBaoServer.openFromBackup")(function
     const { rootToken: temporary } = yield* initialize(server);
     yield* restoreSnapshot(server, { snapshot: `${into}/openbao.snap`, token: temporary });
   }).pipe(Effect.ensuring(ssh.run(job.host, `rm -rf ${quote(into)}`).pipe(Effect.ignore)));
-  yield* holds.pipe(Effect.retry({ schedule: Schedule.spaced("2 seconds"), times: 60 }));
+  // Until it has applied the snapshot, for five minutes, or its container has ended.
+  yield* holds.pipe(
+    Effect.retry({
+      schedule: Schedule.spaced("2 seconds"),
+      times: 150,
+      while: (error) => !/is not running|No such container/.test(error.message),
+    }),
+  );
 });
 
 const Token = Schema.Struct({ auth: Schema.Struct({ client_token: Schema.String }) });

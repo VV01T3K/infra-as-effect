@@ -1,6 +1,5 @@
 // Accounts on a guest are added and removed by resources the engine runs in parallel: none of the edits is lost.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -8,6 +7,7 @@ import { addUser, deleteUser } from "../../src/Backups/Restic.ts";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
 import { quote } from "../../src/lib/Ssh/SshClient.ts";
 import { alpineImage, docker, imageRef } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
 
@@ -35,5 +35,4 @@ echo removed; grep -c '^acct' /etc/passwd /etc/group /etc/shadow || true`;
       "added\n/etc/passwd:8\n/etc/group:8\n/etc/shadow:8\nremoved\n/etc/passwd:0\n/etc/group:0\n/etc/shadow:0",
     );
   }),
-  { timeout: 120_000 },
 );

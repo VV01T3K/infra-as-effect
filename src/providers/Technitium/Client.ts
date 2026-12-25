@@ -1,6 +1,5 @@
 import * as Technitium from "@distilled.cloud/technitium";
 import * as User from "@distilled.cloud/technitium/user";
-import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -19,18 +18,7 @@ export type NodeError = NodeUnreachable | TechnitiumForbidden | TechnitiumReques
 export type Requirements = Credentials | HttpClient.HttpClient;
 
 /** How long a call may take before the node counts as not answering. */
-const defaultCallTimeout = Duration.seconds(30);
-
-export interface ClientOptions {
-  /** How long one HTTP call to a node may take before the node counts as unreachable. */
-  readonly callTimeout: Duration.Duration;
-}
-
-/** The client's settings, read when a provider calls a node. Tests shorten the timeout; deploys keep the default. */
-export const ClientOptions = Context.Reference<ClientOptions>(
-  "infra-as-effect/Technitium/Client/ClientOptions",
-  { defaultValue: () => ({ callTimeout: defaultCallTimeout }) },
-);
+const callTimeout = Duration.seconds(30);
 
 type Call<A> = Effect.Effect<
   A,
@@ -52,7 +40,7 @@ const callWith = <A>(
   token: Redacted.Redacted,
   operation: string,
   effect: Call<A>,
-  timeout: Duration.Input = defaultCallTimeout,
+  timeout: Duration.Input = callTimeout,
   refusal = false,
 ): Effect.Effect<A, NodeError, HttpClient.HttpClient> => {
   const fields = (error: Error) => ({ url, operation, reason: reasonOf(error) });
@@ -121,7 +109,6 @@ const trusting =
 export const session = Effect.fnUntraced(function* (url: string) {
   const login = yield* yield* Credentials;
   const tls = trusting(login.ca);
-  const { callTimeout } = yield* ClientOptions;
   const context = yield* Effect.context<HttpClient.HttpClient>();
   const origin = yield* Technitium.normalizeApiUrl(url).pipe(
     Effect.mapError((error) =>

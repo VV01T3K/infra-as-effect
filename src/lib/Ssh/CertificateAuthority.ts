@@ -26,6 +26,9 @@ const notOpened = (cause: Error) =>
     cause,
   });
 
+/** How far before now a local certificate becomes valid, in seconds: for clocks that run behind this computer's. */
+const backdated = 5 * 60;
+
 export interface SignRequest {
   /** The OpenSSH public key to certify, as in a `.pub` file. */
   readonly publicKey: string;
@@ -96,7 +99,7 @@ export class CertificateAuthority extends Context.Service<
             "-n",
             principals,
             "-V",
-            `+${Math.ceil(Duration.toSeconds(validity))}s`,
+            `-${backdated}s:+${Math.ceil(Duration.toSeconds(validity))}s`,
             ...(kind === "host" ? ["-h"] : []),
             `${key}.pub`,
           ]);

@@ -2,7 +2,6 @@
 // The Proxmox.Lxc tests, shared by live (Proxmox VE's API) and local (dev-guest containers). Each file supplies an
 // Environment: where guests go, and how a test sees them without the provider.
 import bun, { expect } from "bun:test";
-import type * as Test from "@alchemy.run/test/Bun";
 import * as Core from "@alchemy.run/test/Core";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import { DestroyError } from "alchemy/Apply";
@@ -10,7 +9,6 @@ import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as State from "alchemy/State";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -20,6 +18,7 @@ import * as Str from "effect/String";
 import { createConfig, type Observed } from "../../../src/providers/Proxmox/Config.ts";
 import * as Proxmox from "../../../src/providers/Proxmox/index.ts";
 import type { ProxmoxNode } from "../../../src/providers/Proxmox/Node.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import { actions } from "../../fixtures/Plan.ts";
 
 /** A guest as a test sees it, past the provider. */
@@ -54,8 +53,6 @@ export interface Environment {
   /** From now on the token has every privilege again. */
   readonly allowAll: Effect.Effect<void, unknown>;
 }
-
-type Harness = ReturnType<typeof Test.make>;
 
 const props = (
   environment: Environment,
@@ -128,6 +125,19 @@ const createOutside = (environment: Environment, vmid: number) =>
     yield* environment.outside.start(guest);
   });
 
+/**
+ * Someone else's guest is at the vmid now, as far as a stack can tell: only its tag says whose a guest is, and this one
+ * has none.
+ */
+const takeOver = (environment: Environment, vmid: number) =>
+  environment.outside.update(
+    { node: environment.node, vmid },
+    { hostname: `theirs-${vmid}`, memory: "512" },
+    ["tags"],
+    [],
+    undefined,
+  );
+
 /** Deletes a guest without the stack. */
 const destroyOutside = (environment: Environment, vmid: number) =>
   Effect.gen(function* () {
@@ -155,13 +165,9 @@ export interface Vmids {
   readonly live: number;
   readonly adopt: number;
   readonly forbidden: number;
-  readonly replace: number;
-  readonly retain: number;
   readonly privileges: number;
   readonly mounts: number;
-  readonly adoptRestart: number;
   readonly pending: number;
-  readonly pendingMounts: number;
   readonly binds: number;
 }
 
@@ -170,35 +176,31 @@ export type Scenario = keyof Vmids;
 /** Scenarios that mutate shared token or ACL state and must never overlap any other scenario. */
 const exclusiveScenarios: ReadonlySet<Scenario> = new Set(["forbidden", "privileges", "binds"]);
 
-const deadlineMarginMs = 5_000;
-
 export const scenarios = ({
   test,
   options,
   environment,
   vmids,
   only,
-  timeout,
   concurrency = 1,
 }: {
-  readonly test: Harness["test"];
+  readonly test: Test.Harness["test"];
   /** Passed to `Test.make`: needed to run independent scenarios concurrently with private scratch stacks. */
   readonly options?: Core.MakeOptions;
   readonly environment: Effect.Effect<Environment, unknown>;
   readonly vmids: Vmids;
   /** The scenarios this file runs; every one when left out. */
   readonly only?: ReadonlyArray<Scenario>;
-  readonly timeout: number;
   /** Max independent scenarios to run concurrently; exclusive ACL/token scenarios always run alone. */
   readonly concurrency?: number;
 }) => {
   const limit = Math.max(1, concurrency);
   const semaphore = Semaphore.makeUnsafe(limit);
-  const concurrent: Array<Parameters<Harness["test"]["provider"]>> = [];
-  const exclusive: Array<Parameters<Harness["test"]["provider"]>> = [];
+  const concurrent: Array<Parameters<Test.Harness["test"]["provider"]>> = [];
+  const exclusive: Array<Parameters<Test.Harness["test"]["provider"]>> = [];
 
   /** Collects `scenario` if this file runs it; independent scenarios register before exclusive ones. */
-  const provider = (scenario: Scenario, ...args: Parameters<Harness["test"]["provider"]>) => {
+  const provider = (scenario: Scenario, ...args: Parameters<Test.Harness["test"]["provider"]>) => {
     if (only !== undefined && !only.includes(scenario)) return;
     if (options !== undefined && limit > 1 && !exclusiveScenarios.has(scenario)) {
       concurrent.push(args);
@@ -237,8 +239,7 @@ export const scenarios = ({
 
         // Someone else's guest took the vmid since: a new guest for the resource, which the adoption gate refuses
         // unless adopted. Refused, the stack neither changes nor deletes it.
-        yield* destroyOutside(env, vmid);
-        yield* createOutside(env, vmid);
+        yield* takeOver(env, vmid);
         const theirs = yield* observed(env, vmid);
         const taken = yield* stack.plan(guest);
         expect(actions(taken)["guest"]).toBe("replace");
@@ -256,29 +257,50 @@ export const scenarios = ({
         expect(actions(converged)).toEqual({ guest: "noop", "guest-restart": "noop" });
 
         // Another guest takes the vmid again: removing the stack deletes nothing of it.
-        yield* destroyOutside(env, vmid);
-        yield* createOutside(env, vmid);
+        yield* takeOver(env, vmid);
         const retaken = yield* observed(env, vmid);
         yield* stack.destroy();
         const kept = yield* observed(env, vmid);
         expect(kept).toEqual(retaken);
         yield* destroyOutside(env, vmid);
       }),
-    { timeout },
   );
 
   provider(
     "live",
-    "applies memory and a new mount point to a running guest without a restart, and restarts for a feature as a step of its own",
+    "refuses to remove or replace a guest unasked, applies memory and a new mount point without a restart, and restarts for a feature as a step of its own",
     (stack) =>
       Effect.gen(function* () {
         const env = yield* environment;
         const vmid = vmids.live;
         const guest = (overrides: Partial<Proxmox.LxcProps>) =>
-          Proxmox.Lxc("guest", props(env, vmid, overrides)).pipe(RemovalPolicy.destroy());
+          Proxmox.Lxc("guest", props(env, vmid, { disk: 2, ...overrides })).pipe(
+            RemovalPolicy.destroy(),
+          );
         yield* stack.destroy();
-        yield* stack.deploy(guest({}));
+        yield* stack.deploy(Proxmox.Lxc("guest", props(env, vmid, { disk: 2 })));
         const before = yield* observed(env, vmid);
+
+        // A deploy that would remove it is refused. On purpose, it takes two deploys: one that lifts the protection, one
+        // that removes.
+        const removed: unknown = yield* Effect.flip(stack.deploy(Effect.void));
+        expect(removed).toBeInstanceOf(RemovalPolicy.ProtectedResource);
+        yield* stack.deploy(guest({}));
+
+        // A change that needs a new guest fails the plan unless replacement is allowed.
+        const privileged: unknown = yield* Effect.flip(stack.plan(guest({ unprivileged: false })));
+        expect(privileged).toBeInstanceOf(Proxmox.ReplacementRequired);
+        const smaller: unknown = yield* Effect.flip(stack.deploy(guest({ disk: 1 })));
+        expect(smaller).toBeInstanceOf(Proxmox.ReplacementRequired);
+        const moved: unknown = yield* Effect.flip(stack.plan(guest({ vmid: vmid + 1 })));
+        expect(moved).toBeInstanceOf(Proxmox.ReplacementRequired);
+        const allowed = yield* stack.plan(guest({ unprivileged: false, allowReplacement: true }));
+        expect(actions(allowed)).toEqual({ guest: "replace", "guest-restart": "update" });
+        // A new template only seeds new guests: no change.
+        const template = yield* stack.plan(guest({ template: `${env.template}-newer` }));
+        expect(actions(template)).toEqual({ guest: "noop", "guest-restart": "noop" });
+        const untouched = yield* observed(env, vmid);
+        expect(untouched).toEqual(before);
 
         const memory = yield* stack.plan(guest({ memory: 384 }));
         expect(actions(memory)).toEqual({ guest: "update", "guest-restart": "noop" });
@@ -322,33 +344,45 @@ export const scenarios = ({
         const gone = yield* exists(env, vmid);
         expect(gone).toBe(false);
       }),
-    { timeout },
   );
 
   provider(
     "adopt",
-    "takes over an existing guest only when adopted, and finds it again after the state is lost",
+    "takes over an existing guest only when adopted, restarts it in the restart step, and finds it again after the state is lost",
     (stack) =>
       Effect.gen(function* () {
         const env = yield* environment;
         const vmid = vmids.adopt;
+        const id = { node: env.node, vmid };
         yield* stack.destroy();
         yield* createOutside(env, vmid);
         const theirs = yield* observed(env, vmid);
-        const guest = Proxmox.Lxc("guest", props(env, vmid)).pipe(RemovalPolicy.destroy());
+        const before = yield* env.outside.config(id, { current: true });
+        // Its console mode is another than theirs, which takes a restart.
+        const guest = Proxmox.Lxc("guest", props(env, vmid, { console: "shell" })).pipe(
+          RemovalPolicy.destroy(),
+        );
 
         const refused: unknown = yield* Effect.flip(stack.deploy(guest));
         expect(refused).toBeInstanceOf(OwnedBySomeoneElse);
         const untouched = yield* observed(env, vmid);
         expect(untouched).toEqual(theirs);
 
+        const plan = yield* stack.plan(guest.pipe(adopt(true)));
+        expect(actions(plan)).toEqual({ guest: "adopted", "guest-restart": "create" });
         yield* stack.deploy(guest.pipe(adopt(true)));
         const adopted = yield* observed(env, vmid);
-        // Changed in place, as any update: the same guest, not a second one.
+        expect(adopted.running).toBe(true);
         expect(adopted.hostname).toBe(`guest-${vmid}`);
         expect(adopted.memory).toBe(256);
-        expect(adopted.pid).toBe(theirs.pid);
         expect(adopted.tags).toHaveLength(1);
+        expect(adopted.pid).not.toBe(theirs.pid);
+        const waiting = yield* env.outside.pending(id);
+        expect(waiting).toEqual([]);
+        // Changed in place, not made anew: a new guest's network card has another address.
+        const after = yield* env.outside.config(id, { current: true });
+        expect(before?.["net0"]).toContain("hwaddr=");
+        expect(after?.["net0"]).toBe(before?.["net0"]);
 
         // The state is lost: the guest carries the resource's tag, so it is found again, not created twice.
         yield* loseState(stack);
@@ -357,7 +391,7 @@ export const scenarios = ({
         expect(actions(rebuilt)).toEqual({ guest: "adopted", "guest-restart": "create" });
         yield* stack.deploy(guest);
         const same = yield* observed(env, vmid);
-        expect(same.pid).toBe(theirs.pid);
+        expect(same.pid).toBe(adopted.pid);
         const settled = yield* stack.plan(guest);
         expect(actions(settled)).toEqual({ guest: "noop", "guest-restart": "noop" });
 
@@ -365,7 +399,6 @@ export const scenarios = ({
         const gone = yield* exists(env, vmid);
         expect(gone).toBe(false);
       }),
-    { timeout },
   );
 
   provider(
@@ -409,8 +442,7 @@ export const scenarios = ({
         yield* env.denyGuest(vmid);
         yield* Effect.flip(stack.deploy(Effect.void));
         yield* env.allowAll;
-        yield* destroyOutside(env, vmid);
-        yield* createOutside(env, vmid);
+        yield* takeOver(env, vmid);
         const theirs = yield* observed(env, vmid);
         const taken: unknown = yield* Effect.flip(stack.deploy(guest));
         expect(taken).toBeInstanceOf(OwnedBySomeoneElse);
@@ -425,66 +457,6 @@ export const scenarios = ({
       }).pipe(
         Effect.ensuring(Effect.orDie(environment.pipe(Effect.flatMap((env) => env.allowAll)))),
       ),
-    { timeout },
-  );
-
-  provider(
-    "replace",
-    "a change that needs a new guest fails the plan unless replacement is allowed",
-    (stack) =>
-      Effect.gen(function* () {
-        const env = yield* environment;
-        const vmid = vmids.replace;
-        const guest = (overrides: Partial<Proxmox.LxcProps>) =>
-          Proxmox.Lxc("guest", props(env, vmid, { disk: 2, ...overrides })).pipe(
-            RemovalPolicy.destroy(),
-          );
-        yield* stack.destroy();
-        yield* stack.deploy(guest({}));
-        const before = yield* observed(env, vmid);
-
-        const privileged: unknown = yield* Effect.flip(stack.plan(guest({ unprivileged: false })));
-        expect(privileged).toBeInstanceOf(Proxmox.ReplacementRequired);
-        const smaller: unknown = yield* Effect.flip(stack.deploy(guest({ disk: 1 })));
-        expect(smaller).toBeInstanceOf(Proxmox.ReplacementRequired);
-        const moved: unknown = yield* Effect.flip(stack.plan(guest({ vmid: vmid + 1 })));
-        expect(moved).toBeInstanceOf(Proxmox.ReplacementRequired);
-        // A new template only seeds new guests: no change.
-        const template = yield* stack.plan(guest({ template: `${env.template}-newer` }));
-        expect(actions(template)).toEqual({ guest: "noop", "guest-restart": "noop" });
-
-        const allowed = yield* stack.plan(guest({ unprivileged: false, allowReplacement: true }));
-        expect(actions(allowed)).toEqual({ guest: "replace", "guest-restart": "update" });
-        const after = yield* observed(env, vmid);
-        expect(after.pid).toBe(before.pid);
-        yield* stack.destroy();
-        const gone = yield* exists(env, vmid);
-        expect(gone).toBe(false);
-      }),
-    { timeout },
-  );
-
-  provider(
-    "retain",
-    "a deploy that would remove a guest is refused, and leaves it running",
-    (stack) =>
-      Effect.gen(function* () {
-        const env = yield* environment;
-        const vmid = vmids.retain;
-        yield* stack.destroy();
-        yield* stack.deploy(Proxmox.Lxc("guest", props(env, vmid)));
-        const before = yield* observed(env, vmid);
-        const refused: unknown = yield* Effect.flip(stack.deploy(Effect.void));
-        expect(refused).toBeInstanceOf(RemovalPolicy.ProtectedResource);
-        const after = yield* observed(env, vmid);
-        expect(after.pid).toBe(before.pid);
-        // On purpose, it takes two deploys: one that lifts the protection, one that removes.
-        yield* stack.deploy(Proxmox.Lxc("guest", props(env, vmid)).pipe(RemovalPolicy.destroy()));
-        yield* stack.destroy();
-        const gone = yield* exists(env, vmid);
-        expect(gone).toBe(false);
-      }),
-    { timeout },
   );
 
   provider(
@@ -507,11 +479,10 @@ export const scenarios = ({
       }).pipe(
         Effect.ensuring(Effect.orDie(environment.pipe(Effect.flatMap((env) => env.allowAll)))),
       ),
-    { timeout },
   );
   provider(
     "mounts",
-    "keeps each mount point's volume when one before it is removed, and applies a backup flag without a restart",
+    "a guest's mount points keep their volumes whatever pending changes move and when one before them is removed, and take a backup flag and a new size at once",
     (stack) =>
       Effect.gen(function* () {
         const env = yield* environment;
@@ -526,47 +497,77 @@ export const scenarios = ({
         const first = yield* env.outside.config(id, { current: true });
         const volumeA = volumeAt(first, "/srv/a");
         const volumeB = volumeAt(first, "/srv/b");
+        const keyA = mountKeyAt(first, "/srv/a");
+        const keyB = mountKeyAt(first, "/srv/b");
         expect(volumeA).toBeDefined();
         expect(volumeB).toBeDefined();
-        // Someone mounts /srv/b read-only: an option the props do not describe, which stays.
-        const keyB = mountKeyAt(first, "/srv/b");
+
+        // Someone mounts /srv/a read-only, an option the props do not describe, and moves /srv/b's volume onto it, both
+        // pending: the deploy keeps the first and takes the second back. One restart applies what is left.
         yield* env.outside.update(
           id,
-          { [keyB]: `${mountAt(first, "/srv/b") ?? ""},ro=1` },
+          {
+            [keyA]: `${mountAt(first, "/srv/a") ?? ""},ro=1`,
+            [keyB]: Str.replace("mp=/srv/b", "mp=/srv/a")(mountAt(first, "/srv/b") ?? ""),
+          },
           [],
           [],
           undefined,
         );
+        yield* stack.deploy(guest([a, b]));
+        const readOnly = yield* env.outside.pending(id);
+        expect(Arr.map(readOnly, (item) => item.key)).toEqual([keyA]);
         yield* env.outside.reboot(id);
+        const restarted = yield* env.outside.config(id, { current: true });
+        expect([volumeAt(restarted, "/srv/a"), volumeAt(restarted, "/srv/b")]).toEqual([
+          volumeA,
+          volumeB,
+        ]);
+        expect(mountAt(restarted, "/srv/a")).toContain("ro=1");
         const before = yield* observed(env, vmid);
 
         // The backup flag applies to the running guest at once.
-        const backup = [a, { ...b, backup: true }];
+        const backup = [{ ...a, backup: true }, b];
         const flagged = yield* stack.plan(guest(backup));
         expect(actions(flagged)).toEqual({ guest: "update", "guest-restart": "noop" });
         yield* stack.deploy(guest(backup));
-        const afterFlag = yield* observed(env, vmid);
-        expect(afterFlag.pid).toBe(before.pid);
         const running = yield* env.outside.config(id, { current: true });
-        expect(mountAt(running, "/srv/b")).toContain("backup=1");
-        expect(mountAt(running, "/srv/b")).toContain("ro=1");
+        expect(mountAt(running, "/srv/a")).toContain("backup=1");
+        expect(mountAt(running, "/srv/a")).toContain("ro=1");
+
+        // Someone moves /srv/b's volume away, pending, while the props grow it and back it up: one deploy does all,
+        // leaving nothing pending.
+        const away = Str.replace("mp=/srv/b", "mp=/srv/c")(mountAt(running, "/srv/b") ?? "");
+        yield* env.outside.update(id, { [keyB]: away }, [], [], undefined);
+        const grown = { ...b, size: 2, backup: true };
+        yield* stack.deploy(guest([{ ...a, backup: true }, grown]));
+        const afterGrowth = yield* env.outside.pending(id);
+        expect(afterGrowth).toEqual([]);
+        const grownB = (config: Observed | undefined) => {
+          expect(volumeAt(config, "/srv/b")).toBe(volumeB);
+          expect(mountAt(config, "/srv/b")).toContain("size=2G");
+          expect(mountAt(config, "/srv/b")).toContain("backup=1");
+        };
+        const last = yield* env.outside.config(id, { current: true });
+        grownB(last);
+        const same = yield* observed(env, vmid);
+        expect(same.pid).toBe(before.pid);
 
         // Removing the first mount point detaches its volume at the restart; /srv/b keeps its own.
-        const removal = yield* stack.plan(guest([{ ...b, backup: true }]));
+        const removal = yield* stack.plan(guest([grown]));
         expect(actions(removal)).toEqual({ guest: "update", "guest-restart": "update" });
-        yield* stack.deploy(guest([{ ...b, backup: true }]));
+        yield* stack.deploy(guest([grown]));
         const after = yield* env.outside.config(id, { current: true });
-        expect(volumeAt(after, "/srv/b")).toBe(volumeB);
+        grownB(after);
         expect(mountAt(after, "/srv/a")).toBeUndefined();
         // Proxmox VE keeps the detached volume as an unused disk.
         expect(Record.values(after ?? {})).toContain(volumeA);
-        const settled = yield* stack.plan(guest([{ ...b, backup: true }]));
+        const settled = yield* stack.plan(guest([grown]));
         expect(actions(settled)).toEqual({ guest: "noop", "guest-restart": "noop" });
         yield* stack.destroy();
         const gone = yield* exists(env, vmid);
         expect(gone).toBe(false);
       }),
-    { timeout },
   );
 
   provider(
@@ -633,38 +634,6 @@ export const scenarios = ({
         const gone = yield* exists(env, vmid);
         expect(gone).toBe(false);
       }),
-    { timeout },
-  );
-
-  provider(
-    "adoptRestart",
-    "adopting a running guest that needs a restart restarts it in the restart step; the next plan is empty",
-    (stack) =>
-      Effect.gen(function* () {
-        const env = yield* environment;
-        const vmid = vmids.adoptRestart;
-        yield* stack.destroy();
-        yield* createOutside(env, vmid);
-        const theirs = yield* observed(env, vmid);
-        const guest = Proxmox.Lxc("guest", props(env, vmid, { console: "shell" })).pipe(
-          adopt(true),
-          RemovalPolicy.destroy(),
-        );
-        const plan = yield* stack.plan(guest);
-        expect(actions(plan)).toEqual({ guest: "adopted", "guest-restart": "create" });
-        yield* stack.deploy(guest);
-        const adopted = yield* observed(env, vmid);
-        expect(adopted.running).toBe(true);
-        expect(adopted.pid).not.toBe(theirs.pid);
-        const waiting = yield* env.outside.pending({ node: env.node, vmid });
-        expect(waiting).toEqual([]);
-        const settled = yield* stack.plan(guest);
-        expect(actions(settled)).toEqual({ guest: "noop", "guest-restart": "noop" });
-        yield* stack.destroy();
-        const gone = yield* exists(env, vmid);
-        expect(gone).toBe(false);
-      }),
-    { timeout },
   );
 
   provider(
@@ -736,115 +705,25 @@ export const scenarios = ({
         const gone = yield* exists(env, vmid);
         expect(gone).toBe(false);
       }),
-    { timeout },
-  );
-  provider(
-    "pendingMounts",
-    "a running guest's mount points keep their volumes whatever pending changes move, and a deploy that takes one back applies the rest at once",
-    (stack) =>
-      Effect.gen(function* () {
-        const env = yield* environment;
-        const vmid = vmids.pendingMounts;
-        const id = { node: env.node, vmid };
-        const a = { path: "/srv/a", storage: "local-lvm", size: 1 };
-        const b = { path: "/srv/b", storage: "local-lvm", size: 1 };
-        const guest = (mountPoints: ReadonlyArray<Proxmox.MountPoint>) =>
-          Proxmox.Lxc("guest", props(env, vmid, { mountPoints })).pipe(RemovalPolicy.destroy());
-        yield* stack.destroy();
-        yield* stack.deploy(guest([a, b]));
-        const first = yield* env.outside.config(id, { current: true });
-        const volumeA = volumeAt(first, "/srv/a");
-        const volumeB = volumeAt(first, "/srv/b");
-        const keyA = mountKeyAt(first, "/srv/a");
-        const keyB = mountKeyAt(first, "/srv/b");
-
-        // Someone moves /srv/a's volume onto /srv/b, pending: the deploy takes it back and keeps /srv/b's.
-        const onto = Str.replace("mp=/srv/a", "mp=/srv/b")(mountAt(first, "/srv/a") ?? "");
-        yield* env.outside.update(id, { [keyA]: onto }, [], [], undefined);
-        yield* stack.deploy(guest([a, b]));
-        const afterOnto = yield* env.outside.pending(id);
-        expect(afterOnto).toEqual([]);
-        yield* env.outside.reboot(id);
-        const restarted = yield* env.outside.config(id, { current: true });
-        expect([volumeAt(restarted, "/srv/a"), volumeAt(restarted, "/srv/b")]).toEqual([
-          volumeA,
-          volumeB,
-        ]);
-
-        // Someone moves /srv/b's volume away, pending, while the props grow it and back it up: one deploy does all,
-        // leaving nothing pending.
-        const away = Str.replace("mp=/srv/b", "mp=/srv/c")(mountAt(restarted, "/srv/b") ?? "");
-        yield* env.outside.update(id, { [keyB]: away }, [], [], undefined);
-        const grown = [a, { ...b, size: 2, backup: true }];
-        yield* stack.deploy(guest(grown));
-        const settled = yield* stack.plan(guest(grown));
-        expect(actions(settled)).toEqual({ guest: "noop", "guest-restart": "noop" });
-        const afterGrowth = yield* env.outside.pending(id);
-        expect(afterGrowth).toEqual([]);
-        const last = yield* env.outside.config(id, { current: true });
-        const grownB = (config: typeof last) => {
-          expect(volumeAt(config, "/srv/b")).toBe(volumeB);
-          expect(mountAt(config, "/srv/b")).toContain("size=2G");
-          expect(mountAt(config, "/srv/b")).toContain("backup=1");
-        };
-        grownB(last);
-
-        // Someone mounts /srv/a read-only, pending: an option the props do not describe, which the deploy keeps.
-        // One restart applies it, and /srv/b is still the grown volume.
-        yield* env.outside.update(
-          id,
-          { [keyA]: `${mountAt(last, "/srv/a") ?? ""},ro=1` },
-          [],
-          [],
-          undefined,
-        );
-        yield* stack.deploy(guest(grown));
-        const readOnly = yield* env.outside.pending(id);
-        expect(Arr.map(readOnly, (item) => item.key)).toEqual([keyA]);
-        yield* env.outside.reboot(id);
-        const applied = yield* env.outside.config(id, { current: true });
-        expect(mountAt(applied, "/srv/a")).toContain("ro=1");
-        grownB(applied);
-        const unchanged = yield* stack.plan(guest(grown));
-        expect(actions(unchanged)).toEqual({ guest: "noop", "guest-restart": "noop" });
-        yield* stack.destroy();
-        const gone = yield* exists(env, vmid);
-        expect(gone).toBe(false);
-      }),
-    { timeout },
   );
 
   // Register independent scenarios concurrently (bounded by `semaphore`) before exclusive ACL/token scenarios.
   if (options !== undefined) {
-    const batches = Math.max(1, Math.ceil(concurrent.length / limit));
-    for (const [name, fn, opts] of concurrent) {
-      const testTimeout = typeof opts === "number" ? opts : opts?.timeout;
-      // Outer Bun timeout accounts for semaphore queuing; per-scenario execution still enforces `testTimeout`.
-      const bunOpts =
-        testTimeout === undefined || batches === 1
-          ? opts
-          : typeof opts === "number"
-            ? testTimeout * batches
-            : { ...opts, timeout: testTimeout * batches };
+    for (const [name, body] of concurrent) {
       bun.test.concurrent(
         name,
         () => {
           const scratch = Core.scratchStack(options, name);
-          const body = fn(scratch);
-          const bounded =
-            testTimeout === undefined || testTimeout <= deadlineMarginMs * 2
-              ? body
-              : body.pipe(Effect.timeout(Duration.millis(testTimeout - deadlineMarginMs)));
           return Core.run(
-            Core.withProviders(semaphore.withPermit(bounded), options, scratch.name),
+            Core.withProviders(semaphore.withPermit(body(scratch)), options, scratch.name),
             { ...options, state: scratch.state },
           );
         },
-        bunOpts,
+        { timeout: Test.limit },
       );
     }
   }
-  for (const [name, fn, opts] of exclusive) {
-    test.provider(name, (stack) => semaphore.withPermits(limit)(fn(stack)), opts);
+  for (const [name, body] of exclusive) {
+    test.provider(name, (stack) => semaphore.withPermits(limit)(body(stack)));
   }
 };

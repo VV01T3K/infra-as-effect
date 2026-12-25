@@ -4,9 +4,9 @@
 // talks to a control plane over TLS only: Headscale gets a certificate from a CA made here, which the guests trust.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -22,6 +22,7 @@ import { policy, Tailscale } from "../../src/Tailscale/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import {
   config as headscaleConfig,
   derpMap,
@@ -93,7 +94,7 @@ const fixture = beforeAll(
     );
     // Until Headscale has started.
     yield* docker(["exec", name, "headscale", "users", "create", "owner"]).pipe(
-      eventually({ every: "250 millis", within: "30 seconds" }),
+      eventually({ every: "250 millis", container: name }),
     );
     const preauthKey = (keyTag: string) =>
       docker([
@@ -137,7 +138,6 @@ const fixture = beforeAll(
       spareKey: Redacted.make(spareKey),
     };
   }),
-  { timeout: 300_000 },
 );
 
 const HeadscaleNodes = Schema.fromJsonString(
@@ -167,6 +167,25 @@ const inHeadscale = (headscale: string, nodeId: string) =>
     }),
   );
 
+class NotSettled extends Schema.TaggedError<NotSettled, { readonly brand: unique symbol }>()(
+  "NotSettled",
+  { message: Schema.String },
+) {}
+
+/** Waits until Headscale has the node as `expected`: `tailscale up` returns before Headscale marks it online. */
+const settled = (
+  headscale: string,
+  nodeId: string,
+  expected: Effect.Success<ReturnType<typeof inHeadscale>>,
+) =>
+  inHeadscale(headscale, nodeId).pipe(
+    Effect.filterOrFail(
+      (node) => Equal.equals(node, expected),
+      (node) => NotSettled.make({ message: `Headscale has ${Bun.inspect(node)}` }),
+    ),
+    eventually({ container: headscale }),
+  );
+
 const router = (host: string, authKey: Redacted.Redacted, tags: ReadonlyArray<string> = [tag]) =>
   Effect.gen(function* () {
     const { node } = yield* Tailscale("interloper", {
@@ -190,8 +209,12 @@ test.provider(
       const approved = Arr.sort([...routes, ...exitRoutes], Order.String);
 
       const deployed = yield* stack.deploy(router(first.address, authKey));
-      const node = yield* inHeadscale(headscale, deployed.nodeId);
-      expect(node).toEqual({ name: "interloper", online: true, tags: [tag], approved });
+      yield* settled(headscale, deployed.nodeId, {
+        name: "interloper",
+        online: true,
+        tags: [tag],
+        approved,
+      });
       const forwarding = yield* Dev.inGuest(
         first,
         "sysctl -n net.ipv4.ip_forward net.ipv6.conf.all.forwarding",
@@ -212,7 +235,7 @@ test.provider(
         "tailscale set --snat-subnet-routes=false --advertise-routes=10.1.0.30/32",
       );
       const drifted = yield* stack.plan(router(first.address, authKey));
-      expect(actions(drifted)["node"]).toBe("update");
+      expect(actions(drifted)["interloper/node"]).toBe("update");
       const restored = yield* stack.deploy(router(first.address, authKey));
       expect(restored.nodeId).toBe(deployed.nodeId);
       const prefs = yield* Dev.inGuest(first, "tailscale debug prefs").pipe(
@@ -234,9 +257,13 @@ test.provider(
       );
       const rebuilt = yield* stack.deploy(router(first.address, authKey));
       expect(rebuilt.nodeId).not.toBe(deployed.nodeId);
-      const newNode = yield* inHeadscale(headscale, rebuilt.nodeId);
       // The old node keeps its name, offline, until it is removed from the tailnet.
-      expect(newNode).toEqual({ name: "interloper-1", online: true, tags: [tag], approved });
+      yield* settled(headscale, rebuilt.nodeId, {
+        name: "interloper-1",
+        online: true,
+        tags: [tag],
+        approved,
+      });
 
       // Other tags, with a key that gives them: the node logs in again and carries them.
       const retagged = yield* stack.deploy(router(first.address, spareKey, [spare]));
@@ -250,5 +277,4 @@ test.provider(
       );
       expect(left).toBe("none\nno-key");
     }),
-  { timeout: 600_000 },
 );

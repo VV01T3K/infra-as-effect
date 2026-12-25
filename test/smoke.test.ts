@@ -1,9 +1,9 @@
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import Stack from "../alchemy.run.ts";
+import * as Test from "./fixtures/Harness.ts";
 
 const { test, beforeAll, afterAll, deploy, destroy } = Test.make({
   providers: Docker.providers(),
@@ -22,5 +22,4 @@ test(
     const found = Bun.spawnSync(["docker", "network", "inspect", network]);
     expect(found.exitCode).toBe(0);
   }),
-  { timeout: 60_000 },
 );

@@ -1,6 +1,3 @@
-// Proxmox.Lxc live, against Proxmox VE in QEMU (test/fixtures/ProxmoxVe.ts). The scenarios are split over two test
-// files (`parts`), each with its own Proxmox VE, so they run at the same time.
-import * as Test from "@alchemy.run/test/Bun";
 import * as Proxmox from "@distilled.cloud/proxmox";
 import * as Access from "@distilled.cloud/proxmox/access";
 import * as Lxc from "@distilled.cloud/proxmox/nodes_lxc";
@@ -20,6 +17,9 @@ import { proxmoxHttpClient } from "../../../src/providers/Proxmox/Http.ts";
 import * as ProxmoxLxc from "../../../src/providers/Proxmox/index.ts";
 import { LiveNode } from "../../../src/providers/Proxmox/Live.ts";
 import { ProxmoxNode } from "../../../src/providers/Proxmox/Node.ts";
+// Proxmox.Lxc live, against Proxmox VE in QEMU (test/fixtures/ProxmoxVe.ts). The scenarios are split over two test
+// files (`parts`), each with its own Proxmox VE, so they run at the same time.
+import * as Test from "../../fixtures/Harness.ts";
 import * as Check from "../../fixtures/ProxmoxVe.ts";
 import { type Environment, scenarios } from "./scenarios.ts";
 
@@ -44,17 +44,8 @@ interface Stage {
 
 /** The scenarios each check-stage test file runs: the slow mount scenarios, and the rest. */
 const parts = {
-  guests: [
-    "lifecycle",
-    "live",
-    "adopt",
-    "forbidden",
-    "replace",
-    "retain",
-    "privileges",
-    "adoptRestart",
-  ],
-  mounts: ["mounts", "pending", "pendingMounts", "binds"],
+  guests: ["lifecycle", "live", "adopt", "forbidden", "privileges"],
+  mounts: ["mounts", "pending", "binds"],
 } as const;
 
 /**
@@ -66,13 +57,9 @@ const vmids: { readonly [K in (typeof parts)[keyof typeof parts][number]]: numbe
   live: 201,
   adopt: 202,
   forbidden: 203,
-  replace: 204,
-  retain: 206,
   privileges: 207,
   mounts: 208,
-  adoptRestart: 209,
   pending: 210,
-  pendingMounts: 211,
   binds: 212,
 };
 
@@ -224,7 +211,7 @@ export const checkScenarios = (part: keyof typeof parts) => {
       };
       return env;
     }),
-    { timeout: 60 * 60_000 },
+    Test.installs,
   );
 
   // Fresh vmids per run are not needed: every run resumes the stage's snapshot on a throwaway overlay.
@@ -234,7 +221,6 @@ export const checkScenarios = (part: keyof typeof parts) => {
     environment,
     vmids,
     only: parts[part],
-    timeout: 300_000,
     concurrency: 3,
   });
 };

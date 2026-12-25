@@ -70,7 +70,11 @@ export const state = Layer.unwrap(
     const url = yield* Config.option(Config.Redacted("STATE_DATABASE_URL"));
     const passphrase = yield* Config.option(Config.Redacted("ALCHEMY_STATE_PASSPHRASE"));
     if (Option.isSome(url)) {
-      return postgresState({ url: url.value }).pipe(Layer.provide(passphraseEncryption()));
+      // Every write first asks whether the stage's lock still holds. By default a yes stands for 5 seconds, in which a
+      // deploy that lost its lock to a restart of the database would write beside the next one.
+      return postgresState({ url: url.value, leaseCheckTtlMs: 0 }).pipe(
+        Layer.provide(passphraseEncryption()),
+      );
     }
     return Option.isSome(passphrase)
       ? Alchemy.localState().pipe(Layer.provide(passphraseEncryption()))

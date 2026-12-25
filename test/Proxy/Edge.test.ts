@@ -2,7 +2,6 @@
 // The edge against a fake of Cloudflare's API on 127.0.0.1 (test/providers/Cloudflare/Fake.ts): nothing reaches
 // Cloudflare.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Drift from "alchemy/Drift";
 import * as Plan from "alchemy/Plan";
 import * as Arr from "effect/Array";
@@ -19,6 +18,7 @@ import * as Redacted from "effect/Redacted";
 import * as Inventory from "../../src/Inventory.ts";
 import * as Cloudflare from "../../src/providers/Cloudflare/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
+import * as Test from "../fixtures/Harness.ts";
 import { actions } from "../fixtures/Plan.ts";
 import * as Fake from "../providers/Cloudflare/Fake.ts";
 
@@ -60,6 +60,10 @@ const routes: Routes = {
 // Unique per run: other runs may share a fake's names in logs, never its state.
 const tunnelName = `iae-test-${SecureRandom.uuidV4Unsafe()}`;
 
+/** What the WAF rule blocks. */
+const adminPaths =
+  '(http.host eq "cruise.example.test" and starts_with(http.request.uri.path, "/admin"))';
+
 const edge = (labRoutes: Routes, origin = "10.99.0.2") =>
   Proxy.Edge("edge", {
     inventory: inventory(labRoutes),
@@ -72,8 +76,7 @@ const edge = (labRoutes: Routes, origin = "10.99.0.2") =>
     firewall: [
       {
         description: "block the admin paths",
-        expression:
-          '(http.host eq "cruise.example.test" and starts_with(http.request.uri.path, "/admin"))',
+        expression: adminPaths,
         action: "block",
       },
     ],
@@ -151,11 +154,22 @@ test.provider(
       expect(rules).toMatchObject([
         {
           phase: "http_request_firewall_custom",
-          rules: [{ description: "block the admin paths", action: "block" }],
+          rules: [
+            {
+              description: "block the admin paths",
+              expression: adminPaths,
+              action: "block",
+              enabled: true,
+            },
+          ],
         },
       ]);
       expect([...fake.applications.values()]).toMatchObject([
-        { type: "self_hosted", domain: "blog.example.test" },
+        {
+          type: "self_hosted",
+          domain: "blog.example.test",
+          policies: [{ decision: "allow", include: [{ email: { email: "owner@example.test" } }] }],
+        },
       ]);
       expect(tunnel.token.pipe(Redacted.value)).toBe(
         Fake.tunnelToken({ accountId: fake.accountId, tunnelId: tunnel.tunnelId }),
@@ -170,10 +184,10 @@ test.provider(
       const more: Routes = { ...routes, docs: { backend: "web", exposure: "public" } };
       const planned = yield* stack.plan(edge(more));
       expect(actions(planned)).toMatchObject({
-        tunnel: "noop",
-        ingress: "update",
-        "route-docs": "create",
-        "route-blog": "noop",
+        "edge/tunnel": "noop",
+        "edge/ingress": "update",
+        "edge/route-docs": "create",
+        "edge/route-blog": "noop",
       });
       const changed = yield* stack.deploy(edge(more));
       expect(changed.tunnel.tunnelId).toBe(tunnel.tunnelId);
@@ -192,7 +206,6 @@ test.provider(
       ).toEqual([]);
       expect(fake.unhandled).toEqual([]);
     }),
-  { timeout: 60_000 },
 );
 
 test.provider(
@@ -227,7 +240,6 @@ test.provider(
       ).pipe(Option.isSome);
       expect(tunnelPlanned).toBe(true);
     }),
-  { timeout: 60_000 },
 );
 
 test.provider(
@@ -300,5 +312,4 @@ test.provider(
       yield* stack.destroy();
       expect(fake.unhandled).toEqual([]);
     }),
-  { timeout: 60_000 },
 );

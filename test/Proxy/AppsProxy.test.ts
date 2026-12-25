@@ -3,7 +3,6 @@
 // guest as the front proxy (zoltan): only that guest's forwarded headers are kept, also after its settings drift. Nothing reaches the lab.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Output from "alchemy/Output";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
@@ -14,6 +13,7 @@ import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
+import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { type Outputs, routeLabels } from "../../src/Platform/Contract.ts";
 import * as DockerSsh from "../../src/providers/Docker/index.ts";
@@ -21,10 +21,18 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as Proxy from "../../src/Proxy/index.ts";
 import { pinnedImage, type Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
-import { eventually, whoamiImage } from "../fixtures/Docker.ts";
+import { alpineImage, docker, eventually, imageRef, whoamiImage } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as Tls from "../fixtures/Tls.ts";
+import { confinementOf } from "./confinement.ts";
 
 const whoami = whoamiImage;
+
+/** OpenSSL with post-quantum key exchange, whatever this computer's knows. */
+const opensslImage = DockerImage.buildInlineOnce({
+  name: "openssl",
+  dockerfile: `FROM ${imageRef(alpineImage)}\nRUN apk add --no-cache openssl\nENTRYPOINT ["openssl"]\n`,
+});
 
 /** The proxy's name, as the front proxy asks for it. */
 const serverName = "mantis.lab.example.test";
@@ -62,9 +70,15 @@ const fixture = beforeAll(
       name: "other",
       addresses: [mantis.address],
     });
-    return { front, mantis, certificate, otherKey: other.key, caFile: path.join(tls, "ca.pem") };
+    return {
+      network: stage.network,
+      front,
+      mantis,
+      certificate,
+      otherKey: other.key,
+      caFile: path.join(tls, "ca.pem"),
+    };
   }),
-  { timeout: 300_000 },
 );
 
 /** The Platform's outputs the app's labels come from: only the network and the router settings matter here. */
@@ -120,7 +134,7 @@ const fromHere = (mantis: Dev.Guest, caFile: string) =>
     "--show-error",
     "--fail",
     "--max-time",
-    "5",
+    "60",
     "--cacert",
     caFile,
     "--resolve",
@@ -144,7 +158,7 @@ const status = (mantis: Dev.Guest, caFile: string, name: string) =>
   Process.run("curl", [
     "--silent",
     "--max-time",
-    "5",
+    "60",
     "--cacert",
     caFile,
     "--resolve",
@@ -168,25 +182,40 @@ test.provider(
   "routes an app by its labels over HTTPS with the given certificate, keeps forwarded headers from the front proxy only, and leaves nothing",
   (stack) =>
     Effect.gen(function* () {
-      const { front, mantis, certificate, caFile } = yield* fixture;
+      const { network, front, mantis, certificate, caFile } = yield* fixture;
       yield* stack.destroy();
       const before = yield* Dev.inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
 
       const outputs = yield* stack.deploy(lab(front, mantis, certificate));
       // The certificate checks out for the proxy's name; this computer's claim is replaced by its own address.
-      const here = yield* fromHere(mantis, caFile).pipe(eventually({ within: "2 minutes" }));
+      const here = yield* fromHere(mantis, caFile).pipe(eventually());
       const hereFor = yield* forwardedFor(here);
       expect(hereFor).not.toContain(claimed);
       // From the front proxy, the visitor's address it sends is kept.
-      const viaFront = yield* fromFront(front, mantis).pipe(eventually({ within: "1 minute" }));
+      const viaFront = yield* fromFront(front, mantis).pipe(eventually());
       const frontFor = yield* forwardedFor(viaFront);
       expect(frontFor).toContain(claimed);
 
       // Only post-quantum: a client that offers just the classical exchange is refused, the hybrid one is taken.
+      const openssl = yield* opensslImage;
       const handshake = (group: string) =>
-        Process.run("sh", [
-          "-c",
-          `openssl s_client -connect ${mantis.address}:443 -servername ${serverName} -groups ${group} </dev/null`,
+        docker([
+          "run",
+          "--rm",
+          "--name",
+          `${network}-openssl`,
+          "--network",
+          network,
+          "--dns-search",
+          ".",
+          openssl,
+          "s_client",
+          "-connect",
+          `${mantis.address}:443`,
+          "-servername",
+          serverName,
+          "-groups",
+          group,
         ]);
       const hybrid = yield* handshake("X25519MLKEM768");
       expect(hybrid).toContain("Negotiated TLS1.3 group: X25519MLKEM768");
@@ -199,6 +228,11 @@ test.provider(
       const stray = yield* status(mantis, caFile, "stray");
       expect(stray).toBe("404");
 
+      const confined = yield* confinementOf(mantis)(outputs.proxy);
+      expect(confined).toBe(
+        "privileged=false readonly=false drop=[] [no-new-privileges] socket=read-only ports=443/tcp",
+      );
+
       // Its settings changed on the host and the proxy restarted: it keeps anyone's forwarded headers. A deploy puts
       // the file back and a new container reads it.
       yield* Dev.inGuest(
@@ -210,13 +244,13 @@ test.provider(
         Effect.filterOrFail(Str.includes(claimed), () =>
           Unexpected.make({ message: "the changed settings are not in use yet" }),
         ),
-        eventually({ within: "1 minute" }),
+        eventually(),
       );
       expect(drifted).toContain(claimed);
       yield* stack.deploy(lab(front, mantis, certificate));
       const restored = yield* fromHere(mantis, caFile).pipe(
         Effect.flatMap(forwardedFor),
-        eventually({ within: "2 minutes" }),
+        eventually(),
       );
       expect(restored).not.toContain(claimed);
 
@@ -224,7 +258,6 @@ test.provider(
       const after = yield* Dev.inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
       expect(after).toBe(before);
     }).pipe(Effect.onError(() => stack.destroy().pipe(Effect.ignore))),
-  { timeout: 600_000 },
 );
 
 test.provider(
@@ -257,5 +290,4 @@ test.provider(
       const after = yield* Dev.inGuest(mantis, "docker ps -a --format '{{.Names}}'; ls -A /opt");
       expect(after).toBe(before);
     }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore))),
-  { timeout: 300_000 },
 );

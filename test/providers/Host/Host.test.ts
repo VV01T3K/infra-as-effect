@@ -1,6 +1,5 @@
 /* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
@@ -19,6 +18,7 @@ import {
 } from "../../../src/lib/Ssh/SshClient.ts";
 import * as Host from "../../../src/providers/Host/index.ts";
 import * as Dev from "../../fixtures/DevGuests.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import { actions } from "../../fixtures/Plan.ts";
 
 // The stage starts in `beforeAll`, after the providers are declared: their SshClient waits for its options.
@@ -85,7 +85,6 @@ const fixture = beforeAll(
     });
     return { guest };
   }),
-  { timeout: 300_000 },
 );
 
 const lighttpdConf = (tag: string) => `server.document-root = "/var/www/localhost/htdocs"
@@ -249,7 +248,6 @@ test.provider(
         running: false,
       });
     }),
-  { timeout: 300_000 },
 );
 
 test.provider(
@@ -290,7 +288,6 @@ test.provider(
       });
       yield* stack.destroy();
     }),
-  { timeout: 300_000 },
 );
 
 test.provider(
@@ -329,7 +326,6 @@ test.provider(
       const left = yield* Dev.succeedsInGuest(guest, "[ -e /srv/marker ]");
       expect(left).toBe(false);
     }),
-  { timeout: 120_000 },
 );
 
 test.provider(
@@ -361,7 +357,6 @@ test.provider(
       const left = yield* Dev.inGuest(guest, "ls /srv");
       expect(left).toBe("");
     }),
-  { timeout: 120_000 },
 );
 
 test.provider(
@@ -390,29 +385,25 @@ test.provider(
       const left = yield* Dev.inGuest(guest, "ls /srv");
       expect(left).toBe("");
     }),
-  { timeout: 120_000 },
 );
 
-test.provider(
-  "a command whose check still fails after it ran fails the deploy",
-  (stack) =>
-    Effect.gen(function* () {
-      const { guest } = yield* fixture;
-      yield* stack.destroy();
-      const error: unknown = yield* Effect.flip(
-        stack.deploy(
-          Host.Command("broken", {
-            host: guest.address,
-            run: "true",
-            check: "[ -e /srv/never ]",
-            undo: "true",
-          }),
-        ),
-      );
-      expect(error).toBeInstanceOf(Host.CommandCheckFailed);
-      yield* stack.destroy();
-    }),
-  { timeout: 120_000 },
+test.provider("a command whose check still fails after it ran fails the deploy", (stack) =>
+  Effect.gen(function* () {
+    const { guest } = yield* fixture;
+    yield* stack.destroy();
+    const error: unknown = yield* Effect.flip(
+      stack.deploy(
+        Host.Command("broken", {
+          host: guest.address,
+          run: "true",
+          check: "[ -e /srv/never ]",
+          undo: "true",
+        }),
+      ),
+    );
+    expect(error).toBeInstanceOf(Host.CommandCheckFailed);
+    yield* stack.destroy();
+  }),
 );
 
 test.provider(
@@ -433,25 +424,21 @@ test.provider(
       yield* stack.destroy();
       yield* Dev.execInGuest(guest, "rm /srv/theirs");
     }),
-  { timeout: 120_000 },
 );
 
-unsigned.test.provider(
-  "a deploy whose login has no certificate cannot reach the host",
-  (stack) =>
-    Effect.gen(function* () {
-      const { guest } = yield* fixture;
-      const error: unknown = yield* Effect.flip(
-        stack.deploy(
-          Host.File("unreachable", { host: guest.address, path: "/srv/unreachable", content: "" }),
-        ),
-      );
-      expect(error).toBeInstanceOf(SshConnectionError);
-      expect(String(error)).toContain("Permission denied (publickey)");
-      const written = yield* Dev.succeedsInGuest(guest, "[ -e /srv/unreachable ]");
-      expect(written).toBe(false);
-    }),
-  { timeout: 120_000 },
+unsigned.test.provider("a deploy whose login has no certificate cannot reach the host", (stack) =>
+  Effect.gen(function* () {
+    const { guest } = yield* fixture;
+    const error: unknown = yield* Effect.flip(
+      stack.deploy(
+        Host.File("unreachable", { host: guest.address, path: "/srv/unreachable", content: "" }),
+      ),
+    );
+    expect(error).toBeInstanceOf(SshConnectionError);
+    expect(String(error)).toContain("Permission denied (publickey)");
+    const written = yield* Dev.succeedsInGuest(guest, "[ -e /srv/unreachable ]");
+    expect(written).toBe(false);
+  }),
 );
 
 asNobody.test.provider(
@@ -469,7 +456,6 @@ asNobody.test.provider(
       expect(String(error)).toContain("Permission denied");
       yield* Dev.execInGuest(guest, "rm -r /srv/closed");
     }),
-  { timeout: 120_000 },
 );
 
 asNobody.test.provider(
@@ -488,7 +474,6 @@ asNobody.test.provider(
       expect(error).toBeInstanceOf(Host.UnexpectedOutput);
       expect(String(error)).toContain("Permission denied");
     }),
-  { timeout: 120_000 },
 );
 
 test.provider(
@@ -521,30 +506,26 @@ test.provider(
       yield* stack.destroy();
       yield* Dev.execInGuest(guest, "rm -rf /srv/invalid");
     }),
-  { timeout: 120_000 },
 );
 
-test.provider(
-  "a file's owner may be a name that starts with a digit",
-  (stack) =>
-    Effect.gen(function* () {
-      const { guest } = yield* fixture;
-      yield* stack.destroy();
-      yield* Dev.execInGuest(guest, "adduser -D 1svc");
-      const file = Host.File("digit", {
-        host: guest.address,
-        path: "/srv/digit",
-        content: "",
-        owner: "1svc",
-        group: "1svc",
-      });
-      yield* stack.deploy(file);
-      const owner = yield* Dev.inGuest(guest, "stat -c '%U:%G' /srv/digit");
-      expect(owner).toBe("1svc:1svc");
-      const again = yield* stack.plan(file);
-      expect(actions(again)).toEqual({ digit: "noop" });
-      yield* stack.destroy();
-      yield* Dev.execInGuest(guest, "deluser --remove-home 1svc");
-    }),
-  { timeout: 120_000 },
+test.provider("a file's owner may be a name that starts with a digit", (stack) =>
+  Effect.gen(function* () {
+    const { guest } = yield* fixture;
+    yield* stack.destroy();
+    yield* Dev.execInGuest(guest, "adduser -D 1svc");
+    const file = Host.File("digit", {
+      host: guest.address,
+      path: "/srv/digit",
+      content: "",
+      owner: "1svc",
+      group: "1svc",
+    });
+    yield* stack.deploy(file);
+    const owner = yield* Dev.inGuest(guest, "stat -c '%U:%G' /srv/digit");
+    expect(owner).toBe("1svc:1svc");
+    const again = yield* stack.plan(file);
+    expect(actions(again)).toEqual({ digit: "noop" });
+    yield* stack.destroy();
+    yield* Dev.execInGuest(guest, "deluser --remove-home 1svc");
+  }),
 );

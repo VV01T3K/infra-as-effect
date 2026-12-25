@@ -2,7 +2,6 @@
 // The UniFi tests, shared by the local and the live providers. The tests share one router, so each uses VLANs, names
 // and MAC addresses of its own.
 import { expect } from "bun:test";
-import type * as Test from "@alchemy.run/test/Bun";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import { DestroyError } from "alchemy/Apply";
 import * as Output from "alchemy/Output";
@@ -17,6 +16,7 @@ import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as UniFi from "../../../src/providers/UniFi/index.ts";
 import type { ClientSpec, NetworkSpec } from "../../../src/providers/UniFi/Router.ts";
+import type * as Test from "../../fixtures/Harness.ts";
 import { actions } from "../../fixtures/Plan.ts";
 import type { RefusingRouter } from "./Refusing.ts";
 
@@ -235,11 +235,9 @@ const switchPorts = (
 export const scenarios = ({
   test,
   fake,
-  timeout,
 }: {
   readonly test: Harness["test"];
   readonly fake: Effect.Effect<RefusingRouter, unknown>;
-  readonly timeout: number;
 }) => {
   test.provider(
     "creates networks, a zone, policies and a fixed address, plans nothing the second time, repairs drift, and removes them",
@@ -323,7 +321,6 @@ export const scenarios = ({
           fixedIp: undefined,
         });
       }),
-    { timeout },
   );
 
   test.provider(
@@ -405,7 +402,6 @@ export const scenarios = ({
           fixedIp: undefined,
         });
       }),
-    { timeout },
   );
 
   test.provider(
@@ -437,7 +433,6 @@ export const scenarios = ({
 
         yield* stack.destroy();
       }),
-    { timeout },
   );
 
   test.provider(
@@ -501,7 +496,6 @@ export const scenarios = ({
         yield* stack.destroy();
         expect(networkNamed(router, "Vanishing")).toBeUndefined();
       }),
-    { timeout },
   );
 
   test.provider(
@@ -541,7 +535,6 @@ export const scenarios = ({
           ),
         ),
       ),
-    { timeout },
   );
 
   test.provider(
@@ -564,7 +557,6 @@ export const scenarios = ({
         expect(zoneNamed(router, "Nowhere")).toBeUndefined();
         yield* stack.destroy();
       }),
-    { timeout },
   );
 
   test.provider(
@@ -616,7 +608,6 @@ export const scenarios = ({
         yield* stack.destroy();
         value(router.networks.remove(other.id));
       }),
-    { timeout },
   );
 
   test.provider(
@@ -668,7 +659,6 @@ export const scenarios = ({
 
         yield* stack.destroy();
       }),
-    { timeout },
   );
 
   test.provider(
@@ -716,7 +706,6 @@ export const scenarios = ({
 
         yield* stack.destroy();
       }),
-    { timeout },
   );
 
   test.provider(
@@ -875,6 +864,5 @@ export const scenarios = ({
         expect(portOf(router, 1)).toBeUndefined();
         yield* stack.destroy();
       }),
-    { timeout },
   );
 };

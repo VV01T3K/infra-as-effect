@@ -136,9 +136,6 @@ const imageRefOf = (id: string, instanceId: string) =>
 /** How long a process may take to exit once it is told to stop. */
 const forceKillAfter = "2 seconds";
 
-/** How long `save` may take to exit after `load` read the whole archive. */
-const saveExitAfterLoad = "5 seconds";
-
 const succeeded = (status: ChildProcessSpawner.ExitStatus | undefined): boolean =>
   status !== undefined && Predicate.isTagged(status, "Exited") && status.code === 0;
 
@@ -159,8 +156,8 @@ const text = <E>(stream: Stream.Stream<Uint8Array, E>) =>
 
 /**
  * Streams `docker save` on `sourceContext` into `docker load` on `targetContext`, with no archive on disk; returns
- * what `load` printed. Fails when either fails. Once `load` has ended nothing reads what `save` writes, so a `save`
- * still running is stopped: at once when `load` failed, after `saveExitAfterLoad` when it succeeded.
+ * what `load` printed. Fails when either fails. A `load` that succeeded has read the whole archive, so `save` ends by
+ * itself; after one that failed nothing reads what `save` still writes, so it is stopped.
  */
 export const streamImageTransfer = Effect.fnUntraced(function* (options: {
   readonly bin: string;
@@ -197,15 +194,17 @@ export const streamImageTransfer = Effect.fnUntraced(function* (options: {
     [load.exitStatus, text(load.stdout), text(load.stderr)],
     { concurrency: "unbounded" },
   );
-  const saveStatus = yield* save.exitStatus.pipe(
-    Effect.timeoutOption(succeeded(loadStatus) ? saveExitAfterLoad : "0 millis"),
-    Effect.flatMap(
-      Option.match({
-        onSome: Effect.succeed,
-        onNone: () => save.kill({ forceKillAfter }).pipe(Effect.ignore, Effect.as(undefined)),
-      }),
-    ),
-  );
+  const saveStatus = succeeded(loadStatus)
+    ? yield* save.exitStatus
+    : yield* save.exitStatus.pipe(
+        Effect.timeoutOption("0 millis"),
+        Effect.flatMap(
+          Option.match({
+            onSome: Effect.succeed,
+            onNone: () => save.kill({ forceKillAfter }).pipe(Effect.ignore, Effect.as(undefined)),
+          }),
+        ),
+      );
   if (succeeded(loadStatus) && succeeded(saveStatus)) return loadStdout;
   const saveOutput = yield* Fiber.join(saveStderr).pipe(Effect.orElseSucceed(() => ""));
   return yield* ImageTransferFailed.make({

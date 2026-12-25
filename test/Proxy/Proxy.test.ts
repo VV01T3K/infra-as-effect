@@ -3,19 +3,17 @@
 // reaches a real ACME server or the lab.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
-import * as Plan from "alchemy/Plan";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
-import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Order from "effect/Order";
 import * as Path from "effect/Path";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import * as Inventory from "../../src/Inventory.ts";
@@ -28,11 +26,10 @@ import { type PinnedImage, pinnedImage, type Target } from "../../src/Target.ts"
 import * as Acme from "../fixtures/Acme.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { addressOn, eventually, imageRef, whoamiImage as whoami } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
 import * as Tls from "../fixtures/Tls.ts";
-
-/** How long LAN routes trust a clean answer from CrowdSec in this test. */
-const lanCacheSeconds = 5;
+import { confinementOf } from "./confinement.ts";
 
 const coredns: PinnedImage = {
   name: "docker.io/coredns/coredns",
@@ -114,7 +111,6 @@ const fixture = beforeAll(
     }
     return { guest, directory, pebbleCa, backendCa };
   }),
-  { timeout: 300_000 },
 );
 
 /**
@@ -205,7 +201,14 @@ const tunnelToken = Redacted.make(
  * The lab of this test in `guest`: Pebble and its DNS server, a backend, CrowdSec, Traefik. Its data goes with the
  * stack (`destroy`); real data stays (rule 7).
  */
-const lab = (guest: Dev.Guest, pebbleCa: string, backendCa: string, labRoutes: Routes) =>
+const lab = (
+  guest: Dev.Guest,
+  pebbleCa: string,
+  backendCa: string,
+  labRoutes: Routes,
+  /** CrowdSec's agent off (`CrowdSecProps.offline`). */
+  offline = true,
+) =>
   Effect.gen(function* () {
     const engine = yield* Docker.Context("engine", { docker: `host=ssh://root@${guest.address}` });
     const target: Target = { host: guest.address, context: engine };
@@ -234,9 +237,9 @@ const lab = (guest: Dev.Guest, pebbleCa: string, backendCa: string, labRoutes: R
     const crowdsec = yield* Proxy.CrowdSec("crowdsec", {
       target,
       bouncerKey,
-      offline: true,
-      // Long enough to outlast stopping CrowdSec, short enough to wait out (see the outage step).
-      decisionCacheSeconds: lanCacheSeconds,
+      offline,
+      // Longer than the test: a client let in on a LAN route stays so, and one never seen is asked about.
+      decisionCacheSeconds: 3600,
     });
     const traefik = yield* Proxy.Traefik("traefik", {
       target,
@@ -284,16 +287,22 @@ interface Answer {
  * Asks `https://<name>/` at the guest's address with curl, trusting only the PEM in `rootFile`: fails if the
  * handshake or the certificate does.
  */
-const ask = (guest: Dev.Guest, rootFile: string, name: string) =>
+const ask = (
+  guest: Dev.Guest,
+  rootFile: string,
+  name: string,
+  headers: ReadonlyArray<string> = [],
+) =>
   Process.run("curl", [
     "--silent",
     "--show-error",
     "--max-time",
-    "5",
+    "60",
     "--cacert",
     rootFile,
     "--resolve",
     `${name}:443:${guest.address}`,
+    ...Arr.flatMap(headers, (header) => ["--header", header]),
     "--write-out",
     "\n%{http_code}",
     `https://${name}/`,
@@ -316,16 +325,62 @@ const until = (guest: Dev.Guest, rootFile: string, name: string, status: string)
     ),
   );
 
-/** The resources a plan changes, with what it does to each. */
-const changes = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.flatMap(Plan.describePlan(plan).resources, (row) =>
-      row.action === "noop" ? [] : [[row.logicalId, row.action] as const],
-    ),
-  );
+/** The client's address as Traefik sees it and tells the backend. */
+const addressSeen = (answer: Answer) =>
+  Effect.fromOption(
+    Arr.findFirst(Str.split(answer.body, "\n"), Str.startsWith("X-Forwarded-For: ")),
+  ).pipe(Effect.map((line) => Str.trim(Str.slice(17)(line))));
+
+/** A visitor's address, as Cloudflare's connector sends it. */
+const visitor = (address: string) => [
+  `CF-Connecting-IP: ${address}`,
+  `X-Forwarded-For: ${address}`,
+];
+
+const collections =
+  "crowdsecurity/traefik crowdsecurity/http-cve crowdsecurity/whitelist-good-actors";
+const bait = "/bait";
+/**
+ * Makes CrowdSec's volume ready for its agent, which at its start installs `COLLECTIONS` from the internet: they are
+ * there already, as local ones that hold nothing. In place of theirs, a parser of Traefik's log and a scenario of the
+ * test's own: a client that asks for `bait` three times. The empty account keeps it from the Central API.
+ */
+const agentFiles = `set -e
+cd /etc/crowdsec
+for name in ${collections}; do
+  rm -f "collections/\${name#*/}.yaml"
+  printf 'name: %s\\ndescription: none\\n' "$name" > "collections/\${name#*/}.yaml"
+done
+for name in docker-logs cri-logs; do
+  printf 'name: crowdsecurity/%s\\nfilter: "false"\\nonsuccess: next_stage\\nstatics: [{meta: none, value: none}]\\n' "$name" > "parsers/s00-raw/$name.yaml"
+done
+cat > parsers/s01-parse/test.yaml <<'EOF'
+name: test/traefik
+filter: "evt.Parsed.program == 'traefik'"
+onsuccess: next_stage
+statics:
+  - meta: source_ip
+    expression: JsonExtract(evt.Parsed.message, "ClientHost")
+  - meta: path
+    expression: JsonExtract(evt.Parsed.message, "RequestPath")
+EOF
+cat > scenarios/test.yaml <<'EOF'
+type: leaky
+name: test/bait
+description: asks for the bait three times
+filter: "evt.Meta.path == '${bait}'"
+groupby: evt.Meta.source_ip
+capacity: 2
+leakspeed: 1h
+blackhole: 1m
+labels:
+  remediation: true
+EOF
+: > online_api_credentials.yaml
+yq -i '.api.server.online_client.credentials_path = "/etc/crowdsec/online_api_credentials.yaml"' config.yaml`;
 
 test.provider(
-  "Traefik serves the inventory's routes with Pebble's certificates, keeps them when a route is invalid, fails closed on public routes and open on LAN ones without CrowdSec, refuses a banned client, and leaves nothing",
+  "Traefik serves the inventory's routes with Pebble's certificates, keeps them when a route is invalid, fails closed on public routes and open on LAN ones without CrowdSec, refuses a banned client whatever address it claims, bans by itself one its log shows probing, and leaves nothing",
   (stack) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -379,7 +434,6 @@ test.provider(
       expect(secure.body).toContain("Host: secure.lab.example.test");
       const untrusted = yield* ask(guest, rootFile, "untrusted.lab.example.test");
       expect(untrusted.status).toBe("500");
-      const firstAdmin = yield* Clock.currentTimeMillis;
       const issuer = yield* Process.run("sh", [
         "-c",
         `openssl s_client -connect ${guest.address}:443 -servername app.example.test </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName`,
@@ -392,7 +446,7 @@ test.provider(
 
       // Nothing changed: the second plan is empty.
       const again = yield* stack.plan(lab(guest, pebbleCa, backendCa, routes));
-      expect(changes(again)).toEqual({});
+      expect(FixtureStack.changes(again)).toEqual([]);
 
       // cloudflared runs, tries to reach Cloudflare's edge and can't (the guest has no way out), and reaches its
       // origin: Traefik at its fixed address, the route's name as the TLS server name, as the tunnel's routes dial it.
@@ -412,19 +466,23 @@ test.provider(
           ),
         ),
       );
-      /** Asks a public route from inside cloudflared's network, the name pointed at Traefik's address. */
-      const throughConnector = (headers: ReadonlyArray<string>) =>
+      /** Asks a route from inside cloudflared's network, the name pointed at Traefik's address. */
+      const throughConnector = (
+        headers: ReadonlyArray<string>,
+        name = "app.example.test",
+        requestPath = "/",
+      ) =>
         Dev.inGuest(
           guest,
           Arr.join(
             [
               // Traefik's image, as the guest has it: its busybox wget.
               "hosts=$(mktemp)",
-              `printf '${ingress.proxy} app.example.test\\n' > "$hosts"`,
+              `printf '${ingress.proxy} ${name}\\n' > "$hosts"`,
               `out=$(docker run --rm --network container:${deployed.cloudflared} -v "$hosts:/etc/hosts:ro" --entrypoint wget $(docker inspect --format '{{.Image}}' ${deployed.traefik}) -q -O - --no-check-certificate ${Arr.join(
                 Arr.map(headers, (header) => `--header '${header}'`),
                 " ",
-              )} https://app.example.test/ 2>&1); status=$?`,
+              )} https://${name}${requestPath} 2>&1); status=$?`,
               'rm -f "$hosts"',
               // A refusal's status goes to standard error, which the failure reports.
               'if [ $status -eq 0 ]; then echo "$out"; else echo "$out" >&2; fi',
@@ -461,7 +519,7 @@ test.provider(
       const idBefore = yield* containerId();
       const withNew: Routes = { ...routes, new: { backend: "whoami", exposure: "public" } };
       const adding = yield* stack.plan(lab(guest, pebbleCa, backendCa, withNew));
-      expect(changes(adding)).toEqual({ routes: "update" });
+      expect(FixtureStack.changes(adding)).toEqual(["traefik/routes (Host.File): update"]);
       yield* stack.deploy(lab(guest, pebbleCa, backendCa, withNew));
       const added = yield* until(guest, rootFile, "new.example.test", "200");
       expect(added.body).toContain("Host: new.example.test");
@@ -483,69 +541,148 @@ test.provider(
                 message: `the connector's forwarded headers are not ${want ? "kept" : "replaced"} yet`,
               }),
           ),
-          eventually,
+          eventually(),
         );
       yield* kept(false);
       yield* stack.deploy(lab(guest, pebbleCa, backendCa, withNew));
       const restoredViaTunnel = yield* kept(true);
       expect(restoredViaTunnel).toContain("X-Forwarded-For: 203.0.113.7");
 
-      // CrowdSec stopped: the public route refuses at once, the LAN route still answers. The client was just let in
-      // on the LAN route, whose cache must not let it in on the public one. Ensure the earlier `admin` check's entry
-      // has expired so `lanBefore` always writes a fresh one.
-      const beforeWarm = yield* Clock.currentTimeMillis;
-      const waitForExpiry = (lanCacheSeconds + 1) * 1000 - (beforeWarm - firstAdmin);
-      if (waitForExpiry > 0) yield* Effect.sleep(Duration.millis(waitForExpiry));
-      const warmed = yield* Clock.currentTimeMillis;
-      const lanBefore = yield* ask(guest, rootFile, "admin.lab.example.test");
-      expect(lanBefore.status).toBe("200");
+      const lanRoute = "admin.lab.example.test";
+
+      // CrowdSec stopped: the public route refuses this client, though the LAN route let it in and holds that in its
+      // cache. The LAN route lets in a client it has never asked CrowdSec about.
       yield* Dev.inGuest(guest, `docker stop ${deployed.crowdsec}`);
       const publicWithout = yield* ask(guest, rootFile, "app.example.test");
       expect(publicWithout.status).toBe("403");
-      // The bouncer's TTL map truncates expiry to whole seconds, so the entry is guaranteed live for
-      // `(lanCacheSeconds - 1)` seconds after it was written.
-      const refused = yield* Clock.currentTimeMillis;
-      expect(refused - warmed).toBeLessThan((lanCacheSeconds - 1) * 1000);
-      // Past the LAN cache, so the LAN route asks CrowdSec and lets the request through when it can't answer.
-      yield* Effect.sleep(`${lanCacheSeconds + 1} seconds`);
-      const lanWithout = yield* ask(guest, rootFile, "admin.lab.example.test");
-      expect(lanWithout.status).toBe("200");
+      const lanWithout = yield* throughConnector(visitor("203.0.113.20"), lanRoute);
+      expect(lanWithout).toContain(`Host: ${lanRoute}`);
       yield* Dev.inGuest(guest, `docker start ${deployed.crowdsec}`);
-      yield* until(guest, rootFile, "app.example.test", "200");
+      const back = yield* until(guest, rootFile, "app.example.test", "200");
 
-      // A banned client is refused on the public route. Its address is the one Traefik sees, as whoami reports.
-      const seen = yield* ask(guest, rootFile, "app.example.test");
-      const forwardedFor = yield* Effect.fromOption(
-        Arr.findFirst(Str.split(seen.body, "\n"), Str.startsWith("X-Forwarded-For: ")),
-      );
-      const client = Str.trim(Str.slice(17)(forwardedFor));
-      yield* eventually(
+      // A client that doesn't come through the tunnel can't say it is another: the backend gets the address Traefik
+      // sees, and once that one is banned, no claim gets it in.
+      const client = yield* addressSeen(back);
+      const claims = visitor("203.0.113.10");
+      const claiming = yield* ask(guest, rootFile, "app.example.test", claims);
+      const seen = yield* addressSeen(claiming);
+      expect(seen).toBe(client);
+      const ban = (address: string) =>
         Dev.inGuest(
           guest,
-          `docker exec ${deployed.crowdsec} cscli decisions add --ip ${client} --duration 1h --reason test`,
-        ),
-      );
+          `docker exec ${deployed.crowdsec} cscli decisions add --ip ${address} --duration 1h --reason test`,
+        );
+      yield* ban(client);
       const banned = yield* ask(guest, rootFile, "app.example.test");
       expect(banned.status).toBe("403");
+      const bannedClaiming = yield* ask(guest, rootFile, "app.example.test", claims);
+      expect(bannedClaiming.status).toBe("403");
 
-      // Behind the tunnel the client is CF-Connecting-IP: a banned one is refused, another let through.
-      yield* Dev.inGuest(
+      // Behind the tunnel the client is CF-Connecting-IP: a banned one is refused, on the LAN routes too, another let
+      // through.
+      yield* ban("203.0.113.9");
+      for (const name of ["app.example.test", lanRoute]) {
+        const refused = yield* Effect.flip(throughConnector(visitor("203.0.113.9"), name));
+        expect(refused.message).toContain("403");
+        const other = yield* throughConnector(visitor("203.0.113.10"), name);
+        expect(other).toContain(`Host: ${name}`);
+      }
+
+      // With its agent, as in the lab, CrowdSec reads Traefik's log and bans a visitor that probes.
+      yield* Dev.inGuest(guest, `docker exec -i ${deployed.crowdsec} bash`, agentFiles);
+      const online = yield* stack.deploy(lab(guest, pebbleCa, backendCa, withNew, false));
+      const environment = yield* Dev.inGuest(
         guest,
-        `docker exec ${deployed.crowdsec} cscli decisions add --ip 203.0.113.9 --duration 1h --reason test`,
+        `docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ${online.crowdsec}`,
       );
-      const bannedViaTunnel = yield* Effect.flip(
-        throughConnector(["CF-Connecting-IP: 203.0.113.9"]),
+      expect(Str.split(environment, "\n")).toContain(`COLLECTIONS=${collections}`);
+      // Until CrowdSec answers again, the public route refuses everyone.
+      yield* eventually(throughConnector(visitor("203.0.113.10")));
+      yield* throughConnector(visitor("203.0.113.30"), "app.example.test", bait).pipe(
+        Effect.ignore,
+        Effect.andThen(
+          Dev.inGuest(guest, `docker exec ${online.crowdsec} cscli decisions list -o raw`),
+        ),
+        Effect.filterOrFail(Str.includes("Ip:203.0.113.30,test/bait,ban"), (list) =>
+          Unexpected.make({ message: `the probing visitor isn't banned: ${list}` }),
+        ),
+        eventually(),
       );
-      expect(bannedViaTunnel.message).toContain("403");
-      const otherViaTunnel = yield* throughConnector(["CF-Connecting-IP: 203.0.113.10"]);
-      expect(otherViaTunnel).toContain("Host: app.example.test");
+      const probing = yield* Effect.flip(throughConnector(visitor("203.0.113.30")));
+      expect(probing.message).toContain("403");
+      const bystander = yield* throughConnector(visitor("203.0.113.10"));
+      expect(bystander).toContain("Host: app.example.test");
+
+      // What each container may do on its guest, and the networks they share: a `true` one has no way out.
+      const components = [
+        ["traefik", online.traefik],
+        ["crowdsec", online.crowdsec],
+        ["cloudflared", online.cloudflared],
+      ] as const;
+      const confined = yield* Effect.forEach(
+        components,
+        ([role, name]) => Effect.map(confinementOf(guest)(name), (found) => [role, found] as const),
+        { concurrency: 1 },
+      );
+      expect(Record.fromEntries(confined)).toEqual({
+        traefik:
+          "privileged=false readonly=false drop=[] [no-new-privileges] socket= ports=443/tcp 443/udp 80/tcp",
+        crowdsec:
+          "privileged=false readonly=false drop=[] [no-new-privileges] socket=read-only ports=",
+        cloudflared: "privileged=false readonly=true drop=[ALL] [no-new-privileges] socket= ports=",
+      });
+      const networks = yield* Dev.inGuest(
+        guest,
+        "docker network inspect --format '{{.Internal}} {{range .Containers}}{{.Name}} {{end}}' $(docker network ls -q --filter type=custom)",
+      );
+      const own = Arr.filterMap(Str.split(networks, "\n"), (line) => {
+        const [internal, ...names] = Str.split(Str.trim(line), " ");
+        const roles = Arr.flatMap(components, ([role, name]) =>
+          names.includes(name) ? [role] : [],
+        );
+        return roles.length === names.length
+          ? Result.succeed(Arr.join([internal, ...roles], " "))
+          : Result.failVoid;
+      });
+      expect(Arr.sort(own, Order.String)).toEqual([
+        "false cloudflared",
+        "false crowdsec",
+        "false traefik",
+        "true traefik cloudflared",
+        "true traefik crowdsec",
+      ]);
 
       yield* stack.destroy();
       const after = yield* leftovers(guest);
       expect(after).toEqual(before);
+
+      // With Cloudflare's DNS for ACME, as in the lab: its token is a file, never in the container's environment.
+      const withCloudflare = yield* stack.plan(
+        Effect.gen(function* () {
+          const context = yield* Docker.Context("engine", {
+            docker: `host=ssh://root@${guest.address}`,
+          });
+          yield* Proxy.Traefik("traefik", {
+            target: { host: guest.address, context },
+            inventory: inventory(routes, backendCa, pebbleCa),
+            acme: {
+              server: "https://acme.invalid/directory",
+              dns: { provider: "cloudflare", apiToken: Redacted.make("a-token") },
+            },
+            crowdsec: {
+              network: "crowdsec",
+              lapi: "crowdsec:8080",
+              key: bouncerKey,
+              decisionCacheSeconds: 60,
+            },
+          });
+        }),
+      );
+      expect(withCloudflare.resources["traefik/container"]).toHaveProperty("props.environment", {
+        CF_DNS_API_TOKEN_FILE: "/run/secrets/cloudflare-token",
+      });
     }).pipe(
       // A failed run removes what it deployed too, while the guest is still there.
       Effect.onError(() => stack.destroy().pipe(Effect.ignore)),
     ),
-  { timeout: 600_000 },
 );

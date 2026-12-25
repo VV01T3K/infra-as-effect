@@ -3,13 +3,27 @@
 // and with no removal policy, as the live stacks have none.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
+import * as Provider from "alchemy/Provider";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
+import { Stack } from "alchemy/Stack";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Order from "effect/Order";
+import * as Record from "effect/Record";
+import * as Redacted from "effect/Redacted";
 import * as Str from "effect/String";
 import * as Data from "../../src/Backups/Data.ts";
+import * as Restic from "../../src/Backups/Restic.ts";
+import * as Forgejo from "../../src/providers/Forgejo/index.ts";
+import * as Host from "../../src/providers/Host/index.ts";
+import * as OpenBao from "../../src/providers/OpenBao/index.ts";
+import * as Proxmox from "../../src/providers/Proxmox/index.ts";
+import * as UniFi from "../../src/providers/UniFi/index.ts";
+import * as State from "../../src/State/index.ts";
 import type { Target } from "../../src/Target.ts";
 import { docker, imageRef, whoamiImage } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const { test } = Test.make({ providers: Docker.providers(), sidecar: false });
 
@@ -60,5 +74,80 @@ test.provider(
           .pipe(Effect.andThen(stack.destroy()), Effect.orDie),
       ),
     ),
-  { timeout: 60_000 },
+);
+
+/** All that holds data, or a key nothing can make again. */
+const kept = Effect.gen(function* () {
+  const host = "machine.example.test";
+  const target: Target = { host, context: "default" };
+  const backup = Data.exempt("a test's, never deployed");
+  yield* Data.volume("volume", { target, backup });
+  yield* Data.directory("directory", { host, path: "/srv/data", backup });
+  yield* Restic.Repository("restic", {
+    host,
+    hostKey: "ssh-ed25519 AAAA",
+    writers: { app: "ssh-ed25519 AAAA" },
+    backup,
+  });
+  yield* State.StateDatabase("state", { host, backup });
+  yield* OpenBao.SecretsMount("kv", { path: "kv", type: "kv-v2" });
+  yield* OpenBao.GeneratedSecret("secret", { mount: "kv", path: "app", keys: { value: {} } });
+  yield* OpenBao.SshCa("ssh-ca", { mount: "ssh" });
+  yield* OpenBao.PkiCa("pki-ca", { mount: "pki", commonName: "A CA", ttl: 3600 });
+  yield* Forgejo.Repository("git", {
+    forgejo: { url: "https://git.example.test/", username: "a", password: Redacted.make("b") },
+    owner: "owner",
+    name: "repository",
+  });
+  yield* Proxmox.LxcGuest("guest", {
+    node: "node",
+    vmid: 100,
+    hostname: "guest",
+    template: "local:vztmpl/none.tar.xz",
+    memory: 256,
+    disk: 1,
+    network: { bridge: "vmbr0", address: "dhcp" },
+  });
+  yield* UniFi.Network("network", { name: "Lab", vlan: 20, address: "10.20.0.1/24" });
+});
+
+/** Declaring calls no provider. */
+const noProviders = Layer.mergeAll(
+  Layer.effect(Docker.Providers, Provider.collection([])),
+  Layer.effect(Host.Providers, Provider.collection([])),
+  Layer.effect(OpenBao.Providers, Provider.collection([])),
+  Layer.effect(Forgejo.Providers, Provider.collection([])),
+  Layer.effect(Proxmox.Providers, Provider.collection([])),
+  Layer.effect(UniFi.Providers, Provider.collection([])),
+);
+
+test(
+  "everything that holds data or a key is protected unless the deploy says otherwise",
+  Effect.gen(function* () {
+    const stack = { name: "kept", stage: "test", resources: {}, bindings: {}, actions: {} };
+    const resources = yield* kept.pipe(
+      Effect.andThen(Stack.pipe(Effect.map((declared) => declared.resources))),
+      Effect.provideService(Stack, stack),
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- only this declaration takes them.
+      Effect.provide(noProviders),
+    );
+    const isProtected = Record.filter(
+      resources,
+      (resource) => resource.RemovalPolicy === "protect",
+    );
+    expect(Arr.sort(Record.keys(isProtected), Order.String)).toEqual([
+      "directory",
+      "git",
+      "guest",
+      "kv",
+      "network",
+      "pki-ca",
+      "restic/storage",
+      "secret",
+      "ssh-ca",
+      "state/data",
+      "state/database",
+      "volume",
+    ]);
+  }),
 );

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import * as net from "node:net";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -8,6 +10,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Str from "effect/String";
+import * as TestClock from "effect/testing/TestClock";
 import { proxmoxHttpClient, startedNothing } from "../../../src/providers/Proxmox/Http.ts";
 
 const okResponse = (request: HttpClientRequest.HttpClientRequest, body = '{"data":"ok"}') =>
@@ -110,59 +113,41 @@ describe("proxmoxHttpClient", () => {
       ]);
     }).pipe(Effect.runPromise));
 
-  test("bounds stalled GET with getTimeout and interrupts the hung call without retrying", () =>
-    Effect.gen(function* () {
-      let attempts = 0;
-      let interrupted = 0;
-      const base = HttpClient.make(() => {
-        attempts++;
-        return Effect.never.pipe(
-          Effect.onInterrupt(() =>
-            Effect.sync(() => {
-              interrupted++;
-            }),
-          ),
-        );
-      });
+  for (const [method, options] of [
+    ["GET", { getTimeout: "1 minute", writeTimeout: "1 hour" }],
+    ["POST", { getTimeout: "1 hour", writeTimeout: "1 minute" }],
+  ] as const) {
+    test(`ends a stalled ${method} at its own limit and doesn't send it again`, () =>
+      Effect.gen(function* () {
+        const sent = yield* Deferred.make<void>();
+        let attempts = 0;
+        let interrupted = 0;
+        const base = HttpClient.make(() => {
+          attempts++;
+          return Deferred.succeed(sent, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() =>
+              Effect.sync(() => {
+                interrupted++;
+              }),
+            ),
+          );
+        });
 
-      const client = base.pipe(proxmoxHttpClient({ getTimeout: "40 millis" }));
-      const error = yield* client
-        .execute(HttpClientRequest.get("https://pve.invalid/api2/json/nodes/pve/tasks/1/status"))
-        .pipe(Effect.flip);
-      expect(attempts).toBe(1);
-      expect(interrupted).toBe(1);
-      expect(Predicate.isTagged("TransportError")(error.reason)).toBe(true);
-      expect(error.message).toContain("request timed out");
-    }).pipe(Effect.runPromise));
+        const call = yield* base
+          .pipe(proxmoxHttpClient(options))
+          .execute(HttpClientRequest.make(method)(`${api}/lxc/200/status/current`))
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Deferred.await(sent);
+        yield* TestClock.adjust("1 minute");
+        const error = yield* Fiber.join(call);
+        expect({ attempts, interrupted }).toEqual({ attempts: 1, interrupted: 1 });
+        expect(Predicate.isTagged("TransportError")(error.reason)).toBe(true);
+        expect(error.message).toContain("request timed out");
+      }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise));
+  }
 
-  test("bounds stalled POST with writeTimeout and interrupts the hung call without retrying", () =>
-    Effect.gen(function* () {
-      let attempts = 0;
-      let interrupted = 0;
-      const base = HttpClient.make(() => {
-        attempts++;
-        return Effect.never.pipe(
-          Effect.onInterrupt(() =>
-            Effect.sync(() => {
-              interrupted++;
-            }),
-          ),
-        );
-      });
-
-      const client = base.pipe(proxmoxHttpClient({ writeTimeout: "40 millis" }));
-      const error = yield* client
-        .execute(
-          HttpClientRequest.post("https://pve.invalid/api2/json/nodes/pve/lxc/200/status/shutdown"),
-        )
-        .pipe(Effect.flip);
-      expect(attempts).toBe(1);
-      expect(interrupted).toBe(1);
-      expect(Predicate.isTagged("TransportError")(error.reason)).toBe(true);
-      expect(error.message).toContain("request timed out");
-    }).pipe(Effect.runPromise));
-
-  test("bounds stalled partial response bodies on GET and POST without retrying", () =>
+  test("ends a GET and a POST whose answer stalls midway, and doesn't send them again", () =>
     withLoopbackServer(
       (socket) => {
         socket.write(
@@ -172,21 +157,25 @@ describe("proxmoxHttpClient", () => {
       (url, getConnections) =>
         Effect.gen(function* () {
           const rawHttp = yield* HttpClient.HttpClient;
-          const client = rawHttp.pipe(
-            proxmoxHttpClient({ getTimeout: "60 millis", writeTimeout: "60 millis" }),
-          );
-
-          const getError = yield* client.execute(HttpClientRequest.get(url)).pipe(Effect.flip);
-          expect(Predicate.isTagged("TransportError")(getError.reason)).toBe(true);
-          expect(getError.message).toContain("request timed out");
-          expect(getConnections()).toBe(1);
-
-          const postError = yield* client.execute(HttpClientRequest.post(url)).pipe(Effect.flip);
-          expect(Predicate.isTagged("TransportError")(postError.reason)).toBe(true);
-          expect(postError.message).toContain("request timed out");
-          expect(getConnections()).toBe(2);
+          for (const [index, method] of (["GET", "POST"] as const).entries()) {
+            const answered = yield* Deferred.make<void>();
+            const call = yield* rawHttp
+              .pipe(
+                // The head of the answer is here, so what the limit ends is the wait for the rest.
+                HttpClient.tap(() => Deferred.succeed(answered, undefined)),
+                proxmoxHttpClient({ getTimeout: "1 minute", writeTimeout: "1 minute" }),
+              )
+              .execute(HttpClientRequest.make(method)(url))
+              .pipe(Effect.flip, Effect.forkChild);
+            yield* Deferred.await(answered);
+            yield* TestClock.adjust("1 minute");
+            const error = yield* Fiber.join(call);
+            expect(Predicate.isTagged("TransportError")(error.reason)).toBe(true);
+            expect(error.message).toContain("request timed out");
+            expect(getConnections()).toBe(index + 1);
+          }
         }),
-    ).pipe(Effect.provide(FetchHttpClient.layer), Effect.runPromise));
+    ).pipe(Effect.provide([FetchHttpClient.layer, TestClock.layer()]), Effect.runPromise));
 
   test("prevents stale keep-alive reuse on POST against a server that drops reused sockets", () =>
     withLoopbackServer(

@@ -3,7 +3,6 @@
 // converted to the new Forgejo's.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import { adopt } from "alchemy/AdoptPolicy";
 import { RemovalPolicy } from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
@@ -30,6 +29,7 @@ import * as Host from "../../src/providers/Host/index.ts";
 import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
 import * as Tls from "../fixtures/Tls.ts";
 
@@ -82,7 +82,6 @@ const fixture = beforeAll(
     };
     return { guest, directory, tls, client, caFile: `${directory}/ca.pem` };
   }),
-  { timeout: 300_000 },
 );
 
 type Fixture = Effect.Success<typeof fixture>;
@@ -232,7 +231,6 @@ test.provider(
       });
       yield* stack.destroy();
     }),
-  { timeout: 600_000 },
 );
 
 test.provider(
@@ -287,10 +285,9 @@ docker start forgejo >/dev/null`,
       );
       const readme = yield* eventually(
         api(f, password, "GET", `repos/${admin.username}/kept/contents/README.md`),
-        { every: "1 second", within: "90 seconds" },
+        { every: "1 second" },
       );
       expect(readme).toContain('"name":"README.md"');
       yield* stack.destroy();
     }).pipe(Effect.scoped),
-  { timeout: 600_000 },
 );

@@ -1,6 +1,3 @@
-// Proxmox.Lxc local, in the dev stage: `alchemy dev` runs the same resources on dev-guest containers on this
-// computer's Docker. The guests have no network (`none`), search no domain and publish no ports.
-import * as Test from "@alchemy.run/test/Bun";
 import * as Provider from "alchemy/Provider";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
@@ -18,6 +15,9 @@ import { containerName, LocalNode } from "../../../src/providers/Proxmox/Local.t
 import { LxcGuest, LxcGuestProvider } from "../../../src/providers/Proxmox/LxcGuest.ts";
 import { LxcRestart, LxcRestartProvider } from "../../../src/providers/Proxmox/LxcRestart.ts";
 import { type Guest, ProxmoxNode } from "../../../src/providers/Proxmox/Node.ts";
+// Proxmox.Lxc local, in the dev stage: `alchemy dev` runs the same resources on dev-guest containers on this
+// computer's Docker. The guests have no network (`none`), search no domain and publish no ports.
+import * as Test from "../../fixtures/Harness.ts";
 import * as FixtureStack from "../../fixtures/Stack.ts";
 import { type Environment, scenarios } from "./scenarios.ts";
 
@@ -175,7 +175,6 @@ const environment = beforeAll(
     };
     return env;
   }),
-  { timeout: 300_000 },
 );
 
 afterAll(removeGuests);
@@ -189,16 +188,11 @@ scenarios({
     live: 201,
     adopt: 202,
     forbidden: 203,
-    replace: 204,
-    retain: 206,
     privileges: 207,
     mounts: 208,
-    adoptRestart: 209,
     pending: 210,
-    pendingMounts: 211,
     binds: 212,
   },
   // The check stage's budget: a scenario stops and restarts guests several times.
-  timeout: 300_000,
   concurrency: 3,
 });

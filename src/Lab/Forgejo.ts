@@ -7,7 +7,13 @@ import * as Effect from "effect/Effect";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import type * as Restic from "../Backups/Restic.ts";
-import { CiLogin, Forgejo, ForgejoRunner, type ForgejoRunnerProps } from "../Git/index.ts";
+import {
+  CiLogin,
+  type CiLoginProps,
+  Forgejo,
+  ForgejoRunner,
+  type ForgejoRunnerProps,
+} from "../Git/index.ts";
 import * as ForgejoProvider from "../providers/Forgejo/index.ts";
 import * as OpenBao from "../providers/OpenBao/index.ts";
 import type { PinnedImage, Target } from "../Target.ts";
@@ -49,6 +55,44 @@ export interface LabForgejoProps {
   /** What deploy jobs ask their token for: OpenBao's address. */
   readonly audience: string;
 }
+
+/** The deploys' login to OpenBao: only for a job of `repository`'s `main`, from the deploys' guest at `address`. */
+export const deployJobs = (props: {
+  readonly forgejo: CiLoginProps["forgejo"];
+  readonly repository: {
+    readonly id: Input<number>;
+    readonly owner: Input<string>;
+    readonly name: Input<string>;
+  };
+  readonly audience: string;
+  readonly address: string;
+}) =>
+  Effect.gen(function* () {
+    const { forgejo, repository, audience, address } = props;
+    const policy = yield* OpenBao.Policy("ci-deploy-policy", {
+      name: ciLogin.role,
+      policy: OpenBao.deployPolicy,
+    });
+    return yield* CiLogin("ci-login", {
+      forgejo,
+      audience,
+      mount: ciLogin.mount,
+      roles: {
+        [ciLogin.role]: {
+          repository: {
+            fullName: Output.interpolate`${repository.owner}/${repository.name}`,
+            id: repository.id,
+          },
+          ref: "refs/heads/main",
+          events: ["push", "workflow_dispatch", "schedule"],
+          sourceAddresses: [`${address}/32`],
+          policies: [policy.name],
+          // Longer than any deploy: a login can't be renewed.
+          ttl: 60 * 60,
+        },
+      },
+    });
+  });
 
 /**
  * Git and CI: Forgejo with its lab repository, which reports its failed runs, a runner for checks, a standby one that
@@ -110,28 +154,11 @@ export const LabForgejo = (id: string, props: LabForgejoProps) =>
         events: ["action_run_failure"],
       });
 
-      const policy = yield* OpenBao.Policy("ci-deploy-policy", {
-        name: ciLogin.role,
-        policy: OpenBao.deployPolicy,
-      });
-      yield* CiLogin("ci-login", {
+      yield* deployJobs({
         forgejo,
+        repository,
         audience: props.audience,
-        mount: ciLogin.mount,
-        roles: {
-          [ciLogin.role]: {
-            repository: {
-              fullName: Output.interpolate`${repository.owner}/${repository.name}`,
-              id: repository.id,
-            },
-            ref: "refs/heads/main",
-            events: ["push", "workflow_dispatch", "schedule"],
-            sourceAddresses: [`${runners.deploys.address}/32`],
-            policies: [policy.name],
-            // Longer than any deploy: a login can't be renewed.
-            ttl: 60 * 60,
-          },
-        },
+        address: runners.deploys.address,
       });
       return {
         url: forgejo.url,

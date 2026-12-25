@@ -152,7 +152,10 @@ export const authKey = <E>({
 }) =>
   run(
     `set -e
-for i in $(seq 60); do docker exec ${name} headscale users list >/dev/null 2>&1 && break; sleep 0.5; done
+until docker exec ${name} headscale users list >/dev/null 2>&1; do
+  [ "$(docker inspect --format '{{.State.Running}}' ${name})" = true ] || { docker logs ${name} >&2; exit 1; }
+  sleep 0.5
+done
 docker exec ${name} headscale users create owner >/dev/null
 key=$(docker exec ${name} headscale preauthkeys create --user 1 --reusable --tags ${tag} --expiration 3h)
 key=$(printf '%s\n' "$key" | tail -n 1)

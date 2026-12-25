@@ -9,6 +9,7 @@ import type { Input } from "alchemy/Input";
 import * as Plan from "alchemy/Plan";
 import type { StackServices } from "alchemy/Stack";
 import * as Arr from "effect/Array";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Hash from "effect/Hash";
@@ -33,16 +34,27 @@ export class FixtureStackError extends Schema.TaggedError<
 /** This worktree's checkout. */
 export const root = fileURLToPath(new URL("../..", import.meta.url));
 
-const dotAlchemy = fileURLToPath(new URL("../../.alchemy", import.meta.url));
+/**
+ * The lane `bun run verify` runs this test file in (scripts/verify/Lanes.ts): its id, and where its state is, by the
+ * path on the host, from where Docker mounts the fixtures' directories. Without one, the checkout's `.alchemy`.
+ */
+const Lane = Config.all({
+  id: Config.option(Config.String("IAE_LANE")),
+  state: Config.String("IAE_LANE_STATE").pipe(
+    Config.withDefault(fileURLToPath(new URL("../../.alchemy", import.meta.url))),
+  ),
+});
 
 /**
- * Eight hex digits naming this checkout, for Docker names that must differ between checkouts: drawn once and kept in
- * its `.alchemy`, so two checkouts at the same path (CI jobs sharing a Docker engine) differ too. Kept as a symbolic
+ * Eight hex digits for Docker names that must differ between runs that may overlap: the lane's, or else this
+ * checkout's, drawn once and kept in its `.alchemy`, so two checkouts at the same path differ too. Kept as a symbolic
  * link's target: making it is one atomic step, so the first process wins and the others read its value.
  */
 export const worktree = Effect.gen(function* () {
+  const { id, state } = yield* Lane;
+  if (Option.isSome(id)) return id.value;
   const fs = yield* FileSystem.FileSystem;
-  const directory = `${dotAlchemy}/fixtures`;
+  const directory = `${state}/fixtures`;
   const file = `${directory}/id`;
   yield* fs.makeDirectory(directory, { recursive: true });
   const drawn = yield* Random.nextIntBetween(0, 0xffff_ffff);
@@ -111,6 +123,7 @@ export const make = Effect.fn("FixtureStack.make")(function* <ROut>(
   options: { readonly durable?: boolean } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
+  const { state: dotAlchemy } = yield* Lane.pipe(Effect.orDie);
   const directory = `${dotAlchemy}/fixtures/${name}`;
   const made: Core.MakeOptions<ROut> = {
     providers,
@@ -133,13 +146,17 @@ export const make = Effect.fn("FixtureStack.make")(function* <ROut>(
       Effect.andThen(fs.makeDirectory(directory, { recursive: true })),
       Effect.mapError(failed(name, "emptying its directory")),
     );
+  // `bun run verify --keep`: what a failed test ran on stays up to be looked at, until the next run of the name.
+  const keep = yield* Config.option(Config.String("IAE_KEEP")).pipe(Effect.orDie);
   yield* Effect.acquireRelease(
     run("removing an earlier run's", stack.destroy()).pipe(Effect.andThen(reset)),
     () =>
-      run("destroying", stack.destroy()).pipe(
-        Effect.andThen(fs.remove(directory, { recursive: true, force: true })),
-        Effect.orDie,
-      ),
+      Option.isSome(keep)
+        ? Effect.logInfo(`fixture stack ${name}: left up`)
+        : run("destroying", stack.destroy()).pipe(
+            Effect.andThen(fs.remove(directory, { recursive: true, force: true })),
+            Effect.orDie,
+          ),
   );
   // After this stack's containers, which may mount from a temporary directory.
   yield* Owner.sweep.pipe(Effect.mapError(failed(name, "removing what killed runs left")));

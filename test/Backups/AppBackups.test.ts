@@ -4,7 +4,6 @@
 // backup and restore.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
@@ -19,6 +18,7 @@ import * as Host from "../../src/providers/Host/index.ts";
 import { pinnedImage, type Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { alpineImage } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const { Data, Restic } = Backups;
 
@@ -44,7 +44,6 @@ const fixture = beforeAll(
     const ssh = yield* SshClient.make(options);
     return { guest, hostKey, ssh };
   }),
-  { timeout: 600_000 },
 );
 
 /** The stand-in database's backup: its dump copies its data while it runs, its restore copies it back. */
@@ -161,5 +160,4 @@ test.provider(
 
       yield* stack.destroy();
     }),
-  { timeout: 600_000 },
 );

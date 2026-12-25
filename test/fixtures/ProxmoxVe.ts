@@ -1,12 +1,10 @@
 // A real Proxmox VE API on this computer: installed once into a cached volume (images/check-pve), each run resumes its
 // memory snapshot on a throwaway overlay. Names resolve with public DNS, never this computer's (the lab's).
-import * as os from "node:os";
 import { fileURLToPath } from "node:url";
 import * as Docker from "@alchemy.run/docker";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Function from "effect/Function";
@@ -15,7 +13,6 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Redacted from "effect/Redacted";
@@ -185,7 +182,7 @@ export const waitForMirror = Effect.fn("Check.waitForMirror")(function* (
       ],
       { concurrency: "unbounded" },
     ),
-    { every: "100 millis", within: "30 seconds" },
+    { every: "100 millis", container: name },
   );
   yield* eventually(
     docker([
@@ -202,7 +199,7 @@ export const waitForMirror = Effect.fn("Check.waitForMirror")(function* (
         () => CheckStageError.make({ message: "Squid's Alpine origin is not up yet" }),
       ),
     ),
-    { every: "100 millis", within: "30 seconds" },
+    { every: "100 millis", container: name },
   );
 });
 
@@ -239,11 +236,8 @@ const mirrorNames = (hash: string) => ({
 });
 
 const mirrorLock = Effect.fnUntraced(function* (hash: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const lockDirectory = path.join(os.tmpdir(), "iae-build-locks");
-  yield* fs.makeDirectory(lockDirectory, { recursive: true });
-  return path.join(lockDirectory, `check-pkg-mirror-${hash}.lock`);
+  const locks = yield* DockerImage.lockDirectory;
+  return `${locks}/check-pkg-mirror-${hash}.lock`;
 });
 
 // Leaves the mirror alone while any other container is on its network (a stage still uses it), or when its network
@@ -362,59 +356,6 @@ const machine = {
   oomScoreAdjustment: 1000,
 } satisfies Partial<Docker.ContainerProps>;
 
-/**
- * At most this many stages run at once, counting every checkout on this computer, so their VMs' CPUs (4 each,
- * images/check-pve) fit its own. A VM starved of CPU holds Proxmox VE's storage lock for seconds per volume, and a
- * guest create waiting on that lock gives up after 10 s.
- */
-const stageSlots = Math.max(1, Math.floor(os.availableParallelism() / 4));
-
-/**
- * Waits for the first free slot lock of those given, prints `held`, and holds it until its stdin closes. While it waits
- * it reads stdin too, so it exits once the run that started it is gone. A slot lock it cannot open or take ends it
- * (75 is `flock`'s answer for one another process holds).
- */
-const holdSlotScript = `while :; do
-  for f in "$@"; do
-    exec 9>>"$f" || exit 1
-    flock -n -E 75 9
-    case $? in 0) echo held; exec cat >/dev/null ;; 75) ;; *) exit 1 ;; esac
-  done
-  exec 9>&-
-  read -r -t 0.25 _
-  [ $? -gt 128 ] || exit 1
-done`;
-
-/** Holds one of the `stageSlots` stage slots for the enclosing scope, waiting for one to come free. */
-const stageSlot = Effect.fn("Check.stageSlot")(function* () {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const locks = path.join(os.tmpdir(), "iae-build-locks");
-  yield* fs.makeDirectory(locks, { recursive: true });
-  const files = Array.from({ length: stageSlots }, (_, i) =>
-    path.join(locks, `check-stage-slot-${i}.lock`),
-  );
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const since = performance.now();
-  const child = yield* spawner.spawn(
-    ChildProcess.make("bash", ["-c", holdSlotScript, "_", ...files], {
-      stdin: Stream.never,
-      stdout: "pipe",
-      stderr: "pipe",
-    }),
-  );
-  const first = yield* child.stdout.pipe(Stream.decodeText(), Stream.splitLines, Stream.runHead);
-  if (!Option.contains(first, "held")) {
-    const stderr = yield* child.stderr.pipe(Stream.decodeText(), Stream.mkString);
-    const exitCode = yield* child.exitCode;
-    return yield* CheckStageError.make({
-      message: `taking a stage slot failed (exit ${exitCode}): ${Str.trim(stderr) || "no output"}`,
-    });
-  }
-  yield* Effect.logInfo(`check stage: slot after ${seconds(since)}`);
-  return undefined;
-});
-
 /** Container names for the stage `name`: unique per checkout and stage. */
 const containerPrefix = (name: string) =>
   Effect.map(
@@ -465,12 +406,11 @@ const prepare = Effect.fn("Check.prepare")(
     // leftover builder container and volume references cleaned up on the next run.
     const stack = yield* FixtureStack.make(`check-pve-build-${stageName}`, Docker.providers());
 
-    // Fast path: when the cache volume already exists and holds `ready`, skip deploying a build container.
-    const volumeExists = yield* Process.exec("docker", ["volume", "inspect", cacheVolume]).pipe(
-      Effect.map((output) => output.exitCode === 0),
-    );
-    if (volumeExists) {
-      const ready = yield* Process.exec("docker", [
+    // Fast path: when the cache volume already exists and holds `ready`, skip deploying a build container. Only what
+    // Docker answers counts: a call that fails says nothing about the snapshot, and an install takes minutes.
+    const volumes = yield* docker(["volume", "ls", "--format", "{{.Name}}"]);
+    if (Arr.contains(Str.split(volumes, "\n"), cacheVolume)) {
+      const ready = yield* docker([
         "run",
         "--rm",
         "--dns-search",
@@ -478,12 +418,12 @@ const prepare = Effect.fn("Check.prepare")(
         "--volume",
         `${cacheVolume}:/cache:ro`,
         "--entrypoint",
-        "test",
+        "sh",
         image,
-        "-f",
-        "/cache/ready",
-      ]).pipe(Effect.map((output) => output.exitCode === 0));
-      if (ready) {
+        "-c",
+        "if [ -f /cache/ready ]; then echo ready; fi",
+      ]);
+      if (ready === "ready") {
         yield* Effect.logInfo(`check stage: ${cacheVolume} ready after ${seconds(since)}`);
         return { image, cacheVolume };
       }
@@ -568,9 +508,6 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
     concurrency: "unbounded",
   });
 
-  yield* stageSlot().pipe(
-    Effect.mapError((cause) => CheckStageError.make({ message: `stage slot: ${cause.message}` })),
-  );
   const since = performance.now();
   const name = yield* containerPrefix(stageName);
   const stack = yield* FixtureStack.make(`check-pve-${stageName}`, Docker.providers()).pipe(
@@ -622,7 +559,7 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   const url = `https://${address}:8006`;
 
   // QEMU accepts connections while the snapshot loads and they stall, so the API is asked only once `check-pve
-  // resume` says the VM runs. The snapshot was taken with the API answering, so it answers at once.
+  // resume` says the VM runs, or ends. The snapshot was taken with the API answering, so it answers at once.
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const resumed = yield* spawner
     .streamLines(ChildProcess.make("docker", ["logs", "--follow", name]))
@@ -630,10 +567,6 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
       Stream.takeUntil((line) => line === "CHECK-PVE-RESUMED"),
       Stream.runLast,
       Effect.map(Option.contains("CHECK-PVE-RESUMED")),
-      Effect.timeoutOrElse({
-        duration: Duration.minutes(2),
-        orElse: () => Effect.succeed(false),
-      }),
       Effect.catchTag("PlatformError", () => Effect.succeed(false)),
     );
   if (!resumed) {
@@ -666,7 +599,8 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
       CheckStageError.make({ message: `the node's key: ${cause.message}` }),
     ),
   );
-  const sshArgs = (connectTimeoutSeconds: number) => [
+  // No limit of its own: how long the VM takes to answer depends on the computer, and QEMU's end closes the connection.
+  const sshArgs = [
     "-F",
     "/dev/null",
     "-i",
@@ -675,12 +609,6 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
     "IdentitiesOnly=yes",
     "-o",
     "BatchMode=yes",
-    "-o",
-    `ConnectTimeout=${connectTimeoutSeconds}`,
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=4",
     "-o",
     `UserKnownHostsFile=${knownHosts}`,
     "-o",
@@ -695,12 +623,7 @@ export const stage = Effect.fn("Check.stage")(function* (stageName: string) {
   // without waiting ~16 s for its blocked NTP-pool DNS lookup on `restrict=on`.
   const clockSyncScript = `set -e
 systemctl kill --signal=KILL chrony || true
-i=0
-while [ "$i" -lt 100 ] && systemctl is-active --quiet chrony; do sleep 0.05; i=$((i + 1)); done
-if systemctl is-active --quiet chrony; then
-  echo "chrony did not stop within 5 s" >&2
-  exit 1
-fi
+while systemctl is-active --quiet chrony; do sleep 0.05; done
 echo READY
 IFS= read -r epoch
 date -u -s "@$epoch" >/dev/null
@@ -710,7 +633,7 @@ systemctl start chrony
   yield* Effect.gen(function* () {
     const epochReady = yield* Deferred.make<Uint8Array>();
     const child = yield* spawner.spawn(
-      ChildProcess.make("ssh", [...sshArgs(60), `sh -c ${quote(clockSyncScript)}`], {
+      ChildProcess.make("ssh", [...sshArgs, `sh -c ${quote(clockSyncScript)}`], {
         stdin: epochReady.pipe(Deferred.await, Stream.fromEffect),
         stdout: "pipe",
         stderr: "pipe",
@@ -750,15 +673,6 @@ systemctl start chrony
         CheckStageError.make({ message: `stepping the resumed node's clock: ${cause.message}` }),
       ),
     ),
-    Effect.timeoutOrElse({
-      duration: Duration.seconds(90),
-      orElse: () =>
-        Effect.fail(
-          CheckStageError.make({
-            message: "stepping the resumed node's clock timed out after 90 s",
-          }),
-        ),
-    }),
   );
 
   yield* HttpClient.get(`${url}/api2/json/version`, {
@@ -768,11 +682,6 @@ systemctl start chrony
     Effect.catchTag("HttpClientError", (cause) =>
       Effect.fail(CheckStageError.make({ message: `the API did not answer: ${cause.message}` })),
     ),
-    Effect.timeoutOrElse({
-      duration: Duration.seconds(60),
-      orElse: () =>
-        Effect.fail(CheckStageError.make({ message: "the API did not answer within 60 s" })),
-    }),
     Effect.provideService(FetchHttpClient.RequestInit, requestInit(info)),
   );
   yield* Effect.logInfo(`check stage: ${url} answered ${seconds(since)} after resuming`);
@@ -803,18 +712,10 @@ cat > /etc/ssh/sshd_config.d/01-infra-as-effect-check.conf <<'EOF'
 HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
 MaxSessions 64
 EOF
-systemctl reload ssh
-# \`reload\` returns once sshd is told to; sshd then closes its listener and starts again, and QEMU resets a connection
-# made meanwhile. Done once sshd serves the new certificate.
-certificate=$(cut -d' ' -f2 /etc/ssh/ssh_host_ed25519_key-cert.pub)
-i=0
-until ssh-keyscan -c -t ed25519 127.0.0.1 2>/dev/null | grep -qF "$certificate"; do
-  [ "$i" -lt 300 ] || { echo 'sshd did not serve the new host certificate within 30 s' >&2; exit 1; }
-  sleep 0.1
-  i=$((i + 1))
-done
+# Not \`reload\`, which returns before sshd listens again: this returns once it does, and sessions stay up.
+systemctl restart ssh
 `;
-      yield* Process.run("ssh", [...sshArgs(30), "sh -s"], { stdin: script });
+      yield* Process.run("ssh", [...sshArgs, "sh -s"], { stdin: script });
       return {
         knownHosts: `@cert-authority ${info.node},${nodeAddress},10.0.2.* ${ca.hostCaPublicKey}`,
         aliases: { [info.node]: { hostName: address, port: 22 } },
@@ -824,15 +725,6 @@ done
     Effect.mapError((cause) =>
       CheckStageError.make({ message: `trusting the run's CA on the node: ${cause.message}` }),
     ),
-    Effect.timeoutOrElse({
-      duration: Duration.seconds(60),
-      orElse: () =>
-        Effect.fail(
-          CheckStageError.make({
-            message: "trusting the run's CA on the node timed out after 60 s",
-          }),
-        ),
-    }),
     Effect.provide(processes),
   );
   return {

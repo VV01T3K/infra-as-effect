@@ -1,7 +1,6 @@
 // What a public repository gets from this one must not lead into the lab's code: the contract, and what it imports,
 // stay within src/Platform/Contract.ts.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -12,6 +11,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { isLocal, Outputs } from "../../src/Platform/Contract.ts";
+import * as Test from "../fixtures/Harness.ts";
 import { root } from "../fixtures/Stack.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
@@ -61,7 +61,7 @@ test(
   "the stand-in public app imports only packages and the contract",
   Effect.gen(function* () {
     const app = "test/Platform/app/alchemy.run.ts";
-    const files = yield* reachable(app);
+    const files = yield* reachable(`${import.meta.dir}/app/alchemy.run.ts`);
     expect(outside(files, [app])).toEqual([]);
   }),
 );

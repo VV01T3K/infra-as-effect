@@ -3,7 +3,6 @@
 // environment; at any other stage without a Platform, its plan fails. Nothing reaches the lab.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Alchemy from "alchemy";
 import { RemovalPolicy } from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
@@ -19,6 +18,7 @@ import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { nameLabel } from "../../src/Platform/Contract.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
 import App from "./app/alchemy.run.ts";
 import * as LocalPlatform from "./platform.ts";
@@ -70,7 +70,6 @@ const fixture = beforeAll(
     });
     return { bao, platform: LocalPlatform.make({ openbao: bao.address }) };
   }),
-  { timeout: 120_000 },
 );
 
 afterAll(
@@ -81,7 +80,6 @@ afterAll(
     yield* destroy(App, { stage: withoutPlatform }).pipe(locally());
     yield* destroy(App, { stage: missingPlatform }).pipe(locally());
   }),
-  { timeout: 120_000 },
 );
 
 /** GETs `url`, naming `host` when given; the body, once the status is 200. */
@@ -90,7 +88,7 @@ const get = (url: string, host?: string) =>
     Effect.flatMap(HttpClientResponse.filterStatusOk),
     Effect.flatMap((response) => response.text),
     Effect.map(Str.trim),
-    eventually({ within: "30 seconds" }),
+    eventually(),
   );
 
 test(
@@ -143,7 +141,6 @@ test(
     const left = yield* docker(["volume", "ls", "--quiet", "--filter", `name=^${volume}$`]);
     expect(left).toBe("");
   }),
-  { timeout: 180_000 },
 );
 
 test(
@@ -153,7 +150,6 @@ test(
     const failure = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "deployed";
     expect(failure).toContain(`stack 'Platform' at stage '${missingPlatform}' not found`);
   }),
-  { timeout: 60_000 },
 );
 
 test(
@@ -169,5 +165,4 @@ test(
     yield* destroy(App, { stage: withoutPlatform }).pipe(locally());
     yield* destroy(App, { stage: missingPlatform }).pipe(locally());
   }),
-  { timeout: 120_000 },
 );

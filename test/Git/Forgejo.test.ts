@@ -1,14 +1,11 @@
 /* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
 // Forgejo, its runners and CI's login on three dev guests and an OpenBao dev server, with no way out. Pushed jobs try
-// to log in to OpenBao: only the deploy runner's job on main may.
+// to log in to OpenBao: only the deploy runner's may. What else its role asks of a job's token is tested with tokens made
+// for it, in test/Lab/Deploy.test.ts.
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Output from "alchemy/Output";
-import * as Plan from "alchemy/Plan";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
-import { State } from "alchemy/State";
-import { encodeState, REDACTED_MARKER } from "alchemy/State/StateEncoding";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -17,7 +14,6 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Predicate from "effect/Predicate";
 import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -32,7 +28,10 @@ import * as OpenBao from "../../src/providers/OpenBao/index.ts";
 import type { PinnedImage, Target } from "../../src/Target.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker, eventually } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as OpenBaoStage from "../fixtures/OpenBaoServer.ts";
+import { leaks } from "../fixtures/Secrets.ts";
+import { changes } from "../fixtures/Stack.ts";
 import * as Tls from "../fixtures/Tls.ts";
 
 /** What jobs run in: a small pinned Alpine image with sh, curl, sed and sha256sum. */
@@ -126,7 +125,6 @@ const fixture = beforeAll(
       bao: { ...bao, onLab: `http://${baoOnLab}:8200`, client: baoClient },
     };
   }),
-  { timeout: 300_000 },
 );
 
 type Fixture = Effect.Success<typeof fixture>;
@@ -312,6 +310,22 @@ const page = (f: Fixture, path: string) =>
     `${forgejoUrl(f)}${path}`,
   ]);
 
+/** What a visitor not logged in gets for `path`: the status, and where it sends them. */
+const visit = (f: Fixture, path: string) =>
+  Process.run("curl", [
+    "--silent",
+    "--show-error",
+    "--max-time",
+    "10",
+    "--cacert",
+    f.caFile,
+    "--output",
+    "/dev/null",
+    "--write-out",
+    "%{http_code} %{redirect_url}",
+    `${forgejoUrl(f)}${path}`,
+  ]);
+
 const asAdmin = (password: Redacted.Redacted) =>
   `user = "${admin.username}:${Redacted.value(password)}"`;
 
@@ -319,7 +333,6 @@ const Run = Schema.Struct({
   id: Schema.Int,
   status: Schema.String,
   workflow_id: Schema.String,
-  prettyref: Schema.String,
 });
 const Runs = Schema.Struct({ workflow_runs: Schema.Array(Run) });
 const Jobs = Schema.Array(Schema.Struct({ id: Schema.Int }));
@@ -343,7 +356,6 @@ const printed = (log: string) =>
 
 interface Finished {
   readonly workflow: string;
-  readonly ref: string;
   readonly status: string;
   readonly log: string;
 }
@@ -368,13 +380,13 @@ const finishedRuns = (f: Fixture, password: Redacted.Redacted, count: number) =>
           (all) =>
             Unexpected.make({
               message: `runs: ${Arr.join(
-                Arr.map(all, (run) => `${run.workflow_id}@${run.prettyref}: ${run.status}`),
+                Arr.map(all, (run) => `${run.workflow_id}: ${run.status}`),
                 ", ",
               )}`,
             }),
         ),
       ),
-      { every: "1 second", within: "300 seconds" },
+      { every: "1 second", container: f.forgejoGuest.name },
     );
     return yield* Effect.forEach(
       runs,
@@ -393,7 +405,6 @@ const finishedRuns = (f: Fixture, password: Redacted.Redacted, count: number) =>
           );
           const finished: Finished = {
             workflow: run.workflow_id,
-            ref: run.prettyref,
             status: run.status,
             log: printed(log),
           };
@@ -405,16 +416,24 @@ const finishedRuns = (f: Fixture, password: Redacted.Redacted, count: number) =>
 
 /**
  * A workflow whose job runs on `label`, asks Forgejo for an ID token, and tries to log in to OpenBao as the deploy
- * role and read the deploy secret. It prints what OpenBao answered and the secret's hash, never the secret.
+ * role and read the deploy secret. It prints what OpenBao answered and the secret's hash, never the secret; and what
+ * the job has of its runner's machine, whose whole disk it asks for.
  */
 const workflow = (f: Fixture, label: string) => `on: [push]
 jobs:
   login:
     runs-on: ${label}
     enable-openid-connect: true
+    container:
+      volumes: ["/:/host"]
     steps:
       - shell: sh
         run: |
+          for path in /var/run/docker.sock /host; do
+            if [ -e "$path" ]; then echo "$path: there"; else echo "$path: none"; fi
+          done
+          echo "capabilities: $(sed -n 's/^CapBnd:[[:space:]]*//p' /proc/self/status)"
+          echo "cache: [$ACTIONS_CACHE_URL]"
           cat > /tmp/forgejo-ca.pem <<'EOF'
 ${Arr.join(
   Arr.map(Str.split(Str.trim(f.tls.ca), "\n"), (line) => `          ${line}`),
@@ -434,14 +453,19 @@ ${Arr.join(
           fi
 `;
 
-/** Pushes `branch` of a repository holding both workflows, as the bot with its token, from this computer. */
-const push = Effect.fnUntraced(function* (f: Fixture, token: Redacted.Redacted, branch: string) {
+/** Pushes `main` of a repository holding both workflows, as the bot with its token, from this computer. */
+const push = Effect.fnUntraced(function* (f: Fixture, token: Redacted.Redacted) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const work = path.join(f.directory, "work");
   const credentials = path.join(f.directory, "git-credentials");
   const git = (args: ReadonlyArray<string>) =>
-    Process.run("git", [
+    Process.run("env", [
+      // Without this computer's own settings: they may sign commits, rewrite addresses or run hooks.
+      "GIT_CONFIG_GLOBAL=/dev/null",
+      "GIT_CONFIG_NOSYSTEM=1",
+      "GIT_TERMINAL_PROMPT=0",
+      "git",
       "-C",
       work,
       "-c",
@@ -454,63 +478,26 @@ const push = Effect.fnUntraced(function* (f: Fixture, token: Redacted.Redacted, 
       `user.email=${botName}@example.test`,
       ...args,
     ]);
-  if (!(yield* fs.exists(work))) {
-    yield* fs.makeDirectory(path.join(work, ".forgejo", "workflows"), { recursive: true });
-    const remote = new URL(`${owner}/${repositoryName}.git`, forgejoUrl(f));
-    yield* fs.writeFileString(
-      credentials,
-      `https://${botName}:${Redacted.value(token)}@${remote.host}\n`,
-      { mode: 0o600 },
-    );
-    yield* fs.writeFileString(
-      path.join(work, ".forgejo", "workflows", "check.yml"),
-      workflow(f, "check"),
-    );
-    yield* fs.writeFileString(
-      path.join(work, ".forgejo", "workflows", "deploy.yml"),
-      workflow(f, "deploy"),
-    );
-    yield* git(["init", "--quiet", "--initial-branch", "main"]);
-    yield* git(["add", "."]);
-    yield* git(["commit", "--quiet", "--message", "Both workflows"]);
-    yield* git(["remote", "add", "origin", remote.href]);
-  }
-  yield* git(["push", "--quiet", "origin", `HEAD:refs/heads/${branch}`]);
-});
-
-/** The resources a plan changes, with what it does to each. */
-const changes = (plan: Plan.Plan) =>
-  Record.fromEntries(
-    Arr.flatMap(Plan.describePlan(plan).resources, (row) =>
-      row.action === "noop" ? [] : [[row.logicalId, row.action] as const],
-    ),
+  yield* fs.makeDirectory(path.join(work, ".forgejo", "workflows"), { recursive: true });
+  const remote = new URL(`${owner}/${repositoryName}.git`, forgejoUrl(f));
+  yield* fs.writeFileString(
+    credentials,
+    `https://${botName}:${Redacted.value(token)}@${remote.host}\n`,
+    { mode: 0o600 },
   );
-
-/** Every record of the stack's state as a store writes it, with each `Redacted` value left out: what a store seals. */
-const unsealedState = Effect.gen(function* () {
-  const state = yield* yield* State;
-  const toJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-  const withoutSecrets = (value: unknown): unknown => {
-    if (Arr.isArray(value)) return Arr.map(value, withoutSecrets);
-    if (Predicate.isObject(value)) {
-      const record: Readonly<Record<string, unknown>> = value;
-      return Predicate.hasProperty(record, REDACTED_MARKER)
-        ? "(sealed)"
-        : Record.map(record, withoutSecrets);
-    }
-    return value;
-  };
-  const texts: Array<string> = [];
-  for (const stack of yield* state.listStacks()) {
-    for (const stage of yield* state.listStages(stack)) {
-      for (const fqn of yield* state.list({ stack, stage })) {
-        const record = yield* state.get({ stack, stage, fqn });
-        const text = yield* toJson(withoutSecrets(encodeState(record)));
-        texts.push(text);
-      }
-    }
-  }
-  return texts;
+  yield* fs.writeFileString(
+    path.join(work, ".forgejo", "workflows", "check.yml"),
+    workflow(f, "check"),
+  );
+  yield* fs.writeFileString(
+    path.join(work, ".forgejo", "workflows", "deploy.yml"),
+    workflow(f, "deploy"),
+  );
+  yield* git(["init", "--quiet", "--initial-branch", "main"]);
+  yield* git(["add", "."]);
+  yield* git(["commit", "--quiet", "--message", "Both workflows"]);
+  yield* git(["remote", "add", "origin", remote.href]);
+  yield* git(["push", "--quiet", "origin", "main"]);
 });
 
 const byWorkflow = (runs: ReadonlyArray<Finished>, name: string) =>
@@ -519,7 +506,7 @@ const byWorkflow = (runs: ReadonlyArray<Finished>, name: string) =>
 const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
 test.provider(
-  "Forgejo comes up with its secrets from OpenBao, its setup works, both runners run pushed jobs, only the deploy runner's main job gets the deploy secret, no secret is in state unsealed, and destroy leaves nothing",
+  "Forgejo comes up with its secrets from OpenBao, its setup works, both runners run pushed jobs, only the deploy runner's job gets the deploy secret, no secret is in state unsealed, and destroy leaves nothing",
   (stack) =>
     Effect.gen(function* () {
       const f = yield* fixture;
@@ -531,7 +518,18 @@ test.provider(
 
       // Up, at its own address with its own certificate, the administrator's password OpenBao's.
       const version = yield* api(f, asAdmin(password), "version");
-      expect(version).toContain("17.0.4");
+      expect(version).toContain(Str.split(Git.forgejoImage.tag, "-")[0]);
+
+      // For a visitor who isn't logged in: no account to make, no setup page, no list, no repository, no API.
+      const signUp = yield* page(f, "user/sign_up");
+      expect(signUp).toContain("Registration is disabled");
+      const visits = yield* Effect.forEach(
+        ["install", "explore/repos", `${owner}/${repositoryName}`, "api/v1/version"],
+        (path) => visit(f, path),
+        { concurrency: 1 },
+      );
+      const toLogin = `303 ${forgejoUrl(f)}user/login`;
+      expect(visits).toEqual([toLogin, toLogin, toLogin, "403 "]);
       const fromBao = yield* f.bao.client.read(
         "secret/data/services/forgejo",
         "reading Forgejo's secrets",
@@ -564,35 +562,9 @@ test.provider(
         "stat -c '%n %a %u:%g' /opt/forgejo-runner-secrets/token",
       );
       expect(runnerToken).toBe("/opt/forgejo-runner-secrets/token 444 0:0");
-      // No secret is in a container's environment. A PEM key's lines are escaped there one by one.
-      const env = yield* Effect.forEach(
-        [f.forgejoGuest, f.checkGuest, f.deployGuest],
-        (guest) =>
-          Dev.inGuest(guest, "docker inspect --format '{{json .Config.Env}}' $(docker ps -aq)"),
-        { concurrency: 1 },
-      ).pipe(Effect.map(Arr.join("\n")));
-      expect(env).toContain(`FORGEJO_ADMIN_USERNAME=${admin.username}`);
-      const inEnv = Record.filter(
-        {
-          ...Record.map(fromBao?.data ?? {}, (value) => Redacted.make(value)),
-          checkRunnerToken: deployed.checkRunnerToken,
-          deployRunnerToken: deployed.deployRunnerToken,
-          tlsKey: f.tls.key,
-        },
-        (secret) =>
-          secret.pipe(
-            Redacted.value,
-            Str.split("\n"),
-            Arr.some(
-              (line) => line !== "" && !Str.startsWith("-----")(line) && Str.includes(line)(env),
-            ),
-          ),
-      );
-      expect(Record.keys(inEnv)).toEqual([]);
-
       // Nothing changed: the second plan is empty.
       const again = yield* stack.plan(lab(f));
-      expect(changes(again)).toEqual({});
+      expect(changes(again)).toEqual([]);
 
       // The webhook changes in place, and one changed by hand is put back.
       const hooks = `repos/${owner}/${repositoryName}/hooks`;
@@ -611,7 +583,7 @@ test.provider(
         `${hooks}/${deployed.webhook}`,
       );
       const byHandPlan = yield* stack.plan(lab(f, moved));
-      expect(changes(byHandPlan)).toEqual({ "failed-runs": "update" });
+      expect(changes(byHandPlan)).toEqual(["failed-runs (Forgejo.Webhook): update"]);
       yield* stack.deploy(lab(f));
       const putBack = yield* webhooks;
       expect(putBack).toEqual([
@@ -625,63 +597,51 @@ test.provider(
         "user",
       );
       expect(me).toContain(`"login":"${botName}"`);
-      yield* push(f, deployed.token, "main");
+      yield* push(f, deployed.token);
 
-      // Each runner ran its job; only the deploy runner's job on main logged in and read the deploy secret.
+      // Each runner ran its job; only the deploy runner's logged in and read the deploy secret.
       const canary = yield* Effect.fromOption(Record.get(deployed.canary, "canary"));
       const secretHash = `deploy secret sha256: ${canary.pipe(Redacted.value, sha256)}`;
-      const onMain = yield* finishedRuns(f, password, 2);
-      const checkOnMain = yield* byWorkflow(onMain, "check.yml");
-      const deployOnMain = yield* byWorkflow(onMain, "deploy.yml");
-      expect(checkOnMain.status).toBe("success");
-      expect(checkOnMain.log).toContain(`Runner ${deployed.checkRunner}`);
-      expect(checkOnMain.log).toContain("id token:");
-      expect(checkOnMain.log).toContain("login: HTTP 403");
-      expect(checkOnMain.log).not.toContain("deploy secret sha256");
-      expect(deployOnMain.status).toBe("success");
-      expect(deployOnMain.log).toContain(`Runner ${deployed.deployRunner}`);
-      expect(deployOnMain.log).toContain("login: HTTP 200");
-      expect(deployOnMain.log).toContain(secretHash);
-
-      // Another branch on the deploy runner: no login (the role is bound to main).
-      yield* push(f, deployed.token, "feature");
-      const all = yield* finishedRuns(f, password, 4);
-      const onFeature = Arr.filter(all, (run) => run.ref === "feature");
-      const deployOnFeature = yield* byWorkflow(onFeature, "deploy.yml");
-      expect(deployOnFeature.log).toContain(`Runner ${deployed.deployRunner}`);
-      expect(deployOnFeature.log).toContain("id token:");
-      expect(deployOnFeature.log).not.toContain("login: HTTP 200");
-      expect(deployOnFeature.log).not.toContain("deploy secret sha256");
-      for (const run of [...onMain, ...onFeature]) {
-        yield* Effect.log(
-          `${run.workflow}@${run.ref}: ${Arr.join(
-            Arr.filter(
-              Str.split(run.log, "\n"),
-              (line) => Str.includes("login: ")(line) || Str.includes("answer: ")(line),
-            ),
-            " | ",
-          )}`,
-        );
+      const runs = yield* finishedRuns(f, password, 2);
+      const check = yield* byWorkflow(runs, "check.yml");
+      const deploy = yield* byWorkflow(runs, "deploy.yml");
+      expect(check.status).toBe("success");
+      expect(check.log).toContain(`Runner ${deployed.checkRunner}`);
+      // It had a token, as the deploy job, but from another address than the role's.
+      expect(check.log).toMatch(/id token: [1-9]\d* characters/);
+      expect(check.log).toContain("login: HTTP 403");
+      expect(check.log).not.toContain("deploy secret sha256");
+      expect(deploy.status).toBe("success");
+      expect(deploy.log).toContain(`Runner ${deployed.deployRunner}`);
+      expect(deploy.log).toContain("login: HTTP 200");
+      expect(deploy.log).toContain(secretHash);
+      // Neither had its runner's Docker or disk, more than Docker's own capabilities, or a cache other jobs write.
+      for (const { log } of runs) {
+        expect(log).toContain("/var/run/docker.sock: none");
+        expect(log).toContain("/host: none");
+        expect(log).toContain("capabilities: 00000000a80425fb");
+        expect(log).toContain("cache: []");
       }
 
       // Still nothing to change, with the runners connected and jobs run.
       const third = yield* stack.plan(lab(f));
-      expect(changes(third)).toEqual({});
+      expect(changes(third)).toEqual([]);
 
-      // Every secret is a Redacted in state, so a store seals it: none is in a record otherwise.
-      const records = yield* unsealedState;
-      const secrets = [
-        Redacted.value(password),
-        Redacted.value(deployed.token),
-        Redacted.value(canary),
-        Redacted.value(deployed.checkRunnerToken),
-        Redacted.value(deployed.deployRunnerToken),
-        f.tls.key.pipe(Redacted.value, Str.trim),
-      ];
-      const leaks = Arr.filter(records, (text) =>
-        Arr.some(secrets, (secret) => Str.includes(secret)(text)),
-      );
-      expect(leaks).toEqual([]);
+      // Each secret is only in its file: not in what Docker keeps of a container, its logs, or unsealed in the state.
+      const [, keyLine = ""] = f.tls.key.pipe(Redacted.value, Str.split("\n"));
+      const secrets = {
+        ...Record.map(fromBao?.data ?? {}, (value) => Redacted.make(value)),
+        botToken: deployed.token,
+        canary,
+        checkRunnerToken: deployed.checkRunnerToken,
+        deployRunnerToken: deployed.deployRunnerToken,
+        // `leaks` reads single lines: one of the key's own.
+        tlsKey: Redacted.make(keyLine),
+      };
+      const leaked = yield* Effect.forEach(f.guests, (guest) => leaks({ guest, stack, secrets }), {
+        concurrency: 1,
+      });
+      expect(Arr.flatten(leaked)).toEqual([]);
 
       // Its settings changed on the host and Forgejo restarted: it shows another name. A deploy puts the file back and
       // a new container reads it.
@@ -690,7 +650,7 @@ test.provider(
           Effect.filterOrFail(Str.includes(`${name}</title>`), () =>
             Unexpected.make({ message: `Forgejo is not named ${name} yet` }),
           ),
-          eventually({ within: "2 minutes" }),
+          eventually(),
         );
       yield* named("Forgejo");
       yield* Dev.inGuest(
@@ -773,5 +733,4 @@ test.provider(
       // A failed run removes what it deployed too, while the guests are still there.
       Effect.onError(() => stack.destroy().pipe(Effect.ignore)),
     ),
-  { timeout: 1_200_000 },
 );

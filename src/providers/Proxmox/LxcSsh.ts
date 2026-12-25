@@ -10,11 +10,12 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Str from "effect/String";
 import { CertificateAuthority } from "../../lib/Ssh/CertificateAuthority.ts";
-import { postQuantumKex, RemoteCommandError, SshClient } from "../../lib/Ssh/SshClient.ts";
+import { postQuantumKex, SshClient } from "../../lib/Ssh/SshClient.ts";
 import { ownerTag } from "./Config.ts";
 import { InvalidLxcProps } from "./Errors.ts";
 import type { LxcAttributes } from "./LxcGuest.ts";
 import type { LxcRestartAttributes } from "./LxcRestart.ts";
+import * as Pct from "./Pct.ts";
 import type { SshProviders } from "./Providers.ts";
 
 export interface LxcSshProps {
@@ -213,26 +214,12 @@ export const LxcSshProvider = Provider.effect(
 
     const inGuest = (machine: string, vmid: number, script: string) =>
       ssh.run(machine, `pct exec ${vmid} -- sh -s`, { stdin: script });
-    /** The guest's state on the machine; `pct status` fails for an absent guest, and for nothing else expected. */
-    const status = Effect.fnUntraced(function* (machine: string, vmid: number) {
-      const command = `pct status ${vmid}`;
-      const output = yield* ssh.exec(machine, command);
-      if (output.exitCode === 0) {
-        return Str.includes("status: running")(output.stdout) ? "running" : "stopped";
-      }
-      if (Str.includes("does not exist")(output.stderr)) return "absent";
-      return yield* RemoteCommandError.make({
-        host: machine,
-        command,
-        exitCode: output.exitCode,
-        stderr: output.stderr,
-      });
-    });
-    /** What the running guest holds now, `undefined` when it holds none of it. */
+    /** What the guest holds of this resource's state, `undefined` for none of it; or that it is stopped or absent. */
     const observe = Effect.fnUntraced(function* (machine: string, vmid: number) {
-      const found = yield* inGuest(machine, vmid, probe);
-      if (Str.trim(found) === "missing") return undefined;
-      const [held, certificate, service] = Str.split(found, "\n---\n");
+      const looked = yield* Pct.inGuest({ ssh, machine, vmid, script: probe });
+      if (looked.state !== "running") return looked.state;
+      if (Str.trim(looked.stdout) === "missing") return undefined;
+      const [held, certificate, service] = Str.split(looked.stdout, "\n---\n");
       return {
         held: Str.trim(held),
         certificate: Str.trim(certificate ?? ""),
@@ -248,12 +235,10 @@ export const LxcSshProvider = Provider.effect(
       read: Effect.fn(function* ({ fqn, olds, output }) {
         const machine = output?.machine ?? olds.machine;
         const vmid = output?.vmid ?? olds.guest.vmid;
-        const state = yield* status(machine, vmid);
-        if (state === "absent") return undefined;
-        // Nothing in it can be read: as recorded, and the plan's update starts it first.
-        if (state === "stopped") return output;
         const found = yield* observe(machine, vmid);
-        if (found === undefined) return undefined;
+        if (found === undefined || found === "absent") return undefined;
+        // Nothing in it can be read: as recorded, and the plan's update starts it first.
+        if (found === "stopped") return output;
         if (output !== undefined) return { ...output, certificate: found.certificate };
         const attributes: LxcSshAttributes = {
           host: olds.names[0] ?? "",
@@ -282,11 +267,12 @@ export const LxcSshProvider = Provider.effect(
         if (output === undefined) return { action: "update", stables: [] } as const;
         const now = yield* Clock.currentTimeMillis;
         const validity = Duration.toMillis(Duration.fromInputUnsafe(props.validity ?? "52 weeks"));
-        const found =
-          (yield* status(machine, vmid)) === "running" ? yield* observe(machine, vmid) : undefined;
+        const found = yield* observe(machine, vmid);
         const owner = yield* ownerOf(fqn);
         const current =
           found !== undefined &&
+          found !== "stopped" &&
+          found !== "absent" &&
           found.running &&
           found.held === wanted(owner) &&
           found.certificate === Str.trim(output.certificate) &&
@@ -329,7 +315,14 @@ export const LxcSshProvider = Provider.effect(
       }),
 
       delete: Effect.fn(function* ({ fqn, output }) {
-        const state = yield* status(output.machine, output.vmid);
+        // Only this resource's: another guest may have taken the vmid since.
+        const owner = yield* ownerOf(fqn);
+        const { state } = yield* Pct.inGuest({
+          ssh,
+          machine: output.machine,
+          vmid: output.vmid,
+          script: uninstall(owner),
+        });
         if (state === "stopped") {
           return yield* InvalidLxcProps.make({
             vmid: output.vmid,
@@ -338,10 +331,6 @@ export const LxcSshProvider = Provider.effect(
               "the guest is stopped, so its SSH settings can't be removed: start it, or remove the guest",
           });
         }
-        if (state === "absent") return undefined;
-        // Only this resource's: another guest may have taken the vmid since.
-        const owner = yield* ownerOf(fqn);
-        yield* inGuest(output.machine, output.vmid, uninstall(owner));
         return undefined;
       }),
     });

@@ -3,7 +3,6 @@
 // remote gets the token the access made and the check stage's certificate fingerprint. The check stage joins the
 // guest's internal network, so PDM reaches that Proxmox VE with them.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Proxmox from "@distilled.cloud/proxmox";
 import * as Access from "@distilled.cloud/proxmox/access";
 import * as Arr from "effect/Array";
@@ -27,6 +26,7 @@ import * as ProxmoxProvider from "../../src/providers/Proxmox/index.ts";
 import * as Debian from "../fixtures/DebianGuests.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { docker } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import { actions } from "../fixtures/Plan.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
 import * as Tls from "../fixtures/Tls.ts";
@@ -89,7 +89,6 @@ const fixture = beforeAll(
     });
     return { guest, pve, http, pveAddress, tls, ca: `${directory}/ca.pem` };
   }),
-  { timeout: 600_000 },
 );
 
 const rootPassword = "a-test-password-for-pdm";
@@ -231,7 +230,7 @@ test.provider(
       // root's password changed by hand: the plan sees it, the deploy sets it back.
       yield* Dev.inGuest(guest, "echo root:changed-by-hand | chpasswd");
       const changed = yield* stack.plan(lab1);
-      expect(actions(changed)).toMatchObject({ "root-password-set": "update" });
+      expect(actions(changed)).toMatchObject({ "pdm/root-password-set": "update" });
       yield* stack.deploy(lab1);
       yield* pdmGet(guest, "/version");
 
@@ -248,6 +247,12 @@ test.provider(
       expect(newToken).toBe(Redacted.value(renewed.secret));
       const nodesAfter = yield* pdmGet(guest, "/pve/remotes/torus/nodes");
       expect(nodesAfter).toContain(`"node":"${pve.node}"`);
+
+      // Another certificate than the machine shows: PDM is told of it, and refuses the machine.
+      const otherFingerprint = Arr.join(Arr.replicate("00", 32), ":");
+      yield* stack.deploy(lab(guest.address, pveAddress, otherFingerprint, hash, tls));
+      const refused = yield* pdmGet(guest, "/pve/remotes/torus/nodes");
+      expect(refused).toContain("does not match the stored fingerprint");
 
       // A new password: only its hash reaches the guest, and root logs in with it.
       const newHash = yield* sha512Crypt(newRootPassword);
@@ -272,7 +277,6 @@ test.provider(
       const roles = yield* asRoot(Access.getAccessRoles({}));
       expect(Arr.some(roles, (role) => role.roleid === "PDM")).toBe(false);
     }),
-  { timeout: 600_000 },
 );
 
 const token = (comment: string) =>
@@ -286,29 +290,26 @@ const token = (comment: string) =>
     return { secret: made.secret };
   });
 
-test.provider(
-  "a token's settings change in place and its secret stays",
-  (stack) =>
-    Effect.gen(function* () {
-      const { pve, http } = yield* fixture;
-      yield* stack.destroy();
-      const first = yield* stack.deploy(token("first"));
-      const second = yield* stack.deploy(token("second"));
-      expect(second.secret.pipe(Redacted.value)).toBe(first.secret.pipe(Redacted.value));
-      const users = yield* Access.getAccessUsers({ full: 1 }).pipe(
-        Effect.provideService(HttpClient.HttpClient, http),
-        Effect.provideService(
-          Proxmox.Credentials,
-          Effect.succeed(credentials(pve, pve.tokenId, pve.tokenSecret)),
-        ),
-        Effect.provideService(FetchHttpClient.RequestInit, Check.requestInit(pve)),
-      );
-      const root = Arr.findFirst(users, (user) => user.userid === "root@pam");
-      const settings = Option.flatMap(root, (user) =>
-        Arr.findFirst(user.tokens ?? [], (entry) => entry.tokenid === "settings"),
-      );
-      expect(Option.getOrUndefined(settings)?.comment).toBe("second");
-      yield* stack.destroy();
-    }),
-  { timeout: 600_000 },
+test.provider("a token's settings change in place and its secret stays", (stack) =>
+  Effect.gen(function* () {
+    const { pve, http } = yield* fixture;
+    yield* stack.destroy();
+    const first = yield* stack.deploy(token("first"));
+    const second = yield* stack.deploy(token("second"));
+    expect(second.secret.pipe(Redacted.value)).toBe(first.secret.pipe(Redacted.value));
+    const users = yield* Access.getAccessUsers({ full: 1 }).pipe(
+      Effect.provideService(HttpClient.HttpClient, http),
+      Effect.provideService(
+        Proxmox.Credentials,
+        Effect.succeed(credentials(pve, pve.tokenId, pve.tokenSecret)),
+      ),
+      Effect.provideService(FetchHttpClient.RequestInit, Check.requestInit(pve)),
+    );
+    const root = Arr.findFirst(users, (user) => user.userid === "root@pam");
+    const settings = Option.flatMap(root, (user) =>
+      Arr.findFirst(user.tokens ?? [], (entry) => entry.tokenid === "settings"),
+    );
+    expect(Option.getOrUndefined(settings)?.comment).toBe("second");
+    yield* stack.destroy();
+  }),
 );

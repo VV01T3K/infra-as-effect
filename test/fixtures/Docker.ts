@@ -1,7 +1,11 @@
 // What every fixture and test that drives Docker directly shares.
-import type * as Duration from "effect/Duration";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Console from "effect/Console";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Function from "effect/Function";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schedule from "effect/Schedule";
 import * as Str from "effect/String";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
@@ -67,22 +71,61 @@ export const defaultGuestCpus = Effect.gen(function* () {
 interface EventuallyOptions {
   /** @default "500 millis" */
   readonly every?: Duration.Input;
-  /** @default "60 seconds" */
-  readonly within?: Duration.Input;
+  /** The container that has to answer: once it has ended, waiting is over. */
+  readonly container?: string;
 }
 
-/** Retries `effect` every `every` until it succeeds or `within` has passed. */
+/** Whether `container` ended or is gone, so nothing in it will answer any more. */
+const ended = (container: string) =>
+  Process.exec("docker", ["inspect", "--format", "{{.State.Status}}", container]).pipe(
+    Effect.map(
+      ({ exitCode, stdout }) =>
+        exitCode !== 0 || /^(?:exited|dead|removing)$/.test(Str.trim(stdout)),
+    ),
+    Effect.orElseSucceed(() => false),
+  );
+
+/** How long `eventually` tries: enough for any loaded computer, and short of a test's own limit (`Harness.ts`). */
+const patience = Duration.minutes(5);
+
+/**
+ * Retries `effect` until it succeeds. It gives up when `container` has ended, or after five minutes: how long something
+ * takes is no result. While waiting, the test's log says every 30 seconds what is still wrong.
+ */
 export const eventually: {
   (
     options?: EventuallyOptions,
-  ): <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
-  <A, E, R>(effect: Effect.Effect<A, E, R>, options?: EventuallyOptions): Effect.Effect<A, E, R>;
+  ): <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R | ChildProcessSpawner.ChildProcessSpawner>;
+  <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+    options?: EventuallyOptions,
+  ): Effect.Effect<A, E, R | ChildProcessSpawner.ChildProcessSpawner>;
 } = Function.dual(
   (args) => Effect.isEffect(args[0]),
   <A, E, R>(effect: Effect.Effect<A, E, R>, options: EventuallyOptions = {}) =>
-    Effect.retry(effect, {
-      schedule: Schedule.spaced(options.every ?? "500 millis").pipe(
-        Schedule.upTo({ duration: options.within ?? "60 seconds" }),
-      ),
+    Effect.gen(function* () {
+      let told = yield* Clock.currentTimeMillis;
+      const started = told;
+      return yield* effect.pipe(
+        Effect.tapCause((cause) =>
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis;
+            if (now - told < 30_000) return;
+            told = now;
+            yield* Console.log(
+              `still waiting after ${Math.round((now - started) / 1000)} s: ${Cause.pretty(cause)}`,
+            );
+          }),
+        ),
+        Effect.retry({
+          schedule: Schedule.spaced(options.every ?? "500 millis").pipe(
+            Schedule.upTo({ duration: patience }),
+          ),
+          until: () =>
+            options.container === undefined ? Effect.succeed(false) : ended(options.container),
+        }),
+      );
     }),
 );

@@ -45,6 +45,9 @@ export interface SambaProps<User extends string, ShareName extends string> {
   readonly backup: Data.Backup;
 }
 
+/** Runs `script` alone: two that start Samba's password list at once lose one's user. */
+const passwordsLocked = (script: string) => `flock /var/lib/samba/private sh -c ${quote(script)}`;
+
 /** A value that can't work: fails the plan before anything is written. */
 export class InvalidSamba extends Schema.TaggedError<
   InvalidSamba,
@@ -197,9 +200,17 @@ export const Samba = <const User extends string, const ShareName extends string>
                 Output.all(written.host, Output.asOutput(accounts[index]?.host)),
                 () => guest.host,
               ),
-              run: Output.interpolate`p=$(cat ${quote(file)}) && printf '%s\\n%s\\n' "$p" "$p" | smbpasswd -s -a ${name} >/dev/null && echo ${written.revision} > ${mark}`,
-              check: Output.interpolate`{ [ "$(cat ${mark})" = ${written.revision} ] && pdbedit -u ${name}; } >/dev/null 2>&1 || exit 1`,
-              undo: `pdbedit -x ${name} >/dev/null 2>&1; rm -f ${mark}`,
+              run: Output.map(written.revision, (revision) =>
+                passwordsLocked(
+                  `p=$(cat ${quote(file)}) && printf '%s\\n%s\\n' "$p" "$p" | smbpasswd -s -a ${name} >/dev/null && echo ${revision} > ${mark}`,
+                ),
+              ),
+              check: Output.map(written.revision, (revision) =>
+                passwordsLocked(
+                  `{ [ "$(cat ${mark})" = ${revision} ] && pdbedit -u ${name}; } >/dev/null 2>&1 || exit 1`,
+                ),
+              ),
+              undo: passwordsLocked(`pdbedit -x ${name} >/dev/null 2>&1; rm -f ${mark}`),
             });
           }),
         { concurrency: 1 },

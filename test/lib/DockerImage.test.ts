@@ -3,7 +3,6 @@ import { expect } from "bun:test";
 // unused for a day through Docker's guards, with what each made unless a kept image shares it, and what images removed
 // another way made.
 import * as os from "node:os";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -17,6 +16,7 @@ import * as Str from "effect/String";
 import * as DockerImage from "../../src/lib/DockerImage.ts";
 import * as Process from "../../src/lib/Process.ts";
 import { alpineImage, docker, imageRef } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 
 const { test } = Test.make({ providers: Layer.empty });
 
@@ -26,7 +26,7 @@ const alpine = imageRef(alpineImage);
 const name = `test-prune-${Str.slice(0, 8)(SecureRandom.uuidV4Unsafe())}`;
 
 /** Where `buildOnce` keeps its locks, and its markers of each hash's last use. */
-const lockDirectory = `${os.tmpdir()}/iae-build-locks`;
+const lockDirectory = `${os.homedir()}/.cache/infra-as-effect/locks`;
 const markerDirectory = `${os.homedir()}/.cache/infra-as-effect/image-use`;
 
 /** No other checkout's use meanwhile. */
@@ -166,6 +166,12 @@ test(
     made = ["gone", five.layers];
     yield* build("six", "");
     expect(Arr.drop(removed, 4)).toEqual(["orphan gone"]);
+
+    // What can't be pruned stays for a later build: the image asked for is built all the same.
+    meanwhile = () => Effect.asVoid(fs.readFile(path.join(directory, "missing")));
+    const seven = yield* build("seven", "");
+    expect(Arr.drop(removed, 5)).toEqual(["orphan gone"]);
+    const afterSeven = yield* hashes;
+    expect(afterSeven).toContain(seven.hash);
   }).pipe(Effect.scoped),
-  { timeout: 120_000 },
 );

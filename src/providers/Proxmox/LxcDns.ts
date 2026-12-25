@@ -4,9 +4,10 @@ import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Str from "effect/String";
-import { quote, RemoteCommandError, SshClient } from "../../lib/Ssh/SshClient.ts";
-import { InvalidLxcProps } from "./Errors.ts";
+import { quote, SshClient } from "../../lib/Ssh/SshClient.ts";
+import { InvalidLxcProps, ProxmoxRequestFailed } from "./Errors.ts";
 import type { LxcAttributes } from "./LxcGuest.ts";
+import * as Pct from "./Pct.ts";
 import type { SshProviders } from "./Providers.ts";
 
 export interface LxcDnsProps {
@@ -83,19 +84,16 @@ export const LxcDnsProvider = Provider.effect(
 
     /** The servers the running guest uses now, or `undefined` when it isn't running. */
     const observe = Effect.fnUntraced(function* (machine: string, vmid: number) {
-      const command = `pct status ${vmid}`;
-      const status = yield* ssh.exec(machine, command);
-      if (status.exitCode !== 0) {
-        return yield* RemoteCommandError.make({
-          host: machine,
-          command,
-          exitCode: status.exitCode,
-          stderr: status.stderr,
+      const found = yield* Pct.inGuest({ ssh, machine, vmid, script: read });
+      if (found.state === "absent") {
+        return yield* ProxmoxRequestFailed.make({
+          node: machine,
+          operation: `reading the DNS servers of guest ${vmid}`,
+          reason: "the guest does not exist",
         });
       }
-      if (!Str.includes("status: running")(status.stdout)) return undefined;
-      const found = yield* ssh.run(machine, `pct exec ${vmid} -- sh -s`, { stdin: read });
-      return Arr.filter(Str.split(Str.trim(found), "\n"), Str.isNonEmpty);
+      if (found.state === "stopped") return undefined;
+      return Arr.filter(Str.split(Str.trim(found.stdout), "\n"), Str.isNonEmpty);
     });
 
     return LxcDns.Provider.of({

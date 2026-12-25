@@ -10,7 +10,6 @@
 // `*.lab.test.ts`; `bun run lab:check` runs it alone.
 import { expect } from "bun:test";
 import { DockerEnvironment } from "@alchemy.run/docker/Docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as PveApi from "@distilled.cloud/proxmox";
 import * as Zones from "@distilled.cloud/technitium/zones";
 import { adopt } from "alchemy/AdoptPolicy";
@@ -65,6 +64,7 @@ import * as Secrets from "../../src/Secrets/index.ts";
 import * as Acme from "../fixtures/Acme.ts";
 import { eventually, smbclientImage } from "../fixtures/Docker.ts";
 import * as GuestReach from "../fixtures/GuestReach.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as Headscale from "../fixtures/Headscale.ts";
 import { type Current, currentCa, currentSsh } from "../fixtures/Logins.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
@@ -324,7 +324,7 @@ const fixture = beforeAll(
     };
     // A first run builds the check stage's image too.
   }).pipe(within("bringing the stage and its fixtures up", "55 minutes")),
-  { timeout: 60 * 60_000 },
+  Test.installs,
 );
 
 type Fixture = Effect.Success<typeof fixture>;
@@ -417,7 +417,7 @@ const throughTraefik = (
         hosts.zoltan.host,
         `docker exec ${traefik} wget -q -O - --no-check-certificate https://pebble:15000/roots/0`,
       )
-      .pipe(eventually({ within: "2 minutes" }));
+      .pipe(eventually());
     const rootFile = `${f.directory}/pebble-root.pem`;
     yield* fs.writeFileString(rootFile, `${root}\n`);
     const to = forwardOf(f, zoltan.address, 443);
@@ -432,7 +432,7 @@ const throughTraefik = (
       "--resolve",
       `${name}:${to.port}:${to.host}`,
       `https://${name}:${to.port}${path}`,
-    ]).pipe(eventually({ within: "3 minutes" }));
+    ]).pipe(eventually());
   });
 
 /** Runs `command` in smbclient against Samba's share on nas, as its user, through the forward of its port. */
@@ -593,25 +593,25 @@ const answers = (
     // OpenBao is open.
     const health = yield* f.client
       .run(hosts.zoltan.host, "wget -qO- http://127.0.0.1:8200/v1/sys/health")
-      .pipe(eventually({ within: "2 minutes" }));
+      .pipe(eventually());
     expect(health).toContain('"sealed":false');
     // Both DNS servers answer for the lab's zone.
     for (const address of [zoltan.address, engi.address]) {
       const answer = yield* f.client
         .run(hosts.nas.host, `nslookup -type=soa ${Lab.domains.lan} ${address}`)
-        .pipe(eventually({ within: "2 minutes" }));
+        .pipe(eventually());
       expect(answer).toContain(Lab.domains.lan);
       // A route's name, from the inventory: at zoltan's Traefik.
       const route = yield* f.client
         .run(hosts.nas.host, `nslookup bao.${Lab.domains.lan} ${address}`)
-        .pipe(eventually({ within: "2 minutes" }));
+        .pipe(eventually());
       expect(route).toContain(zoltan.address);
     }
     // Forgejo answers its health check, through its forward, over its certificate.
     const forgejoHealth = yield* f.http.get(`https://${zoltan.address}:3000/api/healthz`).pipe(
       Effect.flatMap((response) => response.text),
       onGuestApi(f),
-      eventually({ within: "2 minutes" }),
+      eventually(),
     );
     expect(forgejoHealth).toContain("pass");
     // Traefik routes to OpenBao, over Pebble's certificate.
@@ -637,7 +637,7 @@ const answers = (
     const shop = yield* throughTraefik(f, hosts, traefik, app, "/");
     expect(shop).toContain(`Host: ${app}`);
     // Samba serves its share.
-    yield* smb(f, "ls").pipe(eventually({ within: "2 minutes" }));
+    yield* smb(f, "ls").pipe(eventually());
     // PDM's web UI, through zoltan's Traefik, which trusts only the lab's CA for it.
     const pdm = yield* throughTraefik(f, hosts, traefik, `pdm.${Lab.domains.lan}`, "/");
     expect(pdm).toContain("Proxmox Datacenter Manager");
@@ -651,7 +651,7 @@ const answers = (
     // interloper is on the tailnet.
     const tailnet = yield* f.client
       .run(hosts.interloper.host, "tailscale status --json")
-      .pipe(eventually({ within: "2 minutes" }));
+      .pipe(eventually());
     expect(tailnet).toContain('"BackendState": "Running"');
   });
 
@@ -661,7 +661,7 @@ const Seeded = Schema.Struct({ data: Schema.Struct({ value: Schema.String }) });
 const recordAt = (f: Fixture, hosts: Lab.Hosts, address: string) =>
   f.client.run(hosts.nas.host, `nslookup ${seeded.record.name} ${address}`).pipe(
     Effect.filterOrFail((answer) => Str.includes(seeded.record.address)(answer)),
-    eventually({ within: "2 minutes" }),
+    eventually(),
   );
 
 /** Data in each stateful service: a secret, a repository with a commit, a DNS record, a file in Samba's share. */
@@ -951,5 +951,5 @@ test.provider(
         yield* lose;
       }).pipe(Effect.tapError(() => diagnose(f)));
     }),
-  { timeout: 75 * 60_000 },
+  Test.installs,
 );

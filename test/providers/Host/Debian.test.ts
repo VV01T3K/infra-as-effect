@@ -1,7 +1,6 @@
 /* oxlint-disable effecttsgo/any-unknown-in-error-context -- Alchemy's scratch stacks (test.provider) fail with any. */
 // The Host provider on Debian: apt and systemd. test/providers/Host/Host.test.ts covers the rest on Alpine.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
@@ -12,6 +11,8 @@ import { makeIdentity, type Options, SshClient } from "../../../src/lib/Ssh/SshC
 import * as Host from "../../../src/providers/Host/index.ts";
 import * as Debian from "../../fixtures/DebianGuests.ts";
 import * as Dev from "../../fixtures/DevGuests.ts";
+import { eventually } from "../../fixtures/Docker.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import { actions } from "../../fixtures/Plan.ts";
 
 const login = Deferred.makeUnsafe<Options>();
@@ -42,7 +43,6 @@ const fixture = beforeAll(
     yield* Deferred.succeed(login, { identity, knownHosts: stage.knownHosts, user: "root" });
     return { guest };
   }),
-  { timeout: 300_000 },
 );
 
 const lighttpdConf = (tag: string) => `server.document-root = "/var/www/html"
@@ -69,13 +69,14 @@ const site = (host: string, tag: string) =>
     return { running: service.running };
   });
 
+/** systemd counts lighttpd as running before it listens. */
 const served = (guest: Dev.Guest) =>
   Effect.all(
     {
       server: Dev.inGuest(
         guest,
         `perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new("127.0.0.1:8080") or die; print $s "HEAD / HTTP/1.0\\r\\n\\r\\n"; while (<$s>) { print $1 if /^Server: (\\S+)/ }'`,
-      ),
+      ).pipe(eventually({ every: "100 millis", container: guest.name })),
       pid: Dev.inGuest(guest, "systemctl show --property=MainPID --value lighttpd"),
     },
     { concurrency: 1 },
@@ -143,7 +144,6 @@ test.provider(
       );
       expect(left).toEqual({ installed: false, config: false, running: false });
     }),
-  { timeout: 300_000 },
 );
 
 test.provider(
@@ -169,7 +169,6 @@ test.provider(
       expect(actions(plan)["libcurl4t64"]).toBe("create");
       yield* stack.destroy();
     }),
-  { timeout: 300_000 },
 );
 
 test.provider(
@@ -214,5 +213,4 @@ chmod 755 /usr/local/sbin/apt-get`,
         "rm -f /usr/local/sbin/apt-get /run/apt-get-ran; DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq curl libcurl4t64 >/dev/null",
       );
     }),
-  { timeout: 300_000 },
 );

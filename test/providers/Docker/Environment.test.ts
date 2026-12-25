@@ -4,7 +4,6 @@
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
 import { Docker as DockerCli, type DockerOptions, dockerLive } from "@alchemy.run/docker/Docker";
-import * as Test from "@alchemy.run/test/Bun";
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -12,6 +11,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as Str from "effect/String";
 import { alpineImage, docker, imageRef } from "../../fixtures/Docker.ts";
+import * as Test from "../../fixtures/Harness.ts";
 import * as RunLog from "../../fixtures/RunLog.ts";
 
 const { test } = Test.make({ providers: Docker.providers() });
@@ -56,7 +56,6 @@ test.provider(
       // Also when an expectation fails: no container left running.
       Effect.ensuring(Effect.orDie(stack.destroy())),
     ),
-  { timeout: 120_000 },
 );
 
 /** A value of two lines: the CLI echoes it escaped, in quotes, then as is. */

@@ -1,7 +1,6 @@
 // The state's database on a dev guest, reached over SSH, with deploys driven through the alchemy CLI as the live ones
 // run: each command is its own process, on a stack of its own.
 import { expect } from "bun:test";
-import * as Test from "@alchemy.run/test/Bun";
 import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Arr from "effect/Array";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -22,6 +21,7 @@ import * as State from "../../src/State/index.ts";
 import { checkArgs } from "../../stacks/drift.ts";
 import * as Dev from "../fixtures/DevGuests.ts";
 import { eventually } from "../fixtures/Docker.ts";
+import * as Test from "../fixtures/Harness.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
 
 const harness = Dev.harness();
@@ -52,7 +52,6 @@ const fixture = beforeAll(
     const url = yield* State.connection(guest.address).pipe(Effect.provideService(SshClient, ssh));
     return { guest, stack, url, passphrase: `passphrase-${SecureRandom.uuidV4Unsafe()}` };
   }),
-  { timeout: 600_000 },
 );
 
 /** One test's stack, and the directory its commands run in. */
@@ -134,7 +133,7 @@ const held = Effect.fnUntraced(function* (run: Run) {
   const started = yield* start(run, deployArgs, { FIXTURE_HOLD: hold });
   yield* fs.exists(`${hold}.waiting`).pipe(
     Effect.filterOrFail((waiting) => waiting),
-    eventually({ within: "1 minute" }),
+    eventually(),
   );
   return { ...started, go: fs.writeFileString(`${hold}.go`, "") };
 });
@@ -156,21 +155,20 @@ test(
   "it listens on its socket alone, for the guest's root alone, and deploying it again changes nothing",
   Effect.gen(function* () {
     const { guest, stack } = yield* fixture;
-    const listening = yield* Dev.inGuest(guest, "netstat -ltnp | grep postgres || true");
-    expect(listening).toBe("");
+    const addresses = yield* query("show listen_addresses");
+    expect(addresses).toBe("");
     const nobody = yield* Dev.execInGuest(
       guest,
       `su -s /bin/sh nobody -c 'psql -d ${State.database} -U root -tAc "select 1"' 2>&1`,
     );
     expect(nobody.exitCode).not.toBe(0);
     expect(nobody.stdout).toContain("Peer authentication failed");
-    const pid = Dev.inGuest(guest, "head -n 1 /var/lib/postgresql/18/data/postmaster.pid");
-    const before = yield* pid;
+    const started = query("select pg_postmaster_start_time()");
+    const before = yield* started;
     yield* stack.deploy(component(guest));
-    const after = yield* pid;
+    const after = yield* started;
     expect(after).toBe(before);
   }),
-  { timeout: 120_000 },
 );
 
 test(
@@ -185,7 +183,6 @@ test(
     expect(outcome(second)).toBe("succeeded");
     expect(second.output).toContain("Plan: no changes");
   }).pipe(Effect.scoped),
-  { timeout: 60_000 },
 );
 
 test(
@@ -204,7 +201,6 @@ test(
     const names = yield* recorded(run.stack);
     expect(names).toEqual(["a", "b"]);
   }).pipe(Effect.scoped),
-  { timeout: 60_000 },
 );
 
 test(
@@ -215,14 +211,17 @@ test(
     const second = yield* deploy(run, { FIXTURE_NOTES: "b" });
     expect(second.exitCode).not.toBe(0);
     expect(second.output).toContain("another deploy holds the Postgres state lock");
-    // No finalizer runs: the server ends the lock with the connection.
+    // No finalizer runs: the server ends the lock with the connection, once it sees that it is gone.
     yield* first.handle.kill({ killSignal: "SIGKILL" });
+    yield* query("select count(*) from pg_locks where locktype = 'advisory'").pipe(
+      Effect.filterOrFail((locks) => locks === "0"),
+      eventually(),
+    );
     const next = yield* deploy(run);
     expect(outcome(next)).toBe("succeeded");
     const names = yield* recorded(run.stack);
     expect(names).toEqual(["a"]);
   }).pipe(Effect.scoped),
-  { timeout: 60_000 },
 );
 
 test(
@@ -240,7 +239,6 @@ test(
     const after = yield* plan(run);
     expect(after.output).toContain("Plan: no changes");
   }).pipe(Effect.scoped),
-  { timeout: 90_000 },
 );
 
 test(
@@ -274,7 +272,6 @@ rm -r "$DUMP"`,
     const restored = yield* plan(run, notes);
     expect(restored.output).toContain("Plan: no changes");
   }).pipe(Effect.scoped),
-  { timeout: 60_000 },
 );
 
 test(
@@ -316,5 +313,4 @@ test(
     });
     expect(again).toEqual([]);
   }).pipe(Effect.scoped),
-  { timeout: 60_000 },
 );
