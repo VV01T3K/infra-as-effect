@@ -68,6 +68,12 @@ export const execInGuest = Effect.fnUntraced(function* (guest: Guest, script: st
   return yield* Process.exec("docker", ["exec", guest.name, "sh", "-c", script]);
 });
 
+/** Where the open SSH connections to `guest` come from. Each test of a file has its own, open until the file ends. */
+export const sshConnections = (guest: Guest) =>
+  inGuest(guest, `netstat -tn | awk '$4 ~ /:22$/ && $6 == "ESTABLISHED" { print $5 }'`).pipe(
+    Effect.map(Str.split("\n")),
+  );
+
 /** Whether `script` exits 0 in the guest. */
 export const succeedsInGuest = Effect.fnUntraced(function* (guest: Guest, script: string) {
   const output = yield* execInGuest(guest, script);

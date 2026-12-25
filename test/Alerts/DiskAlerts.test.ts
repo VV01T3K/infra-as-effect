@@ -30,11 +30,17 @@ const { hooks, webhook } = Webhook;
 
 const fixture = beforeAll(
   Effect.gen(function* () {
-    const { stage } = yield* harness.start(Debian.make({ name: "alerts", guests: 1 }));
+    const { stage } = yield* harness.start(Debian.make({ name: "alerts", guests: 2 }));
+    // One for each test: packages one installs by hand aren't the other's to deploy.
     const guest = yield* Effect.fromOption(Arr.get(stage.guests, 0));
-    yield* Webhook.start((script) => Dev.inGuest(guest, script));
+    const zedGuest = yield* Effect.fromOption(Arr.get(stage.guests, 1));
+    yield* Effect.forEach(
+      [guest, zedGuest],
+      (each) => Webhook.start((script) => Dev.inGuest(each, script)),
+      { concurrency: "unbounded", discard: true },
+    );
     yield* Dev.inGuest(guest, Webhook.smartdInStage);
-    return { guest };
+    return { guest, zedGuest };
   }),
 );
 
@@ -181,7 +187,7 @@ test.provider(
   "ZED's settings post a pool's problem to the webhook's Slack-compatible address",
   () =>
     Effect.gen(function* () {
-      const { guest } = yield* fixture;
+      const { zedGuest: guest } = yield* fixture;
       yield* docker([
         "exec",
         guest.name,
@@ -189,7 +195,6 @@ test.provider(
         "-ec",
         "DEBIAN_FRONTEND=noninteractive apt-get -qq -y --no-install-recommends install zfs-zed curl >/dev/null",
       ]);
-      const before = (yield* requests(guest)).length;
       yield* docker(["exec", "-i", guest.name, "sh", "-c", "cat > /root/zed.rc"], {
         stdin: Alerts.renderZedRc(webhook),
       });
@@ -197,7 +202,7 @@ test.provider(
         guest,
         "printf 'pool: tank\\nstate: DEGRADED' > /root/msg && bash -c '. /root/zed.rc; . /etc/zfs/zed.d/zed-functions.sh; zed_notify_slack_webhook \"ZFS device fault for pool tank\" /root/msg'",
       );
-      const posted = yield* requests(guest, before);
+      const posted = yield* requests(guest);
       expect(posted).toEqual([
         {
           path: "/api/webhooks/1/test-token/slack",

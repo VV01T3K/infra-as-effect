@@ -141,15 +141,13 @@ test.provider(
     Effect.gen(function* () {
       const { guest } = yield* fixture;
       yield* stack.destroy();
+      const connectedBefore = yield* Dev.sshConnections(guest);
 
       const deployed = yield* stack.deploy(site(guest.address, "v1"));
       // Every command of the deploy went over one SSH connection. The stack's scope keeps it open: in this
       // harness that is the test file's, so it outlives the deploy (test/Ssh proves closing it ends it).
-      const connections = yield* Dev.inGuest(
-        guest,
-        `netstat -tn | awk '$4 ~ /:22$/ && $6 == "ESTABLISHED"' | wc -l`,
-      );
-      expect(connections).toBe("1");
+      const connected = yield* Dev.sshConnections(guest);
+      expect(Arr.difference(connected, connectedBefore)).toHaveLength(1);
       const state = yield* Effect.all(
         {
           world: Dev.inGuest(guest, "grep -x lighttpd /etc/apk/world"),

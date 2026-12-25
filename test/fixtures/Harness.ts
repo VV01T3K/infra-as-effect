@@ -3,7 +3,8 @@
 // hang: a short one only makes a loaded computer fail correct code.
 // oxlint-disable-next-line no-restricted-imports -- this is the one place that sets its limit
 import * as Bun from "@alchemy.run/test/Bun";
-import type * as Effect from "effect/Effect";
+import * as Core from "@alchemy.run/test/Core";
+import * as Effect from "effect/Effect";
 
 export type ScratchStack = Bun.ScratchStack;
 
@@ -12,7 +13,7 @@ const bounded = { timeout: 900_000 } as const;
 export const limit = bounded.timeout;
 
 /** For a hook that may have to install Proxmox VE first (`Check.stage`). */
-export const installs = { timeout: 3_600_000 } as const;
+export const installs = { timeout: 1_800_000 } as const;
 
 type Options = typeof installs;
 
@@ -30,7 +31,7 @@ export interface Harness extends Pick<Bun.TestApi, "deploy" | "destroy"> {
 }
 
 export const make = <ROut>(options: Bun.MakeOptions<ROut>): Harness => {
-  const { test, beforeAll, afterAll, deploy, destroy } = Bun.make(options);
+  const { test, beforeAll, afterAll, deploy } = Bun.make(options);
   return {
     test: Object.assign(
       (name: string, effect: Bun.TestEffect<void>, own: Options | typeof bounded = bounded) => {
@@ -51,6 +52,11 @@ export const make = <ROut>(options: Bun.MakeOptions<ROut>): Harness => {
       afterAll(effect, bounded);
     },
     deploy,
-    destroy,
+    // Alchemy's own also closes the scope `beforeAll` made the file's fixtures in, so a test after it had none.
+    destroy: (stack, callOptions) =>
+      Effect.scope.pipe(
+        Effect.flatMap((scope) => Core.destroy(options, stack, { ...callOptions, scope })),
+        Effect.scoped,
+      ),
   };
 };

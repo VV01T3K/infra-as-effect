@@ -83,14 +83,14 @@ test(
 
     const apt = yield* ssh.run(
       pve.node,
-      "curl -sS --max-time 15 -x http://10.0.2.250:3128 -D - -o /dev/null http://deb.debian.org/debian/dists/trixie/InRelease",
+      "curl -sS --max-time 30 -x http://10.0.2.250:3128 -D - -o /dev/null http://deb.debian.org/debian/dists/trixie/InRelease",
     );
     expect(apt).toStartWith("HTTP/1.1 200 ");
     expect(apt).toContain("Via: 1.1 ");
 
     const alpine = yield* ssh.run(
       pve.node,
-      "curl -sS --max-time 15 -D - -o /dev/null http://10.0.2.250:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz",
+      "curl -sS --max-time 30 -D - -o /dev/null http://10.0.2.250:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz",
     );
     expect(alpine).toStartWith("HTTP/1.1 200 ");
     expect(alpine).toContain("Via: 1.1 ");

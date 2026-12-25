@@ -106,6 +106,7 @@ const verify = Effect.fn("verify")(function* (options: {
   readonly all: boolean;
   readonly times: number;
   readonly loaded: boolean;
+  readonly seed: Option.Option<number>;
   readonly keep: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
@@ -164,12 +165,23 @@ const verify = Effect.fn("verify")(function* (options: {
   // With the logs, so that what a killed run leaves of it goes with them.
   const copy = yield* Inputs.copy(checkout, directory);
   const runJob = yield* Run.runner({ root, copy });
-  const run = ({ test, inputs }: (typeof planned)[number], attempt: string) =>
+  // Tests mustn't need the ones written before them, so they are shuffled: by the inputs, so that the same inputs always
+  // run in the same order, and in another order each time of `--times`.
+  const seedOf = ({ inputs }: (typeof planned)[number], round: number) =>
+    Option.getOrElse(
+      options.seed,
+      () => (Number.parseInt(Str.slice(0, 8)(inputs.key), 16) + round - 1) % 2 ** 32,
+    );
+  const run = (
+    { test, inputs }: (typeof planned)[number],
+    { attempt, seed }: { readonly attempt: string; readonly seed?: number },
+  ) =>
     runJob({
       test,
       files: inputs.files,
       log: path.join(directory, `${Str.replaceAll("/", "-")(test)}${attempt}.log`),
       keep: options.keep,
+      ...(seed === undefined ? {} : { seed }),
     });
 
   const passes: Record<string, number> = {};
@@ -181,13 +193,16 @@ const verify = Effect.fn("verify")(function* (options: {
     if (!result.passed) return yield* Passes.forget(inputs.key);
     const count = (passes[test] ?? 0) + 1;
     passes[test] = count;
-    if (count === options.times) yield* Passes.add(test, inputs, result.to - result.from);
+    // An order asked for isn't the one these inputs have to pass in.
+    if (count === options.times && Option.isNone(options.seed))
+      yield* Passes.add(test, inputs, result.to - result.from);
     return undefined;
   });
 
   const explain = Effect.fnUntraced(function* (
     { test, inputs, pass, last }: (typeof planned)[number],
     result: Run.Result,
+    seed: number,
   ) {
     const { computer, containers, kernel } = yield* evidence.between(result.from, result.to);
     const text = yield* fs.readFileString(result.log);
@@ -198,7 +213,9 @@ const verify = Effect.fn("verify")(function* (options: {
     const [first, ...others] = failures;
     const same = Option.orElse(pass, () => Option.filter(last, ({ key }) => key === inputs.key));
     const known = Option.isSome(same)
-      ? `NOT DETERMINISTIC: the same inputs passed on ${day(same.value.at)}`
+      ? seed === seedOf({ test, inputs, pass, last }, 1)
+        ? `NOT DETERMINISTIC: the same inputs passed on ${day(same.value.at)}`
+        : `NOT DETERMINISTIC, or its tests depend on their order: the same inputs passed in another on ${day(same.value.at)}`
       : Option.match(last, {
           onNone: () => "it has no pass on record",
           onSome: ({ files, at }) =>
@@ -206,6 +223,9 @@ const verify = Effect.fn("verify")(function* (options: {
         });
     const lines = [
       `FAILED ${test} (${seconds(result.to - result.from)})`,
+      ...(result.hung
+        ? [`  stopped after ${Duration.format(Run.longest)}: it hangs outside its tests and hooks`]
+        : []),
       ...(first === undefined
         ? [
             "  no test reported a failure; its log ends:",
@@ -232,26 +252,33 @@ const verify = Effect.fn("verify")(function* (options: {
         : [`  containers meanwhile, of any test: ${Arr.join(containers, "; ")}`]),
       `  log: ${result.log}`,
       `  containers' logs: ${evidence.logs}`,
-      `  again: bun run verify --times 5 ${test}`,
+      `  again, in this order of its tests: bun run verify --times 5 --seed ${seed} ${test}`,
     ];
     yield* Console.log(`\n${Arr.join(lines, "\n")}\n`);
   });
 
-  const failed: Array<{ readonly plan: (typeof planned)[number]; readonly result: Run.Result }> =
-    [];
+  const failed: Array<{
+    readonly plan: (typeof planned)[number];
+    readonly result: Run.Result;
+    readonly seed: number;
+  }> = [];
   yield* Effect.forEach(
     Arr.flatMap(Arr.range(1, options.times), (round) =>
-      Arr.map(toRun, (plan) => ({ plan, attempt: options.times === 1 ? "" : `-${round}` })),
+      Arr.map(toRun, (plan) => ({
+        plan,
+        attempt: options.times === 1 ? "" : `-${round}`,
+        seed: seedOf(plan, round),
+      })),
     ),
-    ({ plan, attempt }) =>
+    ({ plan, attempt, seed }) =>
       Effect.gen(function* () {
-        const result = yield* run(plan, attempt);
+        const result = yield* run(plan, { attempt, seed });
         yield* remember(plan, result);
         if (result.passed) {
           yield* Console.log(`passed ${seconds(result.to - result.from)}  ${plan.test}`);
         } else {
-          failed.push({ plan, result });
-          yield* explain(plan, result);
+          failed.push({ plan, result, seed });
+          yield* explain(plan, result, seed);
         }
       }),
     { concurrency: "unbounded", discard: true },
@@ -259,15 +286,24 @@ const verify = Effect.fn("verify")(function* (options: {
 
   // Red stays red. Running a failure again, alone, only tells which kind it is.
   if (options.times === 1) {
-    for (const { plan, result } of Arr.filter(failed, ({ plan: { pass } }) =>
+    for (const { plan, result, seed } of Arr.filter(failed, ({ plan: { pass } }) =>
       Option.isNone(pass),
     )) {
-      const rerun = yield* run(plan, "-again");
+      const rerun = yield* run(plan, { attempt: "-again", seed });
       const [before, now] = [firstFailure(result), firstFailure(rerun)];
+      const same =
+        !rerun.passed && before.test === now.test && headline(before.error) === headline(now.error);
+      const several = Option.exists(rerun.outcome, (outcome) => outcome.tests > 1);
+      if (same && several && (yield* run(plan, { attempt: "-as-written" })).passed) {
+        yield* Console.log(
+          `ORDER: ${plan.test} fails again when run alone, but passes with its tests in the order they are written: one needs what another did, or is hurt by it`,
+        );
+        continue;
+      }
       yield* Console.log(
         rerun.passed
           ? `NOT DETERMINISTIC: ${plan.test} failed, then passed alone with the same inputs. Something it does depends on time, load or other tests`
-          : before.test === now.test && headline(before.error) === headline(now.error)
+          : same
             ? `${plan.test} fails again when run alone, in the same way`
             : `NOT DETERMINISTIC: ${plan.test} fails again when run alone, but in another way:\n  ${now.test}\n${Report.excerpt(14)(now.error)}\n  log: ${rerun.log}`,
       );
@@ -311,6 +347,10 @@ const command = Command.make(
     loaded: Flag.Boolean("loaded").pipe(
       Flag.withDescription("Keep every CPU busy meanwhile"),
       Flag.withDefault(false),
+    ),
+    seed: Flag.Int("seed").pipe(
+      Flag.withDescription("Run each file's tests in the order a failure's report names"),
+      Flag.optional,
     ),
     keep: Flag.Boolean("keep").pipe(
       Flag.withDescription("Leave the fixtures up afterwards; the next run removes them"),

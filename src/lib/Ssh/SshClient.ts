@@ -214,6 +214,14 @@ export class SshClient extends Context.Service<
       // commands for a host without a master connection open one between them.
       const connected = yield* SynchronizedRef.make(HashMap.empty<string, Semaphore.Semaphore>());
 
+      // What the master connections say, which run on with nobody reading their output: why one ended.
+      const log = path.join(directory, "log");
+      yield* fs.writeFileString(log, "");
+      const said = fs.readFileString(log).pipe(
+        Effect.map((text) => Arr.join(Arr.takeRight(Str.split(Str.trim(text), "\n"), 5), "\n")),
+        Effect.orElseSucceed(() => ""),
+      );
+
       /** Whether the host's master connection is up: a question to its local socket, not to the host. */
       const masterUp = (host: string) =>
         Process.exec("ssh", [...common, "-O", "check", host]).pipe(
@@ -263,7 +271,7 @@ export class SshClient extends Context.Service<
             }
             // Opens the master, or uses one another program opened. Racing another opener, the loser's command runs
             // over a connection of its own.
-            const output = yield* Process.exec("ssh", [...common, host, "true"]).pipe(
+            const output = yield* Process.exec("ssh", [...common, "-E", log, host, "true"]).pipe(
               Effect.provide(services),
               Effect.mapError((cause) =>
                 SshConnectionError.make({
@@ -276,7 +284,7 @@ export class SshClient extends Context.Service<
             if (output.exitCode !== 0) {
               return yield* SshConnectionError.make({
                 host,
-                message: `could not connect to ${host}: ${Str.trim(output.stderr)}`,
+                message: `could not connect to ${host}: ${yield* said}`,
               });
             }
             if (Option.isSome(known)) return [known.value, hosts] as const;
@@ -310,9 +318,11 @@ export class SshClient extends Context.Service<
         // 255 is the command's own exit code if the connection that ran it is still up. An inference: a connection
         // lost between the command's exit and this check reads as lost.
         if (yield* masterUp(host)) return output;
+        // ssh logs a reset, a timeout and a protocol error, but not that the host just closed the connection.
+        const why: string = Str.trim(`${output.stderr}\n${yield* said}`);
         return yield* SshConnectionError.make({
           host,
-          message: `lost the connection to ${host}: ${Str.trim(output.stderr)}`,
+          message: `lost the connection to ${host}: ${why === "" ? "closed without a word, so its sshd ended, or ssh here did" : why}`,
         });
       });
 

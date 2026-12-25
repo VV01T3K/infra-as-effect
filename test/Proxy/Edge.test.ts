@@ -112,6 +112,8 @@ test.provider(
     Effect.gen(function* () {
       const fake = yield* fixture;
       yield* stack.destroy();
+      // As Cloudflare does, the fake keeps a zone's ruleset once it had one, and a later deploy adopts it.
+      fake.rulesets.clear();
 
       const first = yield* stack.plan(edge(routes));
       expect(Arr.dedupe(Record.values(actions(first)))).toEqual(["create"]);

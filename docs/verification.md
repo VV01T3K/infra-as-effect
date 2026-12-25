@@ -32,6 +32,7 @@ meanwhile, the computer's load and memory, and the logs. Then:
 | -------------------------------------- | --------------------------------------------------------------------------------- |
 | `fails again … in the same way`          | The change under "changed since it passed"                                        |
 | `NOT DETERMINISTIC`                    | A test or code that depends on time, load or order. It stays red: fix that cause  |
+| `ORDER: …`                             | A test that needs what another did before it, or is hurt by it                    |
 | `left behind: …`                       | The code or the fixture doesn't remove what it made                               |
 | `kernel: … Out of memory`              | The computer, not the code                                                        |
 
@@ -40,6 +41,7 @@ To make it happen again:
 ```sh
 bun run verify --times 10 Technitium            # how often it fails
 bun run verify --times 10 --loaded Technitium   # with every CPU busy, as in a full check
+bun run verify --seed 123 Technitium            # its tests in the order the report names
 bun run verify --keep Technitium                # leaves the containers up to look at
 bun test test/Dns/Technitium.test.ts -t "name"  # one test, without the sandbox
 ```
@@ -58,6 +60,10 @@ gets a line there; `SURVIVED` means its test proves nothing.
 - Wait for what the test needs ("answers a query") with `eventually` (`test/fixtures/Docker.ts`), not for a time or for
   "started". Name the container that has to answer: when it ends, so does the wait.
 - Every test and hook has one limit, 15 minutes (`test/fixtures/Harness.ts`). It only ends a hang. How long something
-  took is no result.
+  took is no result. A file that hangs outside its tests is stopped after 40 minutes.
+- A file's tests run shuffled: in the same order for the same inputs, in another with each change and each time of
+  `--times`. So each makes what it needs itself or in `beforeAll`, and what has to happen in sequence is one test.
+- Guests install from the package mirror (`images/check-pkg-mirror`), which answers from its cache when the internet is
+  gone. After one run online the full check needs none; only `lab:check` does, for Tailscale's packages.
 - Names come from the run's lane (`test/fixtures/Stack.ts`): two runs never share a container, network or volume.
 - `scripts/verify/` is the runner, `test/verify/` its own tests.

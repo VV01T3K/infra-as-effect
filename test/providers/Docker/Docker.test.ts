@@ -7,7 +7,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Str from "effect/String";
 import * as Process from "../../../src/lib/Process.ts";
 import { type Options, SshClient } from "../../../src/lib/Ssh/SshClient.ts";
 import * as DockerSsh from "../../../src/providers/Docker/index.ts";
@@ -121,6 +120,12 @@ const guestDocker = (guest: Dev.Guest) =>
     { concurrency: 1 },
   );
 
+/** The Docker contexts of this file's stacks. One whose engine can't be reached is left by the test that made it. */
+const contexts = Effect.gen(function* () {
+  const config = yield* Deferred.await(harness.dockerConfig);
+  return yield* Process.run("docker", ["--config", config, "context", "ls", "--format={{.Name}}"]);
+});
+
 test.provider(
   "a container deploys into a guest over SSH from an image loaded there, plans nothing the second time, is replaced on a change and leaves nothing when destroyed",
   (stack) =>
@@ -128,6 +133,8 @@ test.provider(
       const { guest, images } = yield* fixture;
       yield* stack.destroy();
       const before = yield* guestDocker(guest);
+      const connectedBefore = yield* Dev.sshConnections(guest);
+      const contextsBefore = yield* contexts;
       expect(before).toEqual({ containers: "", networks: "", images: "" });
 
       const first = yield* stack.deploy(server(guest, { image: images.v1, message: "hello" }));
@@ -140,12 +147,9 @@ test.provider(
       // This computer keeps no copy.
       const here = yield* Process.run("docker", ["images", "-q", `${first.image}-build`]);
       expect(here).toBe("");
-      // After the deploy, one SSH connection to the guest stays open: the master its Docker commands went over.
-      const connections = yield* Dev.inGuest(
-        guest,
-        `netstat -tn | awk '$4 ~ /:22$/ && $6 == "ESTABLISHED"' | wc -l`,
-      );
-      expect(connections).toBe("1");
+      // The deploy leaves one SSH connection to the guest open: the master its Docker commands went over.
+      const connected = yield* Dev.sshConnections(guest);
+      expect(Arr.difference(connected, connectedBefore)).toHaveLength(1);
 
       // Nothing changed: every resource plans a noop.
       const again = yield* stack.plan(server(guest, { image: images.v1, message: "hello" }));
@@ -189,16 +193,8 @@ test.provider(
       yield* stack.destroy();
       const after = yield* guestDocker(guest);
       expect(after).toEqual(before);
-      const config = yield* Deferred.await(harness.dockerConfig);
-      const contexts = yield* Process.run("docker", [
-        "--config",
-        config,
-        "context",
-        "ls",
-        "--format",
-        "{{.Name}}",
-      ]);
-      expect(Str.trim(contexts)).toBe("default");
+      const contextsAfter = yield* contexts;
+      expect(contextsAfter).toBe(contextsBefore);
     }),
 );
 
@@ -231,16 +227,17 @@ selected.test.provider(
     Effect.gen(function* () {
       const { guest } = yield* fixture;
       const directory = yield* Deferred.await(harness.dockerConfig);
-      // In the fixture's Docker config, removed with it.
-      yield* Process.run("docker", [
-        "--config",
-        directory,
-        "context",
-        "create",
-        "selected",
-        "--docker",
-        `host=ssh://root@${guest.address}`,
-      ]);
+      const context = ["--config", directory, "context"];
+      yield* Effect.acquireRelease(
+        Process.run("docker", [
+          ...context,
+          "create",
+          "selected",
+          "--docker",
+          `host=ssh://root@${guest.address}`,
+        ]),
+        () => Process.run("docker", [...context, "rm", "selected"]).pipe(Effect.orDie),
+      );
       yield* stack.destroy();
       const image = DockerSsh.LoadedImage("copy", { image: alpineImage, context: "selected" });
       const loaded = yield* stack.deploy(image);
@@ -252,5 +249,5 @@ selected.test.provider(
       yield* stack.destroy();
       const left = yield* Dev.inGuest(guest, "docker images -a -q --no-trunc");
       expect(left).toBe("");
-    }),
+    }).pipe(Effect.scoped),
 );

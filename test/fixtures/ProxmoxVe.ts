@@ -149,9 +149,9 @@ docker run -d \
   "$image" >/dev/null`;
 
 /**
- * Waits until the mirror container `name`, at `address`, serves: both listeners answer, and Squid can reach the Alpine
- * origin. Squid takes connections before that: until it has the origin's address and has connected to it once, its
- * cache manager reports the peer missing or down, and it answers Alpine requests 502 at once.
+ * Waits until the mirror container `name`, at `address`, serves: both listeners answer, and Alpine's index comes, from
+ * the origin or, without internet, from the cache. Squid takes connections before that: until it has connected to the
+ * origin once, it answers what it hasn't cached 502 at once.
  */
 export const waitForMirror = Effect.fn("Check.waitForMirror")(function* (
   name: string,
@@ -185,18 +185,12 @@ export const waitForMirror = Effect.fn("Check.waitForMirror")(function* (
     { every: "100 millis", container: name },
   );
   yield* eventually(
-    docker([
-      "exec",
-      name,
-      "wget",
-      "-q",
-      "-O",
-      "-",
-      "http://127.0.0.1:3128/squid-internal-mgr/server_list",
-    ]).pipe(
+    HttpClient.get(`http://${address}:3129/alpine/v3.24/main/x86_64/APKINDEX.tar.gz`).pipe(
+      Effect.tap((response) => response.arrayBuffer),
       Effect.filterOrFail(
-        (peers) => /^Status\s*:\s*Up$/m.test(peers),
-        () => CheckStageError.make({ message: "Squid's Alpine origin is not up yet" }),
+        ({ status }) => status === 200,
+        ({ status }) =>
+          CheckStageError.make({ message: `Squid answers ${status} for Alpine's index` }),
       ),
     ),
     { every: "100 millis", container: name },

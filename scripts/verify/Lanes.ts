@@ -6,6 +6,7 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Random from "effect/Random";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Str from "effect/String";
@@ -29,11 +30,8 @@ const lane = (id: string): Lane => ({
   temporary: `/tmp/iae-${id}`,
 });
 
-/** Of each kind what holds the next: containers hold the networks and volumes. */
-const kinds = ["container", "network", "volume"] as const;
-
 /** The names of the lane `id` on Docker's engine, of one kind. */
-const names = Effect.fnUntraced(function* (kind: (typeof kinds)[number], id: string) {
+const names = Effect.fnUntraced(function* (kind: "container" | "network" | "volume", id: string) {
   const listed = yield* Process.run("docker", [
     kind,
     "ls",
@@ -44,24 +42,60 @@ const names = Effect.fnUntraced(function* (kind: (typeof kinds)[number], id: str
   return Arr.filter(Str.split(listed, "\n"), Str.isNonEmpty);
 });
 
-/** Whether a container of the lane `id` has ended but is still there: Docker may be about to remove it (`--rm`). */
-const ending = (id: string) =>
-  Process.run("docker", [
-    "container",
-    "ls",
-    "--all",
-    "--quiet",
-    `--filter=name=${id}`,
-    "--filter=status=exited",
-    "--filter=status=removing",
-    "--filter=status=dead",
-  ]).pipe(Effect.map(Str.isNonEmpty));
+/** The states of a container that ran and ended. One only created never ends, so Docker never removes it by itself. */
+const ended = /^(exited|removing|dead)$/;
 
-/** Waits, 5 seconds at most, for Docker to remove the containers of the lane `id` it removes by itself. */
-const settled = (id: string) =>
-  ending(id).pipe(
-    Effect.repeat({ while: (is) => is, times: 25, schedule: Schedule.spaced("200 millis") }),
+/**
+ * Removes the containers of the lane `id`. Returns those it left behind, and what couldn't be removed. One that ended
+ * and that Docker removes by itself (`--rm`), or is removing already, isn't left behind, but may take a moment to go.
+ */
+const clearContainers = Effect.fnUntraced(function* (id: string) {
+  const listed = yield* names("container", id);
+  if (listed.length === 0) return { left: [], stuck: [] };
+  // By `inspect`, as a list may be a moment old. One gone meanwhile is an error, and not in its output.
+  const format = "{{.Name}} {{.HostConfig.AutoRemove}} {{.State.Status}}";
+  const seen = yield* Process.exec("docker", ["inspect", `--format=${format}`, ...listed]);
+  const ours = Arr.filterMap(Str.split(seen.stdout, "\n"), (line) => {
+    const [name, removesItself, status = ""] = Str.split(line, " ");
+    return name === "" || (removesItself === "true" && ended.test(status))
+      ? Result.failVoid
+      : Result.succeed(Str.replace(/^\//, "")(name));
+  });
+  const removed = yield* Effect.forEach(
+    ours,
+    (name) =>
+      Effect.map(
+        Process.exec("docker", ["rm", "--force", "--volumes", name]),
+        ({ exitCode, stderr }) => ({
+          name,
+          failure: exitCode === 0 ? "" : Str.trim(stderr),
+          going: /already in progress|No such container/.test(stderr),
+        }),
+      ),
+    { concurrency: 4 },
   );
+  const failed = Arr.filter(removed, ({ failure, going }) => failure !== "" && !going);
+  // Networks and volumes are free only once it is gone.
+  const still = yield* names("container", id).pipe(
+    Effect.repeat({
+      while: (there) => there.length > failed.length,
+      times: 600,
+      schedule: Schedule.spaced("100 millis"),
+    }),
+  );
+  return {
+    left: Arr.map(
+      Arr.filter(removed, ({ going }) => !going),
+      ({ name }) => `container ${name}`,
+    ),
+    stuck: [
+      ...Arr.map(failed, ({ failure }) => `(can't be removed: ${failure})`),
+      ...(still.length > failed.length
+        ? [`(Docker hasn't removed ${Arr.join(still, ", ")} within a minute)`]
+        : []),
+    ],
+  };
+});
 
 /**
  * Removes all there is of `gone`. Returns what Docker still had of it, and what couldn't be removed: then its lock
@@ -69,15 +103,14 @@ const settled = (id: string) =>
  */
 export const clear = Effect.fn("Lanes.clear")(function* (gone: Lane) {
   const fs = yield* FileSystem.FileSystem;
-  yield* settled(gone.id);
-  const left: Array<string> = [];
-  const stuck: Array<string> = [];
-  for (const kind of kinds) {
+  const containers = yield* clearContainers(gone.id);
+  const left: Array<string> = [...containers.left];
+  const stuck: Array<string> = [...containers.stuck];
+  for (const kind of ["network", "volume"] as const) {
     const there = yield* names(kind, gone.id);
     if (there.length === 0) continue;
     left.push(...Arr.map(there, (name) => `${kind} ${name}`));
-    const options = kind === "container" ? ["--force", "--volumes"] : [];
-    const { exitCode, stderr } = yield* Process.exec("docker", [kind, "rm", ...options, ...there]);
+    const { exitCode, stderr } = yield* Process.exec("docker", [kind, "rm", ...there]);
     if (exitCode !== 0) stuck.push(`(can't be removed: ${Str.trim(stderr)})`);
   }
   for (const path of [gone.temporary, gone.state]) {

@@ -2,6 +2,7 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- path arithmetic in pure functions, which have no services.
 import * as path from "node:path";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -26,12 +27,16 @@ export interface Job {
   readonly replaced?: Readonly<Record<string, string>>;
   /** Only the tests whose name has this in it. */
   readonly only?: string;
+  /** The order its tests run in: Bun shuffles them by this number. Without one, as they are written. */
+  readonly seed?: number;
   /** Whether what it ran on stays up afterwards. */
   readonly keep?: boolean;
 }
 
 export interface Result {
   readonly passed: boolean;
+  /** Whether it had to be stopped, after `longest`. */
+  readonly hung: boolean;
   readonly log: string;
   readonly from: number;
   readonly to: number;
@@ -49,6 +54,12 @@ interface Checkout {
   readonly copy: string;
 }
 
+/**
+ * How long one file may take. Tests and hooks have limits of their own (test/fixtures/Harness.ts), all shorter: this
+ * ends a file that hangs outside of them, while it loads.
+ */
+export const longest = Duration.minutes(40);
+
 const start = Effect.fn("Run.start")(function* ({ root, copy }: Checkout, job: Job) {
   const fs = yield* FileSystem.FileSystem;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -64,6 +75,7 @@ const start = Effect.fn("Run.start")(function* ({ root, copy }: Checkout, job: J
     "--reporter=junit",
     "--reporter-junit-suites=flat",
     `--reporter-outfile=${junit}`,
+    ...(job.seed === undefined ? [] : [`--seed=${job.seed}`]),
     ...(job.only === undefined ? [] : [`--test-name-pattern=${RegExp.escape(job.only)}`]),
   ];
   const args = Sandbox.args({
@@ -80,6 +92,7 @@ const start = Effect.fn("Run.start")(function* ({ root, copy }: Checkout, job: J
       Effect.andThen(child.all.pipe(Stream.run(fs.sink(job.log))), child.exitCode),
     ),
     Effect.scoped,
+    Effect.timeoutOption(longest),
   );
   const to = yield* Clock.currentTimeMillis;
   const xml = yield* fs.readFileString(junit).pipe(Effect.option);
@@ -94,7 +107,12 @@ const start = Effect.fn("Run.start")(function* ({ root, copy }: Checkout, job: J
     ({ tests, skipped }) => tests > skipped && (skipped === 0 || job.only !== undefined),
   );
   return {
-    passed: Number(exitCode) === 0 && left.length === 0 && stuck.length === 0 && ran,
+    passed:
+      Option.exists(exitCode, (code) => Number(code) === 0) &&
+      left.length === 0 &&
+      stuck.length === 0 &&
+      ran,
+    hung: Option.isNone(exitCode),
     left: [...left, ...stuck],
     log: job.log,
     from,

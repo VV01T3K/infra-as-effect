@@ -204,6 +204,22 @@ test(
 );
 
 test(
+  "a command whose connection is lost fails, and says how it was lost",
+  Effect.gen(function* () {
+    const { stage, guest, identity } = yield* fixture;
+    yield* Effect.gen(function* () {
+      const ssh = yield* SshClient.make({ identity, knownHosts: stage.knownHosts, user: "root" });
+      // The shell's parent is the server's end of the connection.
+      const error = yield* Effect.flip(ssh.exec(guest.address, "kill -KILL $PPID; sleep 60"));
+      expect(error.message).toContain(
+        `lost the connection to ${guest.address}: closed without a word`,
+      );
+    }).pipe(Effect.scoped);
+    yield* disconnected(guest);
+  }),
+);
+
+test(
   "a server without a post-quantum key exchange is refused",
   Effect.gen(function* () {
     const { stage, guest, identity } = yield* fixture;

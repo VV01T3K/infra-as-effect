@@ -290,12 +290,16 @@ record the new reason here.
 - **Check-stage package installs go through a local allowlisted Squid mirror over QEMU `guestfwd`** (2026-12-13).
   With `restrict=on` and no mirror, `apt-get update` waited on DNS retries for up to 240 s. QEMU keeps `restrict=on`
   and forwards only `10.0.2.250:3128` (apt forward proxy) and `10.0.2.250:3129` (Alpine accelerator) to one shared
-  Squid container per `images/check-pkg-mirror` hash, allowlisted in its `squid.conf`. It caches only package
-  archives, never indices or errors, so repositories without `Acquire-By-Hash` see no hash mismatches; Tailscale
-  comes over `CONNECT` and still needs the internet. The container, its network and its 2 GiB cache volume outlive
+  Squid container per `images/check-pkg-mirror` hash, allowlisted in its `squid.conf`. It asks the
+  repositories for their indices each time, unless they say how long one holds, and answers from its cache when they
+  can't be reached, so an outage of theirs or ours fails no test (2026-12-25; until then it stored no index). Tailscale
+  comes over `CONNECT`, which it can't cache: only `lab:check` installs that in a guest. The container, its network and its 2 GiB cache volume outlive
   runs, an exception to fixture-stack ownership (below): one Squid must own its `cache_dir` across workers and
   worktrees. Rejected: a hand-written caching proxy, pre-installed packages (weakens what `Host.Package` proves),
   failing unreachable sources fast (misses the node and uncached packages), and general outbound access.
+- **A file's tests run shuffled, by a number its inputs give** (2026-12-25, owner asked for shuffling). The same inputs
+  run in the same order, so a red run stays red and can be had again; every change and every round of `--times` tries
+  another. Rejected: another order in every run, which would make a plain check fail over what no change caused.
 - **At most a quarter of the computer's CPUs' worth of check stages run at once** (2026-12-17, owner). Each VM has 4
   CPUs; `bun run verify` takes one of nproc/4 flock slots before it starts a file that uses the stage, counting every
   checkout, and holds it while the file runs (since 2026-12-25; before, the fixture took it inside the test's

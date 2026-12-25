@@ -263,6 +263,28 @@ test("differs", () => {
 );
 
 test(
+  "tests that need the ones written before them are red, and named so; the order can be had again",
+  Effect.gen(function* () {
+    const { verify } = yield* checkout({
+      // All of ten shuffled tests in their written order: once in 3.6 million inputs.
+      "test/order.test.ts": `import { expect, test } from "bun:test";
+let last = 0;
+for (let n = 1; n <= 10; n++) test("test " + n, () => { expect(last).toBe(n - 1); last = n; });
+`,
+    });
+    const first = yield* verify();
+    expect(first.output).toContain("ORDER: test/order.test.ts fails again when run alone, but");
+    expect(first.exitCode).toBe(1);
+    const failure = /^ {2}test \d+ {2}test\/order.*$/m.exec(first.output)?.[0];
+    expect(failure).toBeDefined();
+
+    const seed = /--seed (\d+) /.exec(first.output)?.[1] ?? "";
+    const again = yield* verify("--seed", seed);
+    expect(again.output).toContain(`${failure}\n`);
+  }).pipe(Effect.scoped),
+);
+
+test(
   "what a test leaves on Docker's engine fails it, and is removed; so is what a killed run left",
   Effect.gen(function* () {
     const { home, verify } = yield* checkout({
@@ -320,6 +342,26 @@ test("leaves a volume in use", () => {
     const next = yield* verify("one");
     expect(next.output).toContain("left by an earlier run: ");
     expect(next.exitCode).toBe(0);
+  }).pipe(Effect.scoped),
+);
+
+test(
+  "a container that would remove itself but never started is left behind, and removed",
+  Effect.gen(function* () {
+    const { verify } = yield* checkout({
+      "test/creates.test.ts": `import { expect, test } from "bun:test";
+test("creates", () => {
+  const name = "iae-created-" + process.env.IAE_LANE;
+  expect(Bun.spawnSync(["docker", "create", "--rm", "--name", name, "${imageRef(alpineImage)}"]).exitCode).toBe(0);
+});
+`,
+    });
+    const { output, exitCode } = yield* verify();
+    const left = /left behind: container (iae-created-[0-9a-f]{8})\n/.exec(output)?.[1];
+    expect(left).toBeDefined();
+    expect(exitCode).toBe(1);
+    const containers = yield* Process.run("docker", ["ps", "--all", "--format", "{{.Names}}"]);
+    expect(containers).not.toContain(left);
   }).pipe(Effect.scoped),
 );
 
