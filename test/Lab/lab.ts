@@ -225,8 +225,8 @@ export interface ServicesProps {
   readonly sambaPassword: Redacted.Redacted;
   readonly pdmRootPasswordHash: Redacted.Redacted;
   readonly pebbleCa: string;
-  /** interloper's login to the control plane: Headscale's here (`labStandIns`). */
-  readonly tailscale: { readonly authKey: Redacted.Redacted; readonly loginServer: string };
+  /** The control plane interloper logs in to: Headscale's here (`labStandIns`). */
+  readonly tailscale: { readonly loginServer: string };
   /** Where alerts go: the stand-in webhook on the node (test/fixtures/Webhook.ts). */
   readonly discordWebhook: Redacted.Redacted;
 }
@@ -375,7 +375,6 @@ export const labServices = (props: ServicesProps) =>
     yield* Tailscale("interloper", {
       guest: { host: hosts.interloper.host },
       hostname: "interloper",
-      authKey: props.tailscale.authKey,
       tags: [tailnet.tag],
       routes: tailnet.routes,
       exitNode: true,

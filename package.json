@@ -20,6 +20,7 @@
     "@alchemy.run/sql": "2.0.0-beta.88",
     "@distilled.cloud/forgejo": "1.0.0-rc.23",
     "@distilled.cloud/proxmox": "1.0.0-rc.23",
+    "@distilled.cloud/tailscale": "1.0.0-rc.23",
     "@distilled.cloud/technitium": "1.0.0-rc.23",
     "@distilled.cloud/unifi": "1.0.0-rc.23",
     "@effect/platform-bun": "4.2.1",

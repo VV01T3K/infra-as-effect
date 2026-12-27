@@ -192,14 +192,19 @@ record the new reason here.
   would still fail), a second master connection for Docker (the Docker CLI alone held 15 sessions at once, past 10 on
   any one connection).
 - **Credentials from outside the stack come from a lazy `Credentials` service** (2026-12-06). Cloudflare,
-  OpenBao, Technitium and UniFi each take a `Credentials` service whose value is an effect, run only when a call needs
-  it (`yield* yield* Credentials`), as Alchemy's packages and Distilled's SDKs (Proxmox) do: building the providers
+  OpenBao, Tailscale, Technitium and UniFi each take a `Credentials` service whose value is an effect, run only when a
+  call needs it (`yield* yield* Credentials`), as Alchemy's packages and Distilled's SDKs (Proxmox) do: building the providers
   never reads them, and a stack that never calls one (UniFi's local mode) gives it `Effect.die`. Forgejo's
   administrator is made by the stack's own Forgejo, so it stays a prop of every Forgejo resource, which orders each
   after the Forgejo it names.
+- **interloper logs in to Tailscale with a key made for that login** (2026-12-27, owner: an OAuth client rather than an
+  auth key). Tailscale's auth keys last 90 days at most, so a rebuild after that would need the owner first; an OAuth
+  client's secret doesn't expire. The secret stays in OpenBao: the deploy asks Tailscale for a key, for one login within
+  ten minutes, only when the node isn't logged in. Not: `tailscale up` with the secret itself, which would leave on
+  interloper, the machine reached from outside, a secret that adds nodes with its tag.
 - **Distilled calls retry with Alchemy's `DeployRetry.policy`** (2026-12-06), on every SDK that has a
-  `Retry` service (Cloudflare, Forgejo, UniFi). UniFi's leaves out a refused certificate pin, refused again on every
-  attempt, and never retries a create (owner): router objects carry no tags, so a create sent again after its answer
+  `Retry` service (Cloudflare, Forgejo, Tailscale, UniFi). UniFi's leaves out a refused certificate pin, refused again
+  on every attempt, and never retries a create (owner): router objects carry no tags, so a create sent again after its answer
   was lost would make a second object that the state never records. Proxmox's and Technitium's clients have no retry
   service.
 - **An attribute dependents wait on is not stable** (2026-12-06). Components order their steps through attributes:

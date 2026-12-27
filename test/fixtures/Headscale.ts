@@ -142,7 +142,7 @@ export const OnTarget = (props: {
     });
   });
 
-/** Makes Headscale's user `owner` and a reusable key for `tag`, through `run` on its target; returns the key. */
+/** Makes a key for one login with `tag`, and Headscale's user `owner` for it, through `run` on its target. */
 export const authKey = <E>({
   run,
   tag,
@@ -156,9 +156,9 @@ until docker exec ${name} headscale users list >/dev/null 2>&1; do
   [ "$(docker inspect --format '{{.State.Running}}' ${name})" = true ] || { docker logs ${name} >&2; exit 1; }
   sleep 0.5
 done
-docker exec ${name} headscale users create owner >/dev/null
-key=$(docker exec ${name} headscale preauthkeys create --user 1 --reusable --tags ${tag} --expiration 3h)
+docker exec ${name} headscale users list | grep -qw owner || docker exec ${name} headscale users create owner >/dev/null
+key=$(docker exec ${name} headscale preauthkeys create --user 1 --tags ${tag} --expiration 3h)
 key=$(printf '%s\n' "$key" | tail -n 1)
 [ -n "$key" ] || { echo "headscale made no key" >&2; exit 1; }
 printf '%s' "$key"`,
-  ).pipe(Effect.map((key) => Redacted.make(Str.trim(key))));
+  ).pipe(Effect.map(Str.trim));

@@ -83,9 +83,9 @@ Each is run by the owner, against the live lab, in this order within the switch-
    Running it again changes nothing; a new name that already holds another value fails, nothing written.
    Test: `test/migration/Forgejo.test.ts`.
 
-   Then the two the old lab has no counterpart for, which the owner makes and adds with `bao kv patch` (`put` would
-   drop the others): `apiToken` in `kv/services/cloudflare` (what for: `stacks/proxy.ts`; the bootstrap run needs it)
-   and, new, `authKey` in `kv/services/tailscale` (`stacks/tailscale.ts`).
+   Then one the old lab has no counterpart for, which the owner makes and adds with `bao kv patch` (`put` would drop
+   the others): `apiToken` in `kv/services/cloudflare` (what for: `stacks/proxy.ts`; the bootstrap run needs it).
+   Tailscale's `clientSecret` (`stacks/tailscale.ts`) can wait until step 6, in the new OpenBao.
 
 2. **Forgejo's backup**, converted to the new Forgejo's: infra-as-script backs Forgejo up as a `forgejo dump`; the new
    Forgejo's backup and restore hold its data volume as `forgejo.tar`. The conversion follows infra-as-script's

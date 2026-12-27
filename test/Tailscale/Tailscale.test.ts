@@ -5,6 +5,7 @@
 import { expect } from "bun:test";
 import * as Docker from "@alchemy.run/docker";
 import * as Arr from "effect/Array";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
@@ -30,6 +31,7 @@ import {
 } from "../fixtures/Headscale.ts";
 import { actions } from "../fixtures/Plan.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
+import * as TailscaleApi from "../fixtures/TailscaleApi.ts";
 import * as Tls from "../fixtures/Tls.ts";
 
 const tag = "tag:interloper";
@@ -39,10 +41,14 @@ const routes = ["10.1.0.30/32", "10.20.0.11/32"];
 const exitRoutes = ["0.0.0.0/0", "::/0"];
 
 const harness = Dev.sshHarness();
+const api = Deferred.makeUnsafe<TailscaleProvider.Connection>();
 const { test, beforeAll } = Test.make({
   providers: Layer.mergeAll(
     Host.providers().pipe(Layer.provide(harness.ssh)),
-    TailscaleProvider.providers().pipe(Layer.provide(harness.ssh)),
+    TailscaleProvider.providers().pipe(
+      Layer.provide(harness.ssh),
+      Layer.provide(api.pipe(Deferred.await, Layer.succeed(TailscaleProvider.Credentials))),
+    ),
   ),
 });
 
@@ -105,7 +111,6 @@ const fixture = beforeAll(
         "create",
         "--user",
         "1",
-        "--reusable",
         "--tags",
         keyTag,
         "--expiration",
@@ -113,8 +118,9 @@ const fixture = beforeAll(
       ]).pipe(
         Effect.map((output) => Option.getOrElse(Arr.last(Str.split(output, "\n")), () => "")),
       );
-    const authKey = yield* preauthKey(tag);
-    const spareKey = yield* preauthKey(spare);
+    // Headscale has no OAuth clients: the stand-in for Tailscale's API gives its keys, each for one login.
+    const connection = yield* TailscaleApi.serve(preauthKey);
+    yield* Deferred.succeed(api, connection);
 
     yield* Effect.forEach(
       stage.guests,
@@ -134,8 +140,6 @@ const fixture = beforeAll(
     return {
       first,
       headscale: name,
-      authKey: Redacted.make(authKey),
-      spareKey: Redacted.make(spareKey),
     };
   }),
 );
@@ -186,12 +190,11 @@ const settled = (
     eventually({ container: headscale }),
   );
 
-const router = (host: string, authKey: Redacted.Redacted, tags: ReadonlyArray<string> = [tag]) =>
+const router = (host: string, tags: ReadonlyArray<string> = [tag]) =>
   Effect.gen(function* () {
     const { node } = yield* Tailscale("interloper", {
       guest: { host },
       hostname: "interloper",
-      authKey,
       tags,
       routes,
       exitNode: true,
@@ -204,11 +207,11 @@ test.provider(
   "the router logs in tagged, its routes approved by policy, is put back when changed by hand, logs in as a new node when its guest is rebuilt, and again for other tags",
   (stack) =>
     Effect.gen(function* () {
-      const { first, headscale, authKey, spareKey } = yield* fixture;
+      const { first, headscale } = yield* fixture;
       yield* stack.destroy();
       const approved = Arr.sort([...routes, ...exitRoutes], Order.String);
 
-      const deployed = yield* stack.deploy(router(first.address, authKey));
+      const deployed = yield* stack.deploy(router(first.address));
       yield* settled(headscale, deployed.nodeId, {
         name: "interloper",
         online: true,
@@ -220,13 +223,14 @@ test.provider(
         "sysctl -n net.ipv4.ip_forward net.ipv6.conf.all.forwarding",
       );
       expect(forwarding).toBe("1\n1");
-      const keyFile = yield* Dev.inGuest(
+      // The key is gone with the login.
+      const kept = yield* Dev.inGuest(
         first,
-        "stat -c '%a %U' /etc/infra-as-effect/tailscale-auth-key",
+        "ls -d /run/infra-as-effect.* 2>/dev/null || echo none",
       );
-      expect(keyFile).toBe("600 root");
+      expect(kept).toBe("none");
 
-      const again = yield* stack.plan(router(first.address, authKey));
+      const again = yield* stack.plan(router(first.address));
       expect(Arr.dedupe(Record.values(actions(again)))).toEqual(["noop"]);
 
       // Changed by hand: source NAT off, a route gone. The plan sees it; the deploy puts it back, same node.
@@ -234,9 +238,9 @@ test.provider(
         first,
         "tailscale set --snat-subnet-routes=false --advertise-routes=10.1.0.30/32",
       );
-      const drifted = yield* stack.plan(router(first.address, authKey));
+      const drifted = yield* stack.plan(router(first.address));
       expect(actions(drifted)["interloper/node"]).toBe("update");
-      const restored = yield* stack.deploy(router(first.address, authKey));
+      const restored = yield* stack.deploy(router(first.address));
       expect(restored.nodeId).toBe(deployed.nodeId);
       const prefs = yield* Dev.inGuest(first, "tailscale debug prefs").pipe(
         Effect.flatMap(
@@ -249,13 +253,13 @@ test.provider(
       );
       expect(prefs).toEqual({ NoSNAT: false, CorpDNS: false });
 
-      // Rebuilt: the guest comes back at its address with nothing of Tailscale's. The same key makes a new node,
+      // Rebuilt: the guest comes back at its address with nothing of Tailscale's. It logs in as a new node,
       // its routes approved with no one asked.
       yield* Dev.inGuest(
         first,
-        "systemctl stop tailscaled && DEBIAN_FRONTEND=noninteractive apt-get -qq -y purge tailscale >/dev/null && rm -rf /var/lib/tailscale /etc/infra-as-effect /etc/sysctl.d/99-tailscale.conf /etc/apt/sources.list.d/tailscale.sources && sysctl -q -w net.ipv4.ip_forward=0",
+        "systemctl stop tailscaled && DEBIAN_FRONTEND=noninteractive apt-get -qq -y purge tailscale >/dev/null && rm -rf /var/lib/tailscale /etc/sysctl.d/99-tailscale.conf /etc/apt/sources.list.d/tailscale.sources && sysctl -q -w net.ipv4.ip_forward=0",
       );
-      const rebuilt = yield* stack.deploy(router(first.address, authKey));
+      const rebuilt = yield* stack.deploy(router(first.address));
       expect(rebuilt.nodeId).not.toBe(deployed.nodeId);
       // The old node keeps its name, offline, until it is removed from the tailnet.
       yield* settled(headscale, rebuilt.nodeId, {
@@ -265,16 +269,13 @@ test.provider(
         approved,
       });
 
-      // Other tags, with a key that gives them: the node logs in again and carries them.
-      const retagged = yield* stack.deploy(router(first.address, spareKey, [spare]));
+      // Other tags: the node logs in again and carries them.
+      const retagged = yield* stack.deploy(router(first.address, [spare]));
       const retaggedNode = yield* inHeadscale(headscale, retagged.nodeId);
       expect(retaggedNode?.tags).toEqual([spare]);
 
       yield* stack.destroy();
-      const left = yield* Dev.inGuest(
-        first,
-        "command -v tailscale || echo none; [ -e /etc/infra-as-effect/tailscale-auth-key ] && echo key || echo no-key",
-      );
-      expect(left).toBe("none\nno-key");
+      const left = yield* Dev.inGuest(first, "command -v tailscale || echo none");
+      expect(left).toBe("none");
     }),
 );

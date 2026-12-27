@@ -235,4 +235,20 @@ export const logins: ReadonlyArray<Mutant> = [
     test: "test/Git/Forgejo.test.ts",
     caughtBy: "Forgejo comes up with its secrets from OpenBao",
   },
+  {
+    fault: "a key that logs interloper in can log in others",
+    file: "src/providers/Tailscale/AuthKey.ts",
+    find: "reusable: false",
+    replace: "reusable: true",
+    test: "test/Tailscale/Tailscale.test.ts",
+    caughtBy: "the router logs in tagged",
+  },
+  {
+    fault: "the key that logged interloper in stays on it",
+    file: "src/providers/Tailscale/Node.ts",
+    find: `trap 'rm -f "$key"' EXIT\\n`,
+    replace: "",
+    test: "test/Tailscale/Tailscale.test.ts",
+    caughtBy: "the router logs in tagged",
+  },
 ];

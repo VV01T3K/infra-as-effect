@@ -69,6 +69,7 @@ import * as Headscale from "../fixtures/Headscale.ts";
 import { type Current, currentCa, currentSsh } from "../fixtures/Logins.ts";
 import * as Check from "../fixtures/ProxmoxVe.ts";
 import * as FixtureStack from "../fixtures/Stack.ts";
+import * as TailscaleApi from "../fixtures/TailscaleApi.ts";
 import * as Tls from "../fixtures/Tls.ts";
 import * as Webhook from "../fixtures/Webhook.ts";
 import * as Fake from "../providers/Cloudflare/Fake.ts";
@@ -123,6 +124,7 @@ const reach = Deferred.makeUnsafe<GuestReach.Forwards>();
 /** The CA of the services' certificates, OpenBao's, once it has it. */
 const servicesCa = Ref.makeUnsafe("");
 const cloudflare = Deferred.makeUnsafe<Cloudflare.Connection>();
+const tailscale = Deferred.makeUnsafe<TailscaleProvider.Connection>();
 /** OpenBao as the providers call it: the bootstrap run's connection, with a deploy token. */
 const openbao = Ref.makeUnsafe<OpenBao.Connection | undefined>(undefined);
 
@@ -215,7 +217,9 @@ const servicesProviders = Layer.mergeAll(
   Proxmox.providers().pipe(Layer.provide(pveApi)),
   openBaoProviders,
   Forgejo.providers(),
-  TailscaleProvider.providers(),
+  TailscaleProvider.providers().pipe(
+    Layer.provide(tailscale.pipe(Deferred.await, Layer.succeed(TailscaleProvider.Credentials))),
+  ),
   Technitium.providers().pipe(
     Layer.provide(dnsCredentials),
     Layer.provide(OpenBao.OpenBaoClient.layer),
@@ -272,6 +276,10 @@ const fixture = beforeAll(
     const table = yield* GuestReach.forwards({ stage, ports: forwarded });
     const pebbleCa = yield* Acme.pebbleCa;
     // Cloudflare's API, a fake on this computer: the providers call it from here.
+    const tailscaleApi = yield* TailscaleApi.serve((tag) =>
+      Headscale.authKey({ run: (script) => client.run(Lab.hosts.zoltan.host, script), tag }),
+    );
+    yield* Deferred.succeed(tailscale, tailscaleApi);
     const fake = yield* Fake.serve([Lab.domains.public]);
     yield* Deferred.succeed(cloudflare, {
       accountId: fake.accountId,
@@ -807,14 +815,10 @@ test.provider(
             const guestsUp = yield* Ref.get(guestsDone);
             const coreDone = yield* Clock.currentTimeMillis;
 
-            // Stand-ins: Headscale, with a key for interloper and the run's CA in interloper's trust.
+            // Stand-ins: Headscale, with the run's CA in interloper's trust.
             yield* f.standIns
               .deploy(Lab.labStandIns({ tls: f.headscale }))
               .pipe(within("deploying the stand-ins", "3 minutes"));
-            const authKey = yield* Headscale.authKey({
-              run: (script) => f.client.run(hosts.zoltan.host, script),
-              tag: Lab.tailnet.tag,
-            }).pipe(within("making Headscale's auth key", "1 minute"));
             yield* f.client
               .run(hosts.interloper.host, trustRunCa(f.caPem))
               .pipe(within("trusting the run's CA on interloper", "1 minute"));
@@ -827,7 +831,7 @@ test.provider(
               sambaPassword,
               pdmRootPasswordHash: f.pdmRootPasswordHash,
               pebbleCa: f.pebbleCa,
-              tailscale: { authKey, loginServer: `https://${zoltan.address}:${Lab.headscalePort}` },
+              tailscale: { loginServer: `https://${zoltan.address}:${Lab.headscalePort}` },
               discordWebhook: Redacted.make(Webhook.webhookAt(f.stage.nodeAddress)),
             };
             const services = yield* f.services

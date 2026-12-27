@@ -4,10 +4,14 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import type * as HttpClient from "effect/http/HttpClient";
 import * as Order from "effect/Order";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { quote, SshClient } from "../../lib/Ssh/SshClient.ts";
+import { authKey } from "./AuthKey.ts";
+import { Credentials } from "./Credentials.ts";
 import { InvalidTailscaleProps, NodeNotAsAsked, TailscaleCommandFailed } from "./Errors.ts";
 import type { Providers } from "./Providers.ts";
 
@@ -16,9 +20,7 @@ export interface NodeProps {
   host: string;
   /** The node's name in the tailnet. */
   hostname: string;
-  /** A root-only file on the machine holding the auth key; read only to log in. */
-  authKeyFile: string;
-  /** The tags the auth key gives the node: the node's identity is its tags, not a person. */
+  /** The tags the node logs in with, which the OAuth client of `Credentials` has to have: the node's identity is its tags, not a person. */
   tags: ReadonlyArray<string>;
   /** Routes it advertises: whole networks or single addresses (/32). */
   routes: ReadonlyArray<string>;
@@ -46,7 +48,7 @@ export interface NodeAttributes {
 }
 
 /**
- * A machine's Tailscale node: logged in with an auth key, advertising `routes` with source NAT and taking no DNS
+ * A machine's Tailscale node: logged in with an auth key made for that login (`authKey`), advertising `routes` with source NAT and taking no DNS
  * settings from the tailnet. Everything else in tailscaled's preferences goes back to its default at login. Removing
  * the resource logs the node out.
  *
@@ -114,9 +116,6 @@ const validate = (props: NodeProps) => {
     ...Arr.flatMap(props.routes, (route) =>
       validRoute.test(route) ? [] : [["routes", `${route} is not a route`] as const],
     ),
-    ...(Str.startsWith("/")(props.authKeyFile)
-      ? []
-      : [["authKeyFile", `${props.authKeyFile} is not an absolute path`] as const]),
   ];
   if (!Arr.isArrayNonEmpty(problems)) return Effect.void;
   return Effect.fail(
@@ -164,6 +163,7 @@ export const NodeProvider = Provider.effect(
   Node,
   Effect.gen(function* () {
     const ssh = yield* SshClient;
+    const services = yield* Effect.context<Credentials | HttpClient.HttpClient>();
     const marker = "--- infra-as-effect prefs ---";
 
     /** The node as tailscaled has it; `nodeId` is empty while it isn't logged in. */
@@ -207,8 +207,13 @@ export const NodeProvider = Provider.effect(
       return live;
     });
 
-    const run = Effect.fnUntraced(function* (host: string, command: string, shown: string) {
-      const output = yield* ssh.exec(host, command);
+    const run = Effect.fnUntraced(function* (
+      host: string,
+      command: string,
+      shown: string,
+      options?: { readonly stdin: string },
+    ) {
+      const output = yield* ssh.exec(host, command, options);
       if (output.exitCode === 0) return output;
       return yield* TailscaleCommandFailed.make({
         host,
@@ -255,8 +260,15 @@ export const NodeProvider = Provider.effect(
           loggedIn(live, news) && Arr.join(live.attributes.tags, ",") !== Arr.join(tags, ",");
         if (!loggedIn(live, news) || retag) {
           // --reset: every preference not named here goes back to its default.
-          const login = `--reset --login-server=${quote(news.loginServer ?? defaultControl)} --auth-key=file:${quote(news.authKeyFile)}${retag ? " --force-reauth" : ""}`;
-          yield* run(host, `tailscale up ${login} ${settings(news)} --timeout=60s`, "tailscale up");
+          const login = `--reset --login-server=${quote(news.loginServer ?? defaultControl)} --auth-key="file:$key"${retag ? " --force-reauth" : ""}`;
+          const key = yield* authKey(tags).pipe(Effect.provide(services));
+          yield* run(
+            host,
+            // In memory only, readable by root, and gone with the login.
+            `key=$(mktemp /run/infra-as-effect.XXXXXX) || exit 1\ntrap 'rm -f "$key"' EXIT\ncat > "$key"\ntailscale up ${login} ${settings(news)} --timeout=60s`,
+            "tailscale up",
+            { stdin: Redacted.value(key) },
+          );
         } else if (Arr.isArrayNonEmpty(differences(live, news))) {
           yield* run(host, `tailscale set ${settings(news)}`, "tailscale set");
         }

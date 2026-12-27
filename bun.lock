@@ -10,6 +10,7 @@
         "@alchemy.run/sql": "2.0.0-beta.88",
         "@distilled.cloud/forgejo": "1.0.0-rc.23",
         "@distilled.cloud/proxmox": "1.0.0-rc.23",
+        "@distilled.cloud/tailscale": "1.0.0-rc.23",
         "@distilled.cloud/technitium": "1.0.0-rc.23",
         "@distilled.cloud/unifi": "1.0.0-rc.23",
         "@effect/platform-bun": "4.2.1",
@@ -79,6 +80,8 @@
     "@distilled.cloud/proxmox": ["@distilled.cloud/proxmox@1.0.0-rc.23", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.23" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-SQdZ2bVV0u4BMh3+UW6PfoouudhFPeUbn1m+nWiC9xgsY2f2rAaMtX3WsJHSJL9PWwoaO4esCkRwqJfl5Yi+YQ=="],
 
     "@distilled.cloud/s3": ["@distilled.cloud/s3@1.0.0-rc.23", "", { "dependencies": { "@distilled.cloud/aws4signer": "1.0.0-rc.23", "@distilled.cloud/core": "1.0.0-rc.23" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-CKyBlzzVj2PIwbHDUwNpFQdBwizlqiQQNZ6zoqGBMtfoZV73JHRkPUpB8Oyyh5aAVr7Nfm9iYnUHSET0GxGq5w=="],
+
+    "@distilled.cloud/tailscale": ["@distilled.cloud/tailscale@1.0.0-rc.23", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.23" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-HHvrJANUMB5/bW8+l3VJ1jBOP1L/VSX5bTNRxdDP2zdZo20Aq9GIOJpbtm5CgYZAhdsYw5wO2SWC1TXE/CB9gA=="],
 
     "@distilled.cloud/technitium": ["@distilled.cloud/technitium@1.0.0-rc.23", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.23" }, "peerDependencies": { "effect": "~4.1.7" } }, "sha512-XwBip+HEC8EmA8e4CcMhf5dbtfXxFtoZG61dYLVJSIcovljIIqv/rrrdcsCReNc6RMrIFq72gGPRAkLW+jcQiQ=="],
 

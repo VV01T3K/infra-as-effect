@@ -23,6 +23,16 @@ export class TailscaleCommandFailed extends Schema.TaggedError<
   }
 }
 
+/** Tailscale made no auth key: it refused the OAuth client, its scope or its tags, or didn't answer. */
+export class AuthKeyNotMade extends Schema.TaggedError<
+  AuthKeyNotMade,
+  { readonly brand: unique symbol }
+>()("AuthKeyNotMade", { reason: Schema.String }) {
+  override get message(): string {
+    return `Tailscale made no auth key: ${this.reason}`;
+  }
+}
+
 /** The node runs, but not as asked: its tags come from the auth key, or the control plane changed a setting. */
 export class NodeNotAsAsked extends Schema.TaggedError<
   NodeNotAsAsked,
