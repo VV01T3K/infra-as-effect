@@ -156,19 +156,17 @@ export const CollaboratorProvider = Provider.effect(
 
       delete: Effect.fn(function* ({ olds, output }) {
         const forgejo = yield* session(olds.forgejo);
-        yield* (
-          forgejo
-            .call(
-              `removing ${noun(output.owner, output.repository, output.username)}`,
-              Repo.repoDeleteCollaborator({
-                owner: output.owner,
-                repo: output.repository,
-                collaborator: output.username,
-              }),
-            )
-            // The repository, the account or the access is gone already.
-            .pipe(Effect.catchTag("ForgejoNotFound", () => Effect.void))
-        );
+        yield* forgejo
+          .call(
+            `removing ${noun(output.owner, output.repository, output.username)}`,
+            Repo.repoDeleteCollaborator({
+              owner: output.owner,
+              repo: output.repository,
+              collaborator: output.username,
+            }),
+          )
+          // The repository, the account or the access is gone already.
+          .pipe(Effect.catchTag("ForgejoNotFound", () => Effect.void));
       }),
     });
   }),
