@@ -189,18 +189,16 @@ export const AccessTokenProvider = Provider.effect(
 
       delete: Effect.fn(function* ({ olds, output }) {
         const forgejo = yield* session(olds.forgejo);
-        yield* (
-          forgejo
-            .call(
-              `deleting ${noun(output.username, output.name)}`,
-              Admin.adminDeleteUserAccessToken({
-                username: output.username,
-                token: String(output.id),
-              }),
-            )
-            // The token or its account is gone already.
-            .pipe(Effect.catchTag("ForgejoNotFound", () => Effect.void))
-        );
+        yield* forgejo
+          .call(
+            `deleting ${noun(output.username, output.name)}`,
+            Admin.adminDeleteUserAccessToken({
+              username: output.username,
+              token: String(output.id),
+            }),
+          )
+          // The token or its account is gone already.
+          .pipe(Effect.catchTag("ForgejoNotFound", () => Effect.void));
       }),
     });
   }),

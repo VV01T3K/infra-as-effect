@@ -154,15 +154,13 @@ export const WebhookProvider = Provider.effect(
       delete: Effect.fn(function* ({ olds, output }) {
         const forgejo = yield* session(olds.forgejo);
         const { owner, repository, id } = output;
-        yield* (
-          forgejo
-            .call(
-              `removing ${noun(owner, repository)}`,
-              Repo.repoDeleteHook({ owner, repo: repository, id }),
-            )
-            // The repository or the webhook is gone already.
-            .pipe(Effect.catchTag("ForgejoNotFound", () => Effect.void))
-        );
+        yield* forgejo
+          .call(
+            `removing ${noun(owner, repository)}`,
+            Repo.repoDeleteHook({ owner, repo: repository, id }),
+          )
+          // The repository or the webhook is gone already.
+          .pipe(Effect.catchTag("ForgejoNotFound", () => Effect.void));
       }),
     }),
   ),
