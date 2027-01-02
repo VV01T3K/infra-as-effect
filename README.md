@@ -61,7 +61,7 @@ flowchart LR
 You need Docker, `/dev/kvm` (for Proxmox VE in QEMU) and [mise](https://mise.jdx.dev), which installs the pinned Bun.
 
 ```sh
-git clone https://github.com/VV01T3K/infra-as-effect.git
+git clone https://github.com/voitechy/infra-as-effect.git
 cd infra-as-effect
 mise install
 bun install
